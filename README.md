@@ -102,8 +102,12 @@ included. Types: `discovery.started|completed|failed`,
 `vault.initialized|unsealed|sealed|profile.created|profile.deleted`,
 `auth.login.success|failed`, `auth.mfa.*`, `auth.logout`,
 `auth.lockout`, `auth.permission.denied`, `session.created|revoked|
-expired`, `user.created|disabled|enabled|deleted`, `role.changed`.
+expired`, `user.created|modified|disabled|enabled|deleted`, `role.changed`.
 Every event carries `actor` (username); secrets never included.
+`user.modified` is emitted on role change, disable/enable, password
+change/reset, MFA enroll/reset and unlock, with `actor`,
+`target_username` and `changed_fields` (password/MFA named only, no
+values); `user.deleted` carries actor, target username and its role.
 A scan's `correlation_id` is its `job_id`.
 
 ```bash

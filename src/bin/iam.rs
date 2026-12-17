@@ -14,6 +14,21 @@ const LOCK_SECS: u64 = 15 * 60;
 
 fn emit(actor: &str, typ: &str, data: Value) { db_emit("iam", actor, typ, &new_id("auth"), data); }
 
+/// Secret-free `user.modified` payload for Logs: who acted, whose account
+/// changed, and which fields changed. Safe values (role/disabled) may be in
+/// `changes`; password/MFA changes are named only, never valued.
+fn user_modified_data(actor: &str, target: &str, changed_fields: &[&str], changes: Value) -> Value {
+    json!({"actor": actor, "by": actor, "username": target,
+        "target_username": target, "changed_fields": changed_fields,
+        "changes": changes})
+}
+fn emit_user_modified(actor: &str, target: &str, changed_fields: &[&str], changes: Value) {
+    if !changed_fields.is_empty() {
+        emit(actor, "user.modified",
+            user_modified_data(actor, target, changed_fields, changes));
+    }
+}
+
 #[derive(Clone)]
 struct User { username: String, hash: String, role: String, disabled: bool,
     mfa_secret: String, mfa_enrolled: bool, failed: i32, locked_until: i64 }
@@ -132,6 +147,8 @@ fn mfa(c: &mut postgres::Client, body: &Value, ip: &str) -> (u16, Value) {
     if !enroll.is_empty() {
         let _ = c.execute("UPDATE users SET mfa_secret=$1,mfa_enrolled=true WHERE username=$2", &[&enroll, &name]);
         emit(&name, "auth.mfa.enrolled", json!({"username": name}));
+        emit_user_modified(&name, &name, &["mfa"],
+            json!({"mfa_enrolled": {"from": false, "to": true}}));
     }
     emit(&name, "auth.mfa.success", json!({"username": name}));
     emit(&name, "auth.login.success", json!({"username": name, "role": u.role}));
@@ -224,6 +241,7 @@ fn handle(mut stream: TcpStream) {
                     let h = hash_password(body["new"].as_str().unwrap()).unwrap_or_default();
                     let _ = c.execute("UPDATE users SET password_hash=$1 WHERE username=$2", &[&h, &u.username]);
                     emit(&u.username, "auth.password.changed", json!({"username": u.username}));
+                    emit_user_modified(&u.username, &u.username, &["password"], json!({}));
                     respond(&mut stream, 200, &json!({"ok": true}));
                 }
             }
@@ -252,6 +270,8 @@ fn handle(mut stream: TcpStream) {
                         let _ = c.execute("UPDATE users SET mfa_secret=$1,mfa_enrolled=true WHERE username=$2", &[&secret, &u.username]);
                         let _ = c.execute("DELETE FROM pending_mfa WHERE token_hash=$1", &[&key]);
                         emit(&u.username, "auth.mfa.enrolled", json!({"username": u.username}));
+                        emit_user_modified(&u.username, &u.username, &["mfa"],
+                            json!({"mfa_enrolled": {"from": u.mfa_enrolled, "to": true}}));
                         respond(&mut stream, 200, &json!({"ok": true}));
                     }
                     _ => { emit(&u.username, "auth.mfa.failed", json!({"username": u.username, "via": "enroll"}));
@@ -301,34 +321,51 @@ fn handle(mut stream: TcpStream) {
             let rest = path.trim_start_matches("/api/iam/users/").to_string();
             let (name, action) = match rest.split_once('/') {
                 Some((n, a)) => (n.to_string(), a.to_string()), None => (rest, String::new()) };
-            if get_user(&mut c, &name).is_none() {
+            let Some(before) = get_user(&mut c, &name) else {
                 return respond(&mut stream, 404, &json!({"error": "no such user"}));
-            }
+            };
             match (method.as_str(), action.as_str()) {
                 ("PATCH", "") => {
+                    // Validate first so a bad role cannot half-apply a disable.
                     if let Some(role) = body["role"].as_str() {
                         if !ROLES.contains(&role) { return respond(&mut stream, 400, &json!({"error": "unknown role"})); }
-                        let _ = c.execute("UPDATE users SET role=$1 WHERE username=$2", &[&role, &name]);
-                        emit(&actor, "role.changed", json!({"username": name, "role": role, "by": actor}));
+                    }
+                    let mut changed: Vec<&str> = Vec::new();
+                    let mut changes = json!({});
+                    if let Some(role) = body["role"].as_str() {
+                        if role != before.role {
+                            let _ = c.execute("UPDATE users SET role=$1 WHERE username=$2", &[&role, &name]);
+                            emit(&actor, "role.changed", json!({"username": name, "role": role, "by": actor}));
+                            changed.push("role");
+                            changes["role"] = json!({"from": before.role, "to": role});
+                        }
                     }
                     if let Some(dis) = body["disabled"].as_bool() {
-                        let _ = c.execute("UPDATE users SET disabled=$1 WHERE username=$2", &[&dis, &name]);
-                        if dis { let _ = c.execute("DELETE FROM sessions WHERE username=$1", &[&name]); }
-                        emit(&actor, if dis { "user.disabled" } else { "user.enabled" },
-                            json!({"username": name, "by": actor}));
+                        if dis != before.disabled {
+                            let _ = c.execute("UPDATE users SET disabled=$1 WHERE username=$2", &[&dis, &name]);
+                            if dis { let _ = c.execute("DELETE FROM sessions WHERE username=$1", &[&name]); }
+                            emit(&actor, if dis { "user.disabled" } else { "user.enabled" },
+                                json!({"username": name, "by": actor}));
+                            changed.push("disabled");
+                            changes["disabled"] = json!({"from": before.disabled, "to": dis});
+                        }
                     }
-                    respond(&mut stream, 200, &json!({"ok": true}));
+                    emit_user_modified(&actor, &name, &changed, changes);
+                    respond(&mut stream, 200, &json!({"ok": true, "changed_fields": changed}));
                 }
                 ("DELETE", "") => {
                     if name == actor { return respond(&mut stream, 400, &json!({"error": "cannot delete yourself"})); }
                     let _ = c.execute("DELETE FROM sessions WHERE username=$1", &[&name]);
                     let _ = c.execute("DELETE FROM users WHERE username=$1", &[&name]);
-                    emit(&actor, "user.deleted", json!({"username": name, "by": actor}));
+                    emit(&actor, "user.deleted", json!({"actor": actor, "by": actor,
+                        "username": name, "target_username": name, "role": before.role}));
                     respond(&mut stream, 200, &json!({"ok": true}));
                 }
                 ("POST", "mfa-reset") => {
                     let _ = c.execute("UPDATE users SET mfa_secret='',mfa_enrolled=false WHERE username=$1", &[&name]);
                     emit(&actor, "auth.mfa.reset", json!({"username": name, "by": actor}));
+                    emit_user_modified(&actor, &name, &["mfa"],
+                        json!({"mfa_enrolled": {"from": before.mfa_enrolled, "to": false}}));
                     respond(&mut stream, 200, &json!({"ok": true}));
                 }
                 ("POST", "password") => {
@@ -337,11 +374,14 @@ fn handle(mut stream: TcpStream) {
                     let h = hash_password(pw).unwrap_or_default();
                     let _ = c.execute("UPDATE users SET password_hash=$1,failed=0,locked_until=0 WHERE username=$2", &[&h, &name]);
                     emit(&actor, "auth.password.changed", json!({"username": name, "by": actor}));
+                    emit_user_modified(&actor, &name, &["password"], json!({}));
                     respond(&mut stream, 200, &json!({"ok": true}));
                 }
                 ("POST", "unlock") => {
                     let _ = c.execute("UPDATE users SET failed=0,locked_until=0 WHERE username=$1", &[&name]);
                     emit(&actor, "auth.unlocked", json!({"username": name, "by": actor}));
+                    emit_user_modified(&actor, &name, &["locked"],
+                        json!({"locked": {"from": before.locked_until > now_secs() as i64, "to": false}}));
                     respond(&mut stream, 200, &json!({"ok": true}));
                 }
                 _ => respond(&mut stream, 404, &json!({"error": "not found"})),
@@ -393,5 +433,36 @@ fn main() {
     println!("molecule iam on 0.0.0.0:{port} (postgres-backed)");
     for stream in listener.incoming() {
         if let Ok(s) = stream { std::thread::spawn(move || handle(s)); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_modified_payload_has_actor_target_and_changed_fields_only() {
+        let d = user_modified_data("admin", "l2", &["role", "disabled"],
+            json!({"role": {"from": "l1", "to": "l2"},
+                   "disabled": {"from": false, "to": true}}));
+        assert_eq!(d["actor"], "admin");
+        assert_eq!(d["by"], "admin");
+        assert_eq!(d["username"], "l2");
+        assert_eq!(d["target_username"], "l2");
+        assert_eq!(d["changed_fields"], json!(["role", "disabled"]));
+        assert_eq!(d["changes"]["role"]["to"], "l2");
+    }
+
+    #[test]
+    fn user_modified_password_and_mfa_carry_no_secret_values() {
+        for field in ["password", "mfa"] {
+            let d = user_modified_data("admin", "l2", &[field], json!({}));
+            let s = d.to_string();
+            assert_eq!(d["changed_fields"], json!([field]));
+            assert_eq!(d["changes"], json!({}));
+            for secret_key in ["password_hash", "mfa_secret", "hash", "secret", "token"] {
+                assert!(!s.contains(secret_key), "{field} payload leaked {secret_key}: {s}");
+            }
+        }
     }
 }
