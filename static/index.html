@@ -506,6 +506,21 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
       <button type="button" class="btn primary" id="tfPublish">Publish version</button>
       <span class="status" id="tfMsg" role="status"></span></div>
       <pre class="log show" id="tfOut"></pre></section>
+    <section class="frame"><h2>Create another scoped template for same command</h2>
+      <p class="note">Many TextFSM templates per command — scoped by host / OS / version / tag / hardware. Clones the editor template above; publish it, then reuse the same template for Device page, SoT compare, or both. Key mapping dropdowns are in Template variants → SoT linking.</p>
+      <div class="grid">
+      <div><label>Name</label><input type="text" id="tfVarName" placeholder="ios-xe 17.9 C9300 access"></div>
+      <div><label>Host pin</label><input type="text" id="tfVarHost" placeholder="optional hostname/IP"></div>
+      <div><label>OS</label><input type="text" id="tfVarOs" value="ios-xe"></div>
+      <div><label>Version min</label><input type="text" id="tfVarVmin" placeholder="17.9"></div>
+      <div><label>Version max (exclusive)</label><input type="text" id="tfVarVmax" placeholder="17.12"></div>
+      <div><label>Tag</label><input type="text" id="tfVarTag" placeholder="access"></div>
+      <div><label>Hardware</label><input type="text" id="tfVarHw" placeholder="C9300-48P"></div>
+      <div><label>Priority (incomparable only)</label><input type="number" id="tfVarPri"></div>
+      <div><label>Use for</label><select id="tfVarUse"><option value="both">Device + SoT compare</option><option value="device">Device page only</option><option value="sot">ForgeSoT compare only</option></select></div>
+      <div><label>Base fallback</label><select id="tfVarFb"><option value="">No</option><option value="1">Yes — explicit fallback</option></select></div></div>
+      <div class="row"><button type="button" class="btn primary" id="tfVarAdd">Create scoped template (draft)</button>
+      <span class="status" id="tfVarMsg" role="status"></span></div></section>
    </section>
    <section id="viewVariants" class="hidden">
     <h1>Template variants</h1><p class="sub">One command, many templates scoped by host / OS / version range / tag / hardware / base fallback. Resolver: OS gate → host pin → subsumption → explicit priority → tie/no-match fail closed.</p>
@@ -825,7 +840,7 @@ async function loadCollector(){try{const r=await fetch('/api/collector/state');c
  if(!r.ok)throw new Error(d.error||r.status);colState=d;
  const cmdOpts=d.commands.map(c=>`<option value="${c.id}">${esc(c.verb)} — ${esc(c.command)}</option>`).join('');
  for(const id of['colCmd','tfCmd','varCmd']){const e=$(id),v=e.value;e.innerHTML=cmdOpts;if(v)e.value=v}
- const tplOpts=d.templates.map(t=>`<option value="${t.id}">${esc(t.name)} · ${esc(t.status)} v${esc(t.version)}</option>`).join('');
+ const tplOpts=d.templates.map(t=>`<option value="${t.id}">${esc(t.name)} · ${esc(t.status)} v${esc(t.version)} · ${esc(scopeLabel(t))} · use=${esc(t.use_for||'both')}</option>`).join('');
  for(const id of['tfTpl','pfTpl']){const e=$(id),v=e.value;e.innerHTML=tplOpts;if(v)e.value=v}
  $('varClone').innerHTML='<option value="">Blank</option>'+tplOpts;
  fillPicker('colCred',['ssh','ssh_key'],'None — manual raw below');
@@ -848,9 +863,9 @@ async function loadCollector(){try{const r=await fetch('/api/collector/state');c
  const mains=d.sot_catalog.map(c=>`<option value="${c.main}">${c.main}</option>`).join('');
  if($('sotMain').innerHTML!==mains)$('sotMain').innerHTML=mains;
  // Published parsers only, like selecting a Vault profile.
- const pub=d.templates.filter(t=>t.status==='published');
+ const pub=d.templates.filter(t=>t.status==='published'&&(t.use_for||'both')!=='device');
  const pubOpts=pub.map(t=>{const c=d.commands.find(x=>x.id===t.command_id);
-  return `<option value="${t.id}">${esc(t.name)} · ${esc(c?c.command:t.command_id)} · v${esc(t.version)}</option>`}).join('')
+  return `<option value="${t.id}">${esc(t.name)} · ${esc(c?c.command:t.command_id)} · v${esc(t.version)} · ${esc(scopeLabel(t))} · use=${esc(t.use_for||'both')}</option>`}).join('')
   ||'<option value="">No published parser — publish one in TextFSM parsers</option>';
  const prevParser=$('sotParser').value;
  $('sotParser').innerHTML=pubOpts;
@@ -963,6 +978,17 @@ $('tfPublish').onclick=async()=>{try{await api('/api/collector/templates/'+$('tf
  const d=await api('/api/collector/templates/'+$('tfTpl').value+'/publish',{});
  $('tfMsg').className='status ok';$('tfMsg').textContent='✓ published v'+d.template.version+' — now re-parse raw in Parser fixes';loadCollector()}
  catch(e){$('tfMsg').className='status bad';$('tfMsg').textContent=e.message}};
+function scopeLabel(t){const x=t.scope||{};return [x.host&&'host='+x.host,x.os,x.version_min&&'>='+x.version_min,x.version_max&&'<'+x.version_max,x.tag&&'tag='+x.tag,x.hardware,x.fallback&&'fallback'].filter(Boolean).join(' ')||'base'}
+$('tfVarAdd').onclick=async()=>{const m=$('tfVarMsg');try{
+ const d=await api('/api/collector/templates',{command_id:$('tfCmd').value,clone_from:$('tfTpl').value||undefined,
+  name:$('tfVarName').value.trim()||'variant',textfsm:$('tfText').value,fixture_raw:$('tfRaw').value,
+  scope:{host:$('tfVarHost').value.trim(),os:$('tfVarOs').value.trim(),version_min:$('tfVarVmin').value.trim(),
+   version_max:$('tfVarVmax').value.trim(),tag:$('tfVarTag').value.trim(),hardware:$('tfVarHw').value.trim(),
+   fallback:$('tfVarFb').value==='1'},
+  priority:$('tfVarPri').value===''?null:+$('tfVarPri').value,use_for:$('tfVarUse').value});
+ await loadCollector();$('tfTpl').value=d.template.id;syncTfFromTpl();
+ m.className='status ok';m.textContent='✓ scoped draft created for same command — Parse live, Save draft, Publish; then reuse for '+(d.template.use_for||'both');
+ }catch(e){m.className='status bad';m.textContent=e.message}};
 $('varAdd').onclick=async()=>{try{const d=await api('/api/collector/templates',{
  command_id:$('varCmd').value,clone_from:$('varClone').value||undefined,name:$('varName').value.trim()||'variant',
  scope:{host:$('varHost').value.trim(),os:$('varOs').value.trim(),version_min:$('varVmin').value.trim(),

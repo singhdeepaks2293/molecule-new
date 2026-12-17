@@ -222,6 +222,7 @@ fn ssh_fetch(ip: &str, profile_id: &str, command: &str) -> Result<String, String
 }
 
 // ---- collect / drift ----
+fn valid_use_for(v:&Value)->bool{matches!(v.as_str(),Some("both"|"device"|"sot"))}
 fn collect(state: &mut Value, body: &Value, actor: &str) -> Result<Value, String> {
     let dev = body["device"].clone();
     let ip = dev["ip"].as_str().ok_or("device.ip required")?.to_string();
@@ -278,18 +279,20 @@ fn collect(state: &mut Value, body: &Value, actor: &str) -> Result<Value, String
         let tpl = find(state, "templates", res["template_id"].as_str().unwrap_or("")).cloned().unwrap();
         match parse_with(state, cmd, &tpl, &raw) {
             Ok((_recs, normalized)) => {
-                let linked: Vec<Value> = normalized.iter().map(|row| json!({
+                let use_for = tpl["use_for"].as_str().unwrap_or("both");
+                let linked: Vec<Value> = if use_for == "device" { Vec::new() } else {
+                    normalized.iter().map(|row| json!({
                     "row": row, "compiled_key": compiled_key(&cmd["sot_link"], row, &dev),
-                    "writes": "observed", "authority": "human"})).collect();
+                    "writes": "observed", "authority": "human"})).collect() };
                 arr(state, "observations").push(json!({"id":obs_id,"device_key":key,"verb":cmd["verb"],
                     "command_id":cid,"raw_artifact_id":raw_id,"status":"ok",
-                    "parser_template_id":tpl["id"],"parser_version":tpl["version"],
+                    "parser_template_id":tpl["id"],"parser_version":tpl["version"],"use_for":use_for,
                     "parsed_via_fallback":res["parsed_via_fallback"],
                     "normalized":normalized,"linked":linked,"resolver":res,
                     "created_at":molecule_new::now_secs()}));
                 results.push(json!({"command_id":cid,"verb":cmd["verb"],"status":"ok",
                     "raw_artifact_id":raw_id,"template_id":tpl["id"],
-                    "template_version":tpl["version"],"rows":normalized.len()}));
+                    "template_version":tpl["version"],"use_for":use_for,"rows":normalized.len()}));
             }
             Err(e) => {
                 arr(state, "observations").push(json!({"id":obs_id,"device_key":key,"verb":cmd["verb"],
@@ -341,7 +344,7 @@ fn observed_fields(state: &Value, key: &str) -> Value {
     let mut out = serde_json::Map::new();
     let mut seen = std::collections::HashSet::new();
     for obs in state["observations"].as_array().cloned().unwrap_or_default().iter().rev() {
-        if obs["device_key"].as_str() != Some(key) || obs["status"].as_str() != Some("ok") { continue; }
+        if obs["device_key"].as_str() != Some(key) || obs["status"].as_str() != Some("ok") || obs["use_for"].as_str() == Some("device") { continue; }
         let verb = obs["verb"].as_str().unwrap_or("");
         if !seen.insert(verb.to_string()) { continue; }
         out.insert(verb.into(), obs["normalized"].clone());
@@ -475,7 +478,7 @@ fn route(st: &mut Value, method: &str, path: &str, body: &Value, actor: &str) ->
                         .filter(|s| !s.trim().is_empty())
                         .map(|s| s.to_string()).unwrap_or_else(|| format!("{name} base")),
                     "status":"draft", "version":"0.1.0", "scope": scope,
-                    "priority": body["priority"].clone(), "use_for":"both",
+                    "priority": body["priority"].clone(), "use_for": if valid_use_for(&body["use_for"]) {body["use_for"].clone()} else {json!("both")},
                     "textfsm": tf, "fixture_raw": body["fixture_raw"].as_str().unwrap_or("")});
                 arr(st, "templates").push(template.clone());
             }
@@ -492,6 +495,10 @@ fn route(st: &mut Value, method: &str, path: &str, body: &Value, actor: &str) ->
             if find(st, "commands", t["command_id"].as_str().unwrap_or("")).is_none() {
                 return err("command_id not found".into());
             }
+            if !t["use_for"].is_null() && !valid_use_for(&t["use_for"]) {
+                return err("use_for must be both|device|sot".into());
+            }
+            if t["use_for"].is_null() { t["use_for"] = json!("both"); }
             t["id"] = json!(molecule_new::new_id("tpl"));
             t["status"] = json!("draft"); t["version"] = json!("0.1.0");
             arr(st, "templates").push(t.clone());
@@ -593,7 +600,8 @@ fn route(st: &mut Value, method: &str, path: &str, body: &Value, actor: &str) ->
                     .and_then(|tid| find(st, "templates", tid).cloned());
                 match &tpl {
                     Some(t) if t["command_id"].as_str() == Some(cid)
-                        && t["status"].as_str() == Some("published") => {}
+                        && t["status"].as_str() == Some("published")
+                        && t["use_for"].as_str().unwrap_or("both") != "device" => {}
                     _ => return err("select a published TextFSM parser for this command".into()),
                 }
                 let cmd = st["commands"][idx].clone();
@@ -658,6 +666,9 @@ fn route(st: &mut Value, method: &str, path: &str, body: &Value, actor: &str) ->
                 let Some(idx) = idx else { return err("template not found".into()) };
                 match action {
                     "draft" => {
+                        if !body["use_for"].is_null() && !valid_use_for(&body["use_for"]) {
+                            return err("use_for must be both|device|sot".into());
+                        }
                         for k in ["name","scope","priority","use_for","textfsm","fixture_raw"] {
                             if !body[k].is_null() { st["templates"][idx][k] = body[k].clone(); }
                         }
@@ -856,5 +867,43 @@ mod tests {
         let v = collect(&mut st, &body, "tester").unwrap();
         assert_eq!(v["results"][0]["status"], "unparsed");
         assert_eq!(st["parser_fixes"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn multiple_scoped_templates_same_command_use_for() {
+        let mut st = seed();
+        // clone routes parser scoped by version+hardware+tag, device-only
+        let (code, v) = route(&mut st, "POST", "/api/collector/templates", &json!({
+            "command_id":"cmd-routes","clone_from":"tpl-routes-base","name":"routes 17.9 C9300 access",
+            "scope":{"host":"","os":"ios-xe","version_min":"17.9","version_max":"17.12",
+                     "tag":"access","hardware":"C9300-48P","fallback":false},
+            "priority":10,"use_for":"device"}), "tester");
+        assert_eq!(code, 200, "{v}");
+        let tid = v["template"]["id"].as_str().unwrap().to_string();
+        assert_eq!(route(&mut st,"POST",&format!("/api/collector/templates/{tid}/publish"),&json!({}),"t").0,200);
+        // host-pinned sot template for same command coexists
+        let (code, v2) = route(&mut st, "POST", "/api/collector/templates", &json!({
+            "command_id":"cmd-routes","clone_from":"tpl-routes-base","name":"routes host pin",
+            "scope":{"host":"sw1","os":"ios-xe","version_min":"","version_max":"",
+                     "tag":"","hardware":"","fallback":false},
+            "priority":null,"use_for":"sot"}), "tester");
+        assert_eq!(code, 200, "{v2}");
+        // bad use_for rejected
+        assert_eq!(route(&mut st,"POST","/api/collector/templates",&json!({
+            "command_id":"cmd-routes","name":"x","use_for":"everywhere"}),"t").0,400);
+        // device-only winner: observed on device, excluded from SoT fields/linked
+        let raw = "S*    0.0.0.0/0 [1/0] via 10.20.4.1, 00:01:02, GigabitEthernet1/0/1\n";
+        let body = json!({"device":{"ip":"10.20.4.20","hostname":"sw2","os":"ios-xe",
+            "version":"17.9.4a","hardware":"C9300-48P","tags":["access"]},
+            "command_ids":["cmd-routes"],"raw_by_command":{"cmd-routes":raw}});
+        let v3 = collect(&mut st, &body, "tester").unwrap();
+        assert_eq!(v3["results"][0]["template_id"], tid);
+        assert_eq!(v3["results"][0]["use_for"], "device");
+        assert!(v3["observed"].get("routes").is_none(), "device-only must not feed SoT: {v3}");
+        let obs = st["observations"].as_array().unwrap().last().unwrap();
+        assert_eq!(obs["linked"].as_array().unwrap().len(), 0);
+        // device-only parser cannot be selected for SoT key mapping
+        let link = json!({"parser_template_id":tid,"field":"next_hop","main":"observed.route",
+            "sub":"next_hop","instance":[{"selector":"device","source":"run_target","transform":"none"}]});
+        assert_eq!(route(&mut st,"POST","/api/collector/commands/cmd-routes/sot-link",&link,"t").0,400);
     }
 }

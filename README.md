@@ -276,3 +276,5 @@ Rollout adds: build `Dockerfile.collector`, build/import
 `molecule-collector:current` (+ forgesot/netsot images), label node
 first (collector reuses `molecule/discovery=true`), apply, restart
 frontend+collector. Do not stop WebConsole/NetBox.
+
+- TextFSM parsers page: **Create another scoped template for same command** (host/OS/version/tag/hardware, use-for Device/SoT/Both); published template reusable in SoT key-mapping dropdowns (main → subkey → instance) unless device-only.
