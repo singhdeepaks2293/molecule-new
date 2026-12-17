@@ -10,12 +10,6 @@ use std::time::Duration;
 const INDEX: &str = include_str!("../../static/index.html");
 thread_local! { static ACTOR: std::cell::RefCell<String> = std::cell::RefCell::new(String::new()); }
 fn actor() -> String { ACTOR.with(|a| a.borrow().clone()) }
-thread_local! { static ROLE: std::cell::RefCell<String> = std::cell::RefCell::new(String::new()); }
-fn role() -> String { ROLE.with(|a| a.borrow().clone()) }
-/// Header-safe identity value (no CR/LF injection into proxied request).
-fn hdr_val(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(128).collect()
-}
 type Store = Arc<Mutex<StoreInner>>;
 #[derive(Default)]
 struct StoreInner { terminal_jobs: HashSet<String> }
@@ -159,10 +153,6 @@ fn iam_url() -> String {
     std::env::var("IAM_URL").unwrap_or_else(|_| "http://127.0.0.1:8083".into())
         .trim_end_matches('/').to_string()
 }
-fn collector_url() -> String {
-    std::env::var("COLLECTOR_URL").unwrap_or_else(|_| "http://127.0.0.1:8084".into())
-        .trim_end_matches('/').to_string()
-}
 fn vault_url() -> String {
     std::env::var("VAULT_URL").unwrap_or_else(|_| "http://127.0.0.1:8082".into())
         .trim_end_matches('/').to_string()
@@ -233,17 +223,6 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
         ("POST", "/api/vault/init") | ("POST", "/api/vault/seal") | ("POST", "/api/vault/unseal") => Some("vault.seal"),
         ("POST", "/api/vault/profiles") => Some("vault.profile.write"),
         ("DELETE", p) if p.starts_with("/api/vault/profiles/") => Some("vault.profile.write"),
-        ("POST", "/api/collector/collect") | ("POST", "/api/collector/resolve-test")
-            | ("POST", "/api/collector/parse-test") => Some("collector.run"),
-        ("POST", "/api/collector/commands") | ("POST", "/api/collector/templates")
-            => Some("collector.template.write"),
-        ("POST", p) if p.starts_with("/api/collector/commands/")
-            => Some("collector.template.write"),
-        ("POST", p) if p.starts_with("/api/collector/templates/") => Some("collector.template.write"),
-        ("POST", "/api/collector/first-import/approve") | ("POST", "/api/collector/drift/decide")
-            => Some("collector.approve"),
-        ("POST", "/api/collector/sot/edit") => Some("sot.edit"),
-        ("POST", p) if p.starts_with("/api/collector/parser-fixes") => Some("collector.template.write"),
         _ => None,
     }
 }
@@ -318,10 +297,6 @@ fn handle(mut stream: TcpStream, store: Store) {
             .map(|(c, _)| c == 200).unwrap_or(false);
         return respond_json(&mut stream, 200, &json!({"ok": true, "discovery": disc, "iam": iam,
             "database": molecule_new::database_url().is_some(),
-            "forgesot": proxy_to(&std::env::var("FORGESOT_URL").unwrap_or_else(|_| "http://127.0.0.1:8085".into()), "forgesot", "GET", "/healthz", b"").map(|(c,_)| c==200).unwrap_or(false),
-            "netsot": proxy_to(&std::env::var("NETSOT_URL").unwrap_or_else(|_| "http://127.0.0.1:8086".into()), "netsot", "GET", "/health", b"").map(|(c,_)| c==200).unwrap_or(false),
-            "collector": proxy_to(&collector_url(), "collector", "GET", "/health", b"")
-                .map(|(c, _)| c == 200).unwrap_or(false),
             "vault": vault["ok"], "vault_sealed": vault["sealed"],
             "vault_initialized": vault["initialized"]}));
     }
@@ -355,7 +330,6 @@ fn handle(mut stream: TcpStream, store: Store) {
             Some(user) => {
                 let role = user["role"].as_str().unwrap_or("viewer").to_string();
                 ACTOR.with(|a| *a.borrow_mut() = user["username"].as_str().unwrap_or("").to_string());
-                ROLE.with(|a| *a.borrow_mut() = role.clone());
                 if let Some(perm) = required_perm(&method, &path) {
                     if !molecule_new::can(&role, perm) {
                         emit("auth.permission.denied", &new_id("perm"),
@@ -434,87 +408,6 @@ fn handle(mut stream: TcpStream, store: Store) {
                             emit("vault.profile.deleted", &new_id("vault"), json!({
                                 "profile_id": resp["id"]})),
                         _ => {}
-                    }
-                }
-                respond(&mut stream, code, "application/json", &b)
-            }
-            Err(e) => respond_json(&mut stream, 502, &json!({"error": e})),
-        };
-    }
-    if path.starts_with("/api/forgesot/") {
-        // Whole ForgeSoT via API, SAME Molecule user/login — no second
-        // login. Session already validated above; role mapped here.
-        // ForgeSoT only supports token/session auth (no trusted-user
-        // header), so: service token held server-side only (never sent
-        // to browser), Molecule user/role forwarded as headers for
-        // ForgeSoT-side logging/future support, and the real actor is
-        // audited in Molecule Logs (ForgeSoT changelog shows the
-        // service-token user — honest limit, see README).
-        let rest = path.trim_start_matches("/api/forgesot/").to_string();
-        let corr = new_id("forgesot");
-        if rest == "auth/me" && method == "GET" {
-            let perms: Vec<&str> = ["forgesot.read", "forgesot.write",
-                "forgesot.delete", "forgesot.admin"].iter()
-                .filter(|p| molecule_new::can(&role(), p)).cloned().collect();
-            return respond_json(&mut stream, 200, &json!({"user": {
-                "username": actor(), "role": role(),
-                "via": "molecule-session", "permissions": perms}}));
-        }
-        let Some(perm) = molecule_new::forgesot_perm(&role(), &method, &rest) else {
-            emit("auth.permission.denied", &corr, json!({
-                "username": actor(), "role": role(), "permission": "forgesot",
-                "method": method, "path": path}));
-            return respond_json(&mut stream, 403, &json!({"error":
-                format!("role {} cannot {method} ForgeSoT {rest} (same Molecule login; no separate ForgeSoT login)", role())}));
-        };
-        let token = std::env::var("FORGESOT_TOKEN").unwrap_or_default();
-        if token.is_empty() {
-            return respond_json(&mut stream, 503, &json!({"error":
-                "ForgeSoT service token not configured on frontend (FORGESOT_TOKEN); Molecule login is fine, server-side token missing"}));
-        }
-        let url = std::env::var("FORGESOT_URL").unwrap_or_else(|_| "http://127.0.0.1:8085".into());
-        let target = format!("/api/v1/{rest}{}", if query.is_empty() { String::new() } else { format!("?{query}") });
-        let extra = format!(
-            "Authorization: Token {token}\r\nX-Molecule-User: {}\r\nX-Molecule-Role: {}\r\nX-Molecule-Permission: {perm}\r\nX-Request-Id: {corr}\r\n",
-            hdr_val(&actor()), hdr_val(&role()));
-        return match proxy_hdr(&url, "forgesot", &method, &target, body_bytes, &extra) {
-            Ok((code, b)) => {
-                // Audit actor for every write (and failed reads); no body/token.
-                if method != "GET" || code >= 400 {
-                    emit(if method == "GET" { "forgesot.read.failed" } else { "forgesot.write" },
-                        &corr, json!({"username": actor(), "role": role(),
-                            "permission": perm, "method": method,
-                            "entity": rest.split('/').next().unwrap_or(""),
-                            "path": path, "status": code}));
-                }
-                respond(&mut stream, code, "application/json", &b)
-            }
-            Err(e) => {
-                emit("forgesot.unreachable", &corr, json!({
-                    "username": actor(), "role": role(), "method": method, "path": path}));
-                respond_json(&mut stream, 502, &json!({"error": e}))
-            }
-        };
-    }
-    if path.starts_with("/api/netsot/") {
-        // netsot sidecar: /api/netsot/<x> -> NETSOT_URL/<x>
-        let url = std::env::var("NETSOT_URL").unwrap_or_else(|_| "http://127.0.0.1:8086".into());
-        let rest = path.trim_start_matches("/api/netsot/");
-        let target = format!("/{rest}{}", if query.is_empty() { String::new() } else { format!("?{query}") });
-        return match proxy_hdr(&url, "netsot", &method, &target, body_bytes, "") {
-            Ok((code, b)) => respond(&mut stream, code, "application/json", &b),
-            Err(e) => respond_json(&mut stream, 502, &json!({"error": e})),
-        };
-    }
-    if path.starts_with("/api/collector/") {
-        let extra = format!("X-Collector-Token: {}\r\nX-Actor: {}\r\n",
-            std::env::var("COLLECTOR_INTERNAL_TOKEN").unwrap_or_default(), actor());
-        return match proxy_hdr(&collector_url(), "collector", &method, &path, body_bytes, &extra) {
-            Ok((code, b)) => {
-                if code == 200 && method == "POST" {
-                    let resp: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
-                    if let Some(ev) = resp["event"].as_str() {
-                        emit(ev, &new_id("collector"), json!({"path": path}));
                     }
                 }
                 respond(&mut stream, code, "application/json", &b)

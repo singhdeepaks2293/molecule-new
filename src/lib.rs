@@ -7,7 +7,6 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::sync::Once;
 
-pub mod collector;
 pub const ROLES: [&str; 8] = ["admin", "operator", "viewer", "provisioning",
     "operations", "l1", "l2", "l3"];
 
@@ -31,47 +30,12 @@ pub fn can(role: &str, perm: &str) -> bool {
         "vault.seal" => net_full || matches!(role, "provisioning" | "l2"),
         "vault.profile.write" => net_full || role == "provisioning",
         "identity.admin" => role == "admin",
-        "collector.run" => net_full || matches!(role, "l1" | "l2" | "operations"),
-        "collector.template.write" => net_full || matches!(role, "provisioning" | "l2"),
-        "collector.approve" => net_full,
-        "sot.edit" => net_full || matches!(role, "provisioning" | "l2"),
-        // ForgeSoT shares the Molecule login (no second login): every
-        // Molecule role reads intended state; write follows sot.edit;
-        // delete is Admin/Operator/L3; system/admin entities Admin only.
-        "forgesot.read" => ROLES.contains(&role),
-        "forgesot.write" => net_full || matches!(role, "provisioning" | "l2"),
-        "forgesot.delete" => net_full,
-        "forgesot.admin" => role == "admin",
         _ => false,
-    }
-}
-
-/// ForgeSoT access decision for one proxied request. `rest` is the path
-/// after `/api/forgesot/` (== ForgeSoT `/api/v1/<rest>`). Returns the
-/// granted permission name, or None = deny. ForgeSoT itself only knows
-/// token/session auth (no trusted-user header), so the Molecule proxy
-/// is the enforcement point; the service token stays server-side.
-pub fn forgesot_perm(role: &str, method: &str, rest: &str) -> Option<&'static str> {
-    let entity = rest.split('/').next().unwrap_or("");
-    // No second login: ForgeSoT auth endpoints are never proxied
-    // (auth/me is answered by the proxy from the Molecule session).
-    if entity == "auth" { return None; }
-    // Identity/system entities: Admin only, even to read — the shared
-    // service token must never let a non-admin mint ForgeSoT users/tokens.
-    if matches!(entity, "user" | "group" | "permission" | "api_token") {
-        return can(role, "forgesot.admin").then_some("forgesot.admin");
-    }
-    match method {
-        "GET" | "HEAD" => can(role, "forgesot.read").then_some("forgesot.read"),
-        "DELETE" => can(role, "forgesot.delete").then_some("forgesot.delete"),
-        "POST" | "PUT" | "PATCH" =>
-            can(role, "forgesot.write").then_some("forgesot.write"),
-        _ => None,
     }
 }
 pub fn roles_json() -> Value {
     let perms = ["view", "discovery.run", "device.import", "device.remove",
-        "vault.list", "vault.seal", "vault.profile.write", "identity.admin", "logs.view", "collector.run", "collector.template.write", "collector.approve", "sot.edit", "forgesot.read", "forgesot.write", "forgesot.delete", "forgesot.admin"];
+        "vault.list", "vault.seal", "vault.profile.write", "identity.admin", "logs.view"];
     json!({"roles": ROLES.iter().map(|r| json!({
         "id": r, "label": role_label(r), "mfa_required": *r != "viewer",
         "permissions": perms.iter().filter(|p| can(r, p)).collect::<Vec<_>>(),
@@ -196,18 +160,6 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
   created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
   last_seen BIGINT NOT NULL, ip TEXT NOT NULL DEFAULT '');
-CREATE TABLE IF NOT EXISTS collector_state (
-  id INT PRIMARY KEY CHECK(id=1), data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
-CREATE TABLE IF NOT EXISTS raw_artifacts (
-  id TEXT PRIMARY KEY, device_key TEXT NOT NULL, command_id TEXT NOT NULL,
-  sha256 TEXT NOT NULL, raw TEXT NOT NULL, created_at BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS observations (
-  id TEXT PRIMARY KEY, device_key TEXT NOT NULL, verb TEXT NOT NULL,
-  raw_artifact_id TEXT REFERENCES raw_artifacts(id) ON DELETE RESTRICT,
-  parser_template_id TEXT, parser_version TEXT, status TEXT NOT NULL,
-  normalized JSONB NOT NULL DEFAULT '[]'::jsonb, created_at BIGINT NOT NULL);
-CREATE TABLE IF NOT EXISTS sot_records (
-  device_key TEXT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');
@@ -255,31 +207,6 @@ mod tests {
         assert!(can("operations", "device.remove") && !can("operations", "device.import"));
         assert!(can("operator", "vault.profile.write"));
         assert!(!can("nobody", "view"));
-    }
-    #[test]
-    fn forgesot_shares_molecule_login_roles() {
-        // Viewer/L1/Operations read intended state, never write.
-        for r in ["viewer", "l1", "operations"] {
-            assert_eq!(forgesot_perm(r, "GET", "device"), Some("forgesot.read"), "{r}");
-            assert_eq!(forgesot_perm(r, "POST", "device"), None, "{r}");
-            assert_eq!(forgesot_perm(r, "DELETE", "device/1"), None, "{r}");
-        }
-        // Operator/L2/L3 (+Provisioning per sot.edit) write; L2/Prov no delete.
-        for r in ["operator", "l2", "l3", "provisioning"] {
-            assert_eq!(forgesot_perm(r, "PATCH", "device/1"), Some("forgesot.write"), "{r}");
-        }
-        assert_eq!(forgesot_perm("operator", "DELETE", "device/1"), Some("forgesot.delete"));
-        assert_eq!(forgesot_perm("l3", "DELETE", "device/1"), Some("forgesot.delete"));
-        assert_eq!(forgesot_perm("l2", "DELETE", "device/1"), None);
-        assert_eq!(forgesot_perm("provisioning", "DELETE", "device/1"), None);
-        // Admin full, incl. system entities; nobody else touches them.
-        assert_eq!(forgesot_perm("admin", "POST", "api_token"), Some("forgesot.admin"));
-        assert_eq!(forgesot_perm("operator", "GET", "user"), None);
-        assert_eq!(forgesot_perm("l3", "POST", "user"), None);
-        // No second login, unknown role/method denied.
-        assert_eq!(forgesot_perm("admin", "POST", "auth/login"), None);
-        assert_eq!(forgesot_perm("nobody", "GET", "device"), None);
-        assert_eq!(forgesot_perm("admin", "OPTIONS", "device"), None);
     }
     #[test]
     fn totp_rfc6238_vector() {
