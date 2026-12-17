@@ -72,19 +72,6 @@ never in prod. OIDC/LDAP are planned, not built.
   SSH profile, probes run on the jump host).
 - Import selected devices into the **Devices** tab (dedupe by IP; type
   and credential profile saved, never secrets).
-- **Raw collection on import:** adding a device automatically SSHes to it
-  (discovery container, hostNetwork; Vault credential leased service-to-
-  service, never shown) and runs only this fixed read-only set:
-  `show version`, `show vlan brief`, `show ip interface brief`,
-  `show ip route`, `show mac address-table`, `show running-config`.
-  Output is saved **raw, not parsed** — snapshot id, command, status,
-  size and SHA-256 per command (Postgres `collection_jobs` +
-  `raw_snapshots`, or `collections.json` file fallback). Devices →
-  **Raw outputs** shows job status and each raw snapshot; **Run commands
-  again** re-collects. No credential profile = collection skipped with
-  reason. Events: `collection.started/completed/failed` (no raw, no
-  secrets). Direct SSH only for now — jump-host devices collect direct
-  and fail honestly if unreachable.
 
 ## Vault
 
