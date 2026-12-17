@@ -7,6 +7,9 @@ services:
       DISCOVERY_URL: http://127.0.0.1:8081
       VAULT_URL: http://127.0.0.1:8082
       IAM_URL: http://127.0.0.1:8083
+      COLLECTOR_URL: http://127.0.0.1:8084
+      FORGESOT_URL: http://127.0.0.1:8085
+      NETSOT_URL: http://127.0.0.1:8086
       DATABASE_URL: postgres://molecule:change-me-in-prod@127.0.0.1:5432/molecule
       DATA_DIR: /data
     network_mode: host
@@ -48,7 +51,34 @@ services:
       POSTGRES_PASSWORD: change-me-in-prod
     network_mode: host
     volumes: [molecule-db:/var/lib/postgresql/data]
+  collector:
+    build: { context: ., dockerfile: Dockerfile.collector }
+    image: molecule-collector:current
+    restart: unless-stopped
+    environment:
+      VAULT_URL: http://127.0.0.1:8082
+      VAULT_INTERNAL_TOKEN: "change-me-in-prod"
+      DATABASE_URL: "postgres://molecule:change-me-in-prod@127.0.0.1:5432/molecule"
+      DATA_DIR: /data
+    network_mode: host
+    volumes: [molecule-collector-data:/data]
+    depends_on: [postgres, vault]
+  # ForgeSoT: build from github.com/singhdeepaks2293/forgesot
+  #   docker build -t molecule-forgesot:current <forgesot-checkout>
+  forgesot:
+    image: molecule-forgesot:current
+    restart: unless-stopped
+    command: ["serve", "--api-only", "--bind", "0.0.0.0:8085", "--db", "/data/forgesot.db", "--insecure-http"]
+    network_mode: host
+    volumes: [molecule-forgesot-data:/data]
+  # netsot: build from github.com/singhdeepaks2293/netsot (uvicorn netsot.api:app)
+  netsot:
+    image: molecule-netsot:current
+    restart: unless-stopped
+    network_mode: host
 volumes:
   molecule-data:
+  molecule-collector-data:
+  molecule-forgesot-data:
   molecule-vault-data:
   molecule-db:

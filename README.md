@@ -183,3 +183,68 @@ import, seal/unseal, secrets absent from events/devices/vault files);
 lab k3s rollout at `192.168.1.18:30880` (health `vault:true`, awaiting
 user Initialize); prod discovery works. Not yet verified: live SNMP
 device-type classification on the real switch.
+
+## Collector / TextFSM / Template variants / Parser fixes / SoT
+
+New pages only — Devices, Discovery, Vault, Identity, Logs unchanged.
+Network adds **Collector, TextFSM parsers, Template variants,
+Parser fixes, First import & drift**; new **Source of Truth** group
+adds **ForgeSoT** and **External SoT · netsot**. No Route-flow/demo pages.
+
+- **Collector** container :8084, hostNetwork, ClusterIP only. Owns
+  commands registry (read-only `show`/`display` allowlist, no chaining),
+  SSH fetch via 60s Vault lease (sshpass env / 0600 key temp, deleted),
+  raw artifacts (SHA-256, config secrets redacted), observed revisions.
+  Seeded IOS-XE commands: identity, vlans, neighbours, arp, routes
+  (incl. `admin_distance`/`metric`), config — each with a published
+  base TextFSM template + golden fixture.
+- **Template variants**: many templates per command scoped by host pin /
+  OS / version range / tag / hardware / explicit base fallback, use-for
+  device/SoT/both, add + clone in GUI, select parser in TextFSM page.
+  Resolver: OS gate → host pin absolute → subsumption → explicit
+  priority among incomparable → tie/no-match **fail closed** (raw kept,
+  unparsed, Parser fixes queue). Explicit fallback flagged
+  `parsed_via_fallback`. Publish blocked by golden-fixture failure,
+  output-contract failure, or overlap lint.
+- **TextFSM parsers GUI**: edit template + raw, live records +
+  normalized JSON, save draft, publish version (bump).
+- **SoT linking**: main-key dropdown → subkey dropdown → instance-map
+  selector←source + transform, compiled-key preview,
+  `writes: observed` / `authority: human` chips.
+- **First import & drift**: first collect = proposal; approve once
+  creates SoT record. Later collects update observed only; manual SoT
+  edit → drift, SoT kept, never auto-overwritten/deleted. Decide
+  Keep SoT / Approve observed (audited events).
+- **Parser fixes**: report → fix in TextFSM GUI → publish → re-parse
+  stored raw dry-run (no device, no lease) → diff → approve → rollback.
+- Persistence: Postgres `collector_state` + `raw_artifacts` /
+  `observations` (FK RESTRICT) / `sot_records` tables (expand-only
+  migration); file fallback `collector.json` without `DATABASE_URL`.
+- Roles: `collector.run` (not Viewer/Provisioning), template write
+  (Admin/Operator/L3/Provisioning/L2), approve (Admin/Operator/L3),
+  SoT edit (Admin/Operator/L3/Provisioning/L2). Server-side in frontend.
+
+### ForgeSoT + netsot integration slice
+- ForgeSoT API-only internal service :8085 (`FORGESOT_URL`), Molecule
+  GUI entity browser via `/api/forgesot/*` → `/api/v1/*` proxy.
+  Image built from singhdeepaks2293/forgesot as `molecule-forgesot:current`.
+  First run: `forgesot init --db /data/forgesot.db` with
+  `FORGESOT_ADMIN_USER/PASSWORD` env, create token
+  (`forgesot token create …`), set `FORGESOT_TOKEN` on frontend.
+  Without token, schema/browse return ForgeSoT 401 (honest, shown in GUI).
+- netsot sidecar :8086 (`NETSOT_URL`), GUI connect form (token / basic /
+  API-key / OAuth2 / none — credential from Vault profile only),
+  adapter list + compare plan via `/api/netsot/*`. Image built from
+  singhdeepaks2293/netsot as `molecule-netsot:current`
+  (`uvicorn netsot.api:app --port 8086`). Push/apply requires netsot
+  write opt-in; no auto-overwrite/delete in Molecule layer.
+- Gaps: ForgeSoT token provisioning not yet GUI-automated; netsot
+  approve→apply write path and discovery document-in-both are UI/API
+  slice only (compare shown, apply gated on adapter write opt-in);
+  collector schedules/bulk, jump-host collect, generic-SNMP adapter,
+  firewall verbs not yet built. Real switch collect not yet verified.
+
+Rollout adds: build `Dockerfile.collector`, build/import
+`molecule-collector:current` (+ forgesot/netsot images), label node
+first (collector reuses `molecule/discovery=true`), apply, restart
+frontend+collector. Do not stop WebConsole/NetBox.

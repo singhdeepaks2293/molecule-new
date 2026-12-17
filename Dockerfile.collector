@@ -1,0 +1,13 @@
+FROM rust:1-slim AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY static ./static
+RUN cargo build --release --bin collector
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-client sshpass && rm -rf /var/lib/apt/lists/* && useradd -r -u 10001 app && mkdir -p /data && chown app /data
+COPY --from=build /src/target/release/collector /usr/local/bin/collector
+USER app
+ENV PORT=8084 DATA_DIR=/data
+EXPOSE 8084
+CMD ["collector"]

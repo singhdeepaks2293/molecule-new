@@ -74,3 +74,10 @@ probes leave from the node/host IP, so device subnets are reachable.
   `vault-internal` token placeholder before apply)
 
 - IAM container (login, TOTP MFA, lockout, sessions, 8 roles) + Postgres (devices/events/users/sessions); collapsible Network/Identity nav + Logs tab.
+
+## Collector + Source of Truth (added)
+Collector :8084 hostNetwork (commands/TextFSM variants/resolver/raw/
+observed/first-import/drift/parser-fixes), ForgeSoT API-only :8085,
+netsot sidecar :8086. Frontend proxies all three with role checks;
+browser never talks to them directly. Existing Devices/Discovery/
+Vault/Identity/Logs unchanged; new nav pages only.

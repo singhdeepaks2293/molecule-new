@@ -1,0 +1,5 @@
+{"date":"2026-12-18","cargo_test":"35 passed (13 lib incl 9 collector core, 2 collector bin, 14 discovery, 3 frontend, 3 vault)",
+"localhost_e2e":"collector :18084 health ok; state 6 commands/6 templates/10 sot catalog; collect routes+config manual-raw -> first_import_proposal, admin_distance 1 metric 0, allowed_vlans [1,15,20,99]; first-import approve ok",
+"forgesot":"init 113 entity types; api-only healthz ok; /api/v1/schema 401 without token (expected)",
+"netsot":"not run locally (uvicorn absent in VM); wiring + GUI slice only",
+"ui_js":"node syntax ok","yaml":"compose+k8s parse ok","dockerfile_copy_audit":"all Dockerfiles COPY Cargo.toml/Cargo.lock/src/static; include_str static/index.html covered"}

@@ -7,6 +7,7 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::sync::Once;
 
+pub mod collector;
 pub const ROLES: [&str; 8] = ["admin", "operator", "viewer", "provisioning",
     "operations", "l1", "l2", "l3"];
 
@@ -30,12 +31,16 @@ pub fn can(role: &str, perm: &str) -> bool {
         "vault.seal" => net_full || matches!(role, "provisioning" | "l2"),
         "vault.profile.write" => net_full || role == "provisioning",
         "identity.admin" => role == "admin",
+        "collector.run" => net_full || matches!(role, "l1" | "l2" | "operations"),
+        "collector.template.write" => net_full || matches!(role, "provisioning" | "l2"),
+        "collector.approve" => net_full,
+        "sot.edit" => net_full || matches!(role, "provisioning" | "l2"),
         _ => false,
     }
 }
 pub fn roles_json() -> Value {
     let perms = ["view", "discovery.run", "device.import", "device.remove",
-        "vault.list", "vault.seal", "vault.profile.write", "identity.admin", "logs.view"];
+        "vault.list", "vault.seal", "vault.profile.write", "identity.admin", "logs.view", "collector.run", "collector.template.write", "collector.approve", "sot.edit"];
     json!({"roles": ROLES.iter().map(|r| json!({
         "id": r, "label": role_label(r), "mfa_required": *r != "viewer",
         "permissions": perms.iter().filter(|p| can(r, p)).collect::<Vec<_>>(),
@@ -160,6 +165,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
   created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
   last_seen BIGINT NOT NULL, ip TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS collector_state (
+  id INT PRIMARY KEY CHECK(id=1), data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS raw_artifacts (
+  id TEXT PRIMARY KEY, device_key TEXT NOT NULL, command_id TEXT NOT NULL,
+  sha256 TEXT NOT NULL, raw TEXT NOT NULL, created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS observations (
+  id TEXT PRIMARY KEY, device_key TEXT NOT NULL, verb TEXT NOT NULL,
+  raw_artifact_id TEXT REFERENCES raw_artifacts(id) ON DELETE RESTRICT,
+  parser_template_id TEXT, parser_version TEXT, status TEXT NOT NULL,
+  normalized JSONB NOT NULL DEFAULT '[]'::jsonb, created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS sot_records (
+  device_key TEXT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');

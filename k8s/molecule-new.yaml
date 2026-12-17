@@ -64,6 +64,9 @@ spec:
             - { name: DISCOVERY_URL, value: "http://discovery.molecule.svc.cluster.local:8081" }
             - { name: VAULT_URL, value: "http://vault.molecule.svc.cluster.local:8082" }
             - { name: IAM_URL, value: "http://iam.molecule.svc.cluster.local:8083" }
+            - { name: COLLECTOR_URL, value: "http://collector.molecule.svc.cluster.local:8084" }
+            - { name: FORGESOT_URL, value: "http://forgesot.molecule.svc.cluster.local:8085" }
+            - { name: NETSOT_URL, value: "http://netsot.molecule.svc.cluster.local:8086" }
             - name: DATABASE_URL
               valueFrom: { secretKeyRef: { name: molecule-db, key: url } }
           volumeMounts: [{ name: data, mountPath: /data }]
@@ -206,3 +209,100 @@ metadata: { name: iam, namespace: molecule }
 spec:
   selector: { app: iam }
   ports: [{ port: 8083, targetPort: 8083 }]
+
+---
+# Collector: hostNetwork like discovery, read-only SSH, Vault lease.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: collector-data, namespace: molecule }
+spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: collector, namespace: molecule }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: collector } }
+  template:
+    metadata: { labels: { app: collector } }
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector: { molecule/discovery: "true" }
+      containers:
+        - name: collector
+          image: molecule-collector:current
+          imagePullPolicy: Never
+          ports: [{ containerPort: 8084 }]
+          env:
+            - { name: PORT, value: "8084" }
+            - { name: DATA_DIR, value: /data }
+            - { name: VAULT_URL, value: "http://vault.molecule.svc.cluster.local:8082" }
+            - name: VAULT_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: vault-internal, key: token } }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: molecule-db, key: url } }
+          volumeMounts: [{ name: data, mountPath: /data }]
+          readinessProbe: { httpGet: { path: /health, port: 8084 }, initialDelaySeconds: 2 }
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: collector-data } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: collector, namespace: molecule }
+spec: { selector: { app: collector }, ports: [{ port: 8084, targetPort: 8084 }] }
+---
+# ForgeSoT API-only (image built from singhdeepaks2293/forgesot)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: forgesot-data, namespace: molecule }
+spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 1Gi } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: forgesot, namespace: molecule }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: forgesot } }
+  template:
+    metadata: { labels: { app: forgesot } }
+    spec:
+      containers:
+        - name: forgesot
+          image: molecule-forgesot:current
+          imagePullPolicy: Never
+          args: ["serve", "--api-only", "--bind", "0.0.0.0:8085", "--db", "/data/forgesot.db", "--insecure-http"]
+          ports: [{ containerPort: 8085 }]
+          volumeMounts: [{ name: data, mountPath: /data }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8085 }, initialDelaySeconds: 2 }
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: forgesot-data } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: forgesot, namespace: molecule }
+spec: { selector: { app: forgesot }, ports: [{ port: 8085, targetPort: 8085 }] }
+---
+# netsot sidecar (image built from singhdeepaks2293/netsot, uvicorn :8086)
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: netsot, namespace: molecule }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: netsot } }
+  template:
+    metadata: { labels: { app: netsot } }
+    spec:
+      containers:
+        - name: netsot
+          image: molecule-netsot:current
+          imagePullPolicy: Never
+          ports: [{ containerPort: 8086 }]
+          readinessProbe: { httpGet: { path: /health, port: 8086 }, initialDelaySeconds: 2 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: netsot, namespace: molecule }
+spec: { selector: { app: netsot }, ports: [{ port: 8086, targetPort: 8086 }] }
