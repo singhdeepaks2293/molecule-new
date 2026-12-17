@@ -158,6 +158,13 @@ td.sel input{width:17px;height:17px;accent-color:var(--highlight);margin:0;verti
 .done ul{margin:6px 0 0;padding-left:18px}
 .foot{color:var(--muted);font-size:12.5px;margin-top:16px}
 
+
+nav .group{width:100%;text-align:left;border:0;background:none;padding:10px 10px 4px;font-weight:700;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);min-height:36px}
+nav .group::after{content:" ▾"} nav .group[aria-expanded="false"]::after{content:" ▸"}
+nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-size:13px;border-top:1px solid var(--border);margin-top:12px}
+.loginwrap{min-height:100vh;display:grid;place-items:center;padding:20px}
+.logincard{width:min(400px,100%);background:var(--surface);border-radius:8px;box-shadow:var(--shadow);padding:24px}
+.logincard h1{margin-bottom:4px}.logincard .grid{grid-template-columns:1fr}
 @media (max-width:720px){
   .app{grid-template-columns:1fr}
   nav{display:flex;flex-wrap:wrap;gap:2px;border-right:0;border-bottom:1px solid var(--border);padding:10px}
@@ -179,12 +186,49 @@ td.sel input{width:17px;height:17px;accent-color:var(--highlight);margin:0;verti
 </style>
 </head>
 <body>
-<div class="app">
-  <nav aria-label="molecule-new">
+<div class="loginwrap hidden" id="loginWrap">
+ <div class="logincard">
+  <h1>Molecule</h1><p class="sub" id="loginSub">Sign in to continue.</p>
+  <div id="setupBox" class="hidden">
+    <p class="note"><b>First run:</b> create the Admin account.</p>
+    <div class="grid"><div><label for="setupUser">Admin username</label><input type="text" id="setupUser" value="admin" autocomplete="username"></div>
+    <div><label for="setupPass">Password <small>(min 8)</small></label><input type="password" id="setupPass" autocomplete="new-password"></div></div>
+    <div class="row"><button type="button" class="btn primary" id="setupBtn">Create Admin</button><span class="status" id="setupMsg"></span></div>
+  </div>
+  <div id="loginBox">
+    <div class="grid"><div><label for="loginUser">Username</label><input type="text" id="loginUser" autocomplete="username"></div>
+    <div><label for="loginPass">Password</label><input type="password" id="loginPass" autocomplete="current-password"></div></div>
+    <div class="row"><button type="button" class="btn primary" id="loginBtn">Sign in</button><span class="status" id="loginMsg" role="status"></span></div>
+  </div>
+  <div id="mfaBox" class="hidden">
+    <p class="note" id="mfaNote">Enter the 6-digit code from your authenticator app.</p>
+    <div id="enrollBox" class="hidden"><p class="note">MFA enrollment required. Add this secret to your authenticator app:</p>
+      <p class="mono" id="enrollSecret" style="word-break:break-all"></p>
+      <p class="note mono" id="enrollUri" style="word-break:break-all"></p></div>
+    <div class="grid"><div><label for="mfaCode">MFA code</label><input type="text" id="mfaCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div></div>
+    <div class="row"><button type="button" class="btn primary" id="mfaBtn">Verify</button><span class="status" id="mfaMsg" role="status"></span></div>
+  </div>
+ </div>
+</div>
+<div class="app hidden" id="appRoot">
+  <nav aria-label="Molecule">
     <div class="brand">Molecule</div>
-    <a href="#" id="navDevices">Devices</a>
-    <a href="#" id="navDiscovery" class="active" aria-current="page">Discovery</a>
-    <a href="#" id="navVault">Vault</a>
+    <button type="button" class="group" id="grpNetwork" aria-expanded="true">Network</button>
+    <div class="kids" id="kidsNetwork">
+      <a href="#" id="navDevices">Devices</a>
+      <a href="#" id="navDiscovery" class="active" aria-current="page">Discovery</a>
+      <a href="#" id="navVault">Vault</a>
+    </div>
+    <button type="button" class="group" id="grpIdentity" aria-expanded="true">Identity</button>
+    <div class="kids" id="kidsIdentity">
+      <a href="#" id="navUsers">Users</a>
+      <a href="#" id="navRoles">Roles</a>
+      <a href="#" id="navSessions">Sessions</a>
+      <a href="#" id="navMfa">MFA</a>
+    </div>
+    <a href="#" id="navLogs" style="margin-top:10px">Logs</a>
+    <div class="userchip"><b id="meName">…</b><br><span id="meRole"></span><br>
+      <button type="button" class="linkbtn" id="logoutBtn">Log out</button></div>
   </nav>
 
   <main>
@@ -398,6 +442,53 @@ td.sel input{width:17px;height:17px;accent-color:var(--highlight);margin:0;verti
       <table id="profTbl" class="hidden"><thead><tr><th>Name</th><th>Type</th><th>Secret</th><th>Profile ID</th><th></th></tr></thead><tbody id="profBody"></tbody></table></div>
     </section>
    </section>
+
+   <section id="viewUsers" class="hidden">
+    <h1>Users</h1><p class="sub">Identity accounts and roles. Admin only.</p>
+    <section class="frame"><h2>Add user</h2><div class="grid">
+      <div><label for="newUser">Username</label><input type="text" id="newUser" autocomplete="off"></div>
+      <div><label for="newPass">Password <small>(min 8)</small></label><input type="password" id="newPass" autocomplete="new-password"></div>
+      <div><label for="newRole">Role</label><select id="newRole"></select></div></div>
+      <div class="row"><button type="button" class="btn primary" id="addUserBtn">Add user</button><span class="status" id="userMsg"></span></div></section>
+    <div class="tablewrap"><table><thead><tr><th>User</th><th>Role</th><th>MFA</th><th>Status</th><th>Actions</th></tr></thead><tbody id="usersBody"></tbody></table></div>
+   </section>
+   <section id="viewRoles" class="hidden">
+    <h1>Roles</h1><p class="sub">Eight roles. MFA required for all except Viewer.</p>
+    <div class="tablewrap"><table><thead><tr><th>Role</th><th>MFA</th><th>Permissions</th></tr></thead><tbody id="rolesBody"></tbody></table></div>
+   </section>
+   <section id="viewSessions" class="hidden">
+    <h1>Sessions</h1><p class="sub">Active login sessions. Revoke to log a session out.</p>
+    <div class="tablewrap"><table><thead><tr><th>User</th><th>IP</th><th>Created</th><th>Last seen</th><th>Expires</th><th></th></tr></thead><tbody id="sessionsBody"></tbody></table></div>
+   </section>
+   <section id="viewMfa" class="hidden">
+    <h1>MFA</h1><p class="sub">TOTP authenticator for your account.</p>
+    <section class="frame"><p class="note" id="mfaStatus">Checking…</p>
+      <div class="row"><button type="button" class="btn" id="enrollBtn">Enroll / re-enroll authenticator</button><span class="status" id="enrollMsg"></span></div>
+      <div id="enroll2" class="hidden"><p class="note">Secret:</p><p class="mono" id="enrollSecret2" style="word-break:break-all"></p>
+      <div class="grid"><div><label for="enrollCode">Code from app</label><input type="text" id="enrollCode" inputmode="numeric" maxlength="6"></div></div>
+      <div class="row"><button type="button" class="btn primary" id="enrollVerifyBtn">Verify enrollment</button></div></div>
+    </section>
+    <section class="frame"><h2>Change password</h2><div class="grid">
+      <div><label for="curPass">Current password</label><input type="password" id="curPass" autocomplete="current-password"></div>
+      <div><label for="newPass2">New password <small>(min 8)</small></label><input type="password" id="newPass2" autocomplete="new-password"></div></div>
+      <div class="row"><button type="button" class="btn" id="changePassBtn">Change password</button><span class="status" id="passMsg"></span></div></section>
+   </section>
+   <section id="viewLogs" class="hidden">
+    <h1>Logs</h1><p class="sub">All system events: login/logout/MFA, users/roles, discovery, devices, Vault. Append-only, secrets never included.</p>
+    <div class="filters" id="logFilters">
+      <button type="button" class="chip" data-cat="" aria-pressed="true">All</button>
+      <button type="button" class="chip" data-cat="auth." aria-pressed="false">Auth</button>
+      <button type="button" class="chip" data-cat="session." aria-pressed="false">Sessions</button>
+      <button type="button" class="chip" data-cat="user." aria-pressed="false">Users</button>
+      <button type="button" class="chip" data-cat="role." aria-pressed="false">Roles</button>
+      <button type="button" class="chip" data-cat="discovery." aria-pressed="false">Discovery</button>
+      <button type="button" class="chip" data-cat="device." aria-pressed="false">Devices</button>
+      <button type="button" class="chip" data-cat="vault." aria-pressed="false">Vault</button>
+      <button type="button" class="btn" id="logsRefresh">Refresh</button>
+      <button type="button" class="btn" id="logsDownload">Download JSON</button>
+    </div>
+    <div class="tablewrap"><table><thead><tr><th>#</th><th>Time</th><th>Event</th><th>Actor</th><th>Detail</th></tr></thead><tbody id="logsBody"></tbody></table></div>
+   </section>
   </main>
 </div>
 
@@ -457,9 +548,14 @@ $('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList
 $('cancelBtn').onclick=async()=>{if(job)await api('/api/scan/'+job+'/cancel',{})};
 $('selectReady').onclick=()=>{devices.forEach(d=>d.selected=!!d.ssh);render()};
 $('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents()}catch(e){alert(e.message)}};
-function show(v){for(const[n,id]of[['devices','Devices'],['discovery','Discovery'],['vault','Vault']]){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
- if(v==='devices')loadDevices();else if(v==='vault')loadVault();else{loadEvents();loadProfiles()}}
-$('navDevices').onclick=e=>{e.preventDefault();show('devices')};$('navDiscovery').onclick=e=>{e.preventDefault();show('discovery')};$('navVault').onclick=e=>{e.preventDefault();show('vault')};
+const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],['users','Users'],['roles','Roles'],['sessions','Sessions'],['mfa','Mfa'],['logs','Logs']];
+function show(v){for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
+ if(v==='devices')loadDevices();else if(v==='vault')loadVault();
+ else if(v==='users')loadUsers();else if(v==='roles')loadRoles();
+ else if(v==='sessions')loadSessions();else if(v==='mfa')loadMfa();else if(v==='logs')loadLogs();
+ else{loadEvents();loadProfiles()}}
+for(const[n,id]of VIEWS)$('nav'+id).onclick=e=>{e.preventDefault();show(n)};
+for(const g of['Network','Identity'])$('grp'+g).onclick=()=>{const k=$('kids'+g),open=k.classList.toggle('hidden')===false;$('grp'+g).setAttribute('aria-expanded',open)};
 async function loadDevices(){try{const r=await fetch('/api/devices');const d=await r.json();const devs=d.devices||[];$('devEmpty').classList.toggle('hidden',devs.length>0);$('devTbl').classList.toggle('hidden',!devs.length);
 $('devBody').innerHTML=devs.map(x=>`<tr class="dev"><td><span class="host mono">${x.ip}</span><span class="host"><small>${esc(x.hostname||'')}</small></span></td><td data-l="Type">${esc(x.device_type||'Unknown')}</td><td data-l="ICMP">${pill(x.icmp,true)}</td><td data-l="SSH">${pill(x.ssh,true)}</td><td data-l="SNMP">${pill(x.snmp,true)}</td><td data-l="Credential">${esc(x.credential_profile_name||x.credential_profile_id||'—')}</td><td data-l="Found in" class="mono">${esc(x.found_in||'')}</td><td data-l="Via">${esc(x.via||'')}</td><td><button class="btn" data-del="${x.ip}">Remove</button></td></tr>`).join('')}catch(e){}}
 $('devBody').onclick=async e=>{const b=e.target.closest('[data-del]');if(b){await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});loadDevices()}};
@@ -511,7 +607,81 @@ $('profBody').onclick=async e=>{const b=e.target.closest('[data-profdel]');if(!b
  if(!confirm('Delete this credential profile?'))return;
  const r=await fetch('/api/vault/profiles/'+b.dataset.profdel,{method:'DELETE'});
  const d=await r.json();if(!r.ok){alert(d.error||r.status);return}loadVault();loadEvents()};
-loadDevices();loadEvents();loadProfiles();
+
+// ---- login / identity ----
+let me=null,perms=[],mfaToken=null,logCat='',lastLogs=[];
+const canDo=p=>perms.includes(p);
+function gate(){const map={scanBtn:'discovery.run',testJump:'discovery.run',importBtn:'device.import',selectReady:'device.import',vaultInit:'vault.seal',vaultSeal:'vault.seal',vaultUnseal:'vault.seal',profAdd:'vault.profile.write',addUserBtn:'identity.admin'};
+ for(const[id,p]of Object.entries(map)){const el=$(id);if(el)el.disabled=!canDo(p)}
+ if(!canDo('identity.admin'))$('userMsg').textContent='Admin role required to manage users.'}
+async function boot(){try{const st=await(await fetch('/api/auth/status')).json();
+  if(!st.initialized){$('loginWrap').classList.remove('hidden');$('setupBox').classList.remove('hidden');$('loginBox').classList.add('hidden');return}
+  const r=await fetch('/api/auth/me');
+  if(!r.ok){$('loginWrap').classList.remove('hidden');return}
+  const d=await r.json();enterApp(d)}catch(e){$('loginWrap').classList.remove('hidden');$('loginMsg').textContent='IAM unreachable: '+e.message}}
+function enterApp(d){me=d.user;perms=d.permissions||[];$('loginWrap').classList.add('hidden');$('appRoot').classList.remove('hidden');
+ $('meName').textContent=me.username;$('meRole').textContent=me.role_label+' ('+me.role+')';gate();loadDevices();loadEvents();loadProfiles();loadRoles()}
+$('setupBtn').onclick=async()=>{try{await api('/api/auth/setup',{username:$('setupUser').value.trim(),password:$('setupPass').value});
+ $('setupBox').classList.add('hidden');$('loginBox').classList.remove('hidden');$('loginUser').value=$('setupUser').value;$('loginMsg').className='status ok';$('loginMsg').textContent='Admin created — sign in (MFA enrollment next).'}
+ catch(e){$('setupMsg').className='status bad';$('setupMsg').textContent=e.message}};
+async function doLogin(){const m=$('loginMsg');m.className='status';m.textContent='Signing in…';
+ try{const d=await api('/api/auth/login',{username:$('loginUser').value.trim(),password:$('loginPass').value});
+  $('loginPass').value='';
+  if(d.mfa_required||d.mfa_enroll_required){mfaToken=d.mfa_token;$('loginBox').classList.add('hidden');$('mfaBox').classList.remove('hidden');
+   if(d.mfa_enroll_required){$('enrollBox').classList.remove('hidden');$('enrollSecret').textContent=d.secret;$('enrollUri').textContent=d.otpauth;
+    $('mfaNote').textContent='MFA is required for your role. Enroll, then enter the code.'}
+   $('mfaCode').focus();return}
+  enterApp(d)}catch(e){m.className='status bad';m.textContent=e.message}}
+$('loginBtn').onclick=doLogin;$('loginPass').onkeydown=e=>{if(e.key==='Enter')doLogin()};
+$('mfaBtn').onclick=async()=>{try{const d=await api('/api/auth/mfa',{mfa_token:mfaToken,code:$('mfaCode').value.trim()});enterApp(d)}
+ catch(e){$('mfaMsg').className='status bad';$('mfaMsg').textContent=e.message}};
+$('logoutBtn').onclick=async()=>{await api('/api/auth/logout',{});location.reload()};
+async function loadRoles(){try{const d=await(await fetch('/api/iam/roles')).json();
+ $('rolesBody').innerHTML=d.roles.map(r=>`<tr><td><b>${esc(r.label)}</b><br><span class="mono">${esc(r.id)}</span></td><td>${r.mfa_required?'Required':'Optional'}</td><td>${r.permissions.map(esc).join(', ')}</td></tr>`).join('');
+ $('newRole').innerHTML=d.roles.map(r=>`<option value="${r.id}">${esc(r.label)}</option>`).join('')}catch(e){}}
+async function loadUsers(){loadRoles();try{const r=await fetch('/api/iam/users');const d=await r.json();
+ if(!r.ok)throw new Error(d.error||r.status);
+ $('usersBody').innerHTML=d.users.map(u=>`<tr><td><b>${esc(u.username)}</b></td>
+  <td><select data-role="${esc(u.username)}" ${canDo('identity.admin')?'':'disabled'}>${['admin','operator','viewer','provisioning','operations','l1','l2','l3'].map(x=>`<option ${x===u.role?'selected':''}>${x}</option>`).join('')}</select></td>
+  <td>${u.mfa_enrolled?'Enrolled':(u.mfa_required?'Required — pending':'Optional')}</td>
+  <td>${u.disabled?'Disabled':(u.locked?'Locked':'Active')}</td>
+  <td><button class="btn" data-disable="${esc(u.username)}" data-v="${u.disabled?0:1}">${u.disabled?'Enable':'Disable'}</button>
+  <button class="btn" data-mfareset="${esc(u.username)}">Reset MFA</button>
+  <button class="btn" data-unlock="${esc(u.username)}">Unlock</button>
+  <button class="btn" data-deluser="${esc(u.username)}">Delete</button></td></tr>`).join('')}
+ catch(e){$('usersBody').innerHTML=`<tr><td colspan="5"><div class="empty">${esc(e.message)}</div></td></tr>`}}
+$('addUserBtn').onclick=async()=>{try{await api('/api/iam/users',{username:$('newUser').value.trim(),password:$('newPass').value,role:$('newRole').value});
+ $('newUser').value='';$('newPass').value='';$('userMsg').className='status ok';$('userMsg').textContent='✓ user added';loadUsers()}
+ catch(e){$('userMsg').className='status bad';$('userMsg').textContent=e.message}};
+$('usersBody').onchange=async e=>{const s=e.target.closest('[data-role]');if(!s)return;
+ await fetch('/api/iam/users/'+s.dataset.role,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({role:s.value})});loadUsers()};
+$('usersBody').onclick=async e=>{const b=e.target.closest('button');if(!b)return;
+ if(b.dataset.disable!==undefined&&b.hasAttribute('data-disable'))await fetch('/api/iam/users/'+b.dataset.disable,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({disabled:b.dataset.v==='1'})});
+ else if(b.dataset.mfareset)await api('/api/iam/users/'+b.dataset.mfareset+'/mfa-reset',{});
+ else if(b.dataset.unlock)await api('/api/iam/users/'+b.dataset.unlock+'/unlock',{});
+ else if(b.dataset.deluser){if(!confirm('Delete user '+b.dataset.deluser+'?'))return;await fetch('/api/iam/users/'+b.dataset.deluser,{method:'DELETE'})}
+ else return;loadUsers()};
+async function loadSessions(){try{const d=await(await fetch('/api/iam/sessions')).json();
+ const t=x=>new Date(x*1000).toLocaleString();
+ $('sessionsBody').innerHTML=(d.sessions||[]).map(x=>`<tr><td>${esc(x.username)}</td><td class="mono">${esc(x.ip||'')}</td><td>${t(x.created_at)}</td><td>${t(x.last_seen)}</td><td>${t(x.expires_at)}</td><td><button class="btn" data-revoke="${esc(x.id)}">Revoke</button></td></tr>`).join('')||'<tr><td colspan="6"><div class="empty">No sessions.</div></td></tr>'}catch(e){}}
+$('sessionsBody').onclick=async e=>{const b=e.target.closest('[data-revoke]');if(b){await fetch('/api/iam/sessions/'+b.dataset.revoke,{method:'DELETE'});loadSessions()}};
+function loadMfa(){$('mfaStatus').innerHTML=me.mfa_enrolled?'<b>MFA enrolled</b> for '+esc(me.username)+'.':(me.mfa_required?'<b>MFA required</b> — enroll below.':'MFA optional for Viewer — enroll below if you want it.')}
+$('enrollBtn').onclick=async()=>{try{const d=await api('/api/auth/mfa/enroll',{});$('enroll2').classList.remove('hidden');$('enrollSecret2').textContent=d.secret+'  '+d.otpauth}
+ catch(e){$('enrollMsg').className='status bad';$('enrollMsg').textContent=e.message}};
+$('enrollVerifyBtn').onclick=async()=>{try{await api('/api/auth/mfa/enroll/verify',{code:$('enrollCode').value.trim()});
+ me.mfa_enrolled=true;loadMfa();$('enrollMsg').className='status ok';$('enrollMsg').textContent='✓ MFA enrolled'}
+ catch(e){$('enrollMsg').className='status bad';$('enrollMsg').textContent=e.message}};
+$('changePassBtn').onclick=async()=>{try{await api('/api/auth/password',{current:$('curPass').value,new:$('newPass2').value});
+ $('curPass').value='';$('newPass2').value='';$('passMsg').className='status ok';$('passMsg').textContent='✓ password changed'}
+ catch(e){$('passMsg').className='status bad';$('passMsg').textContent=e.message}};
+async function loadLogs(){try{const d=await(await fetch('/api/events?limit=500')).json();
+ lastLogs=(d.events||[]).filter(e=>!logCat||e.type.startsWith(logCat));
+ $('logsBody').innerHTML=lastLogs.slice().reverse().map(e=>`<tr><td>${e.seq}</td><td class="mono">${esc(e.ts)}</td><td class="mono">${esc(e.type)}</td><td>${esc(e.actor||'')}</td><td class="mono">${esc(JSON.stringify(e.data||{}))}</td></tr>`).join('')||'<tr><td colspan="5"><div class="empty">No events.</div></td></tr>'}catch(e){}}
+$('logFilters').onclick=e=>{const b=e.target.closest('[data-cat]');if(!b)return;logCat=b.dataset.cat;
+ [...$('logFilters').querySelectorAll('[data-cat]')].forEach(c=>c.setAttribute('aria-pressed',c===b));loadLogs()};
+$('logsRefresh').onclick=loadLogs;
+$('logsDownload').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lastLogs,null,2)],{type:'application/json'}));a.download='molecule-logs.json';a.click()};
+boot();
 </script>
 </body>
 </html>

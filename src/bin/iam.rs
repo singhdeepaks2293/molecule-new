@@ -1,0 +1,396 @@
+// Molecule IAM: lightweight Rust identity container (Keycloak/Zitadel/
+// Authelia/Authentik inspired, own implementation). Users, 8 roles,
+// Argon2id passwords, TOTP MFA, lockout, sessions — all in Postgres.
+// Every action emits a secret-free event to the shared events table.
+use molecule_new::*;
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+const SESSION_SECS: u64 = 12 * 3600;
+const IDLE_SECS: u64 = 2 * 3600;
+const LOCK_AFTER: i32 = 5;
+const LOCK_SECS: u64 = 15 * 60;
+
+fn emit(actor: &str, typ: &str, data: Value) { db_emit("iam", actor, typ, &new_id("auth"), data); }
+
+#[derive(Clone)]
+struct User { username: String, hash: String, role: String, disabled: bool,
+    mfa_secret: String, mfa_enrolled: bool, failed: i32, locked_until: i64 }
+fn get_user(c: &mut postgres::Client, name: &str) -> Option<User> {
+    c.query_opt("SELECT username,password_hash,role,disabled,mfa_secret,mfa_enrolled,failed,locked_until \
+                 FROM users WHERE username=$1", &[&name]).ok().flatten().map(|r| User {
+        username: r.get(0), hash: r.get(1), role: r.get(2), disabled: r.get(3),
+        mfa_secret: r.get(4), mfa_enrolled: r.get(5), failed: r.get(6), locked_until: r.get(7) })
+}
+fn user_json(u: &User) -> Value {
+    json!({"username": u.username, "role": u.role, "role_label": role_label(&u.role),
+        "disabled": u.disabled, "mfa_enrolled": u.mfa_enrolled,
+        "mfa_required": u.role != "viewer",
+        "locked": u.locked_until > now_secs() as i64})
+}
+fn create_user(c: &mut postgres::Client, name: &str, pw: &str, role: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|x| x.is_ascii_alphanumeric() || "._-".contains(x)) {
+        return Err("username: letters, digits, . _ - only".into());
+    }
+    if pw.len() < 8 { return Err("password must be at least 8 characters".into()); }
+    if !ROLES.contains(&role) { return Err("unknown role".into()); }
+    let hash = hash_password(pw)?;
+    c.execute("INSERT INTO users(username,password_hash,role,created_at) VALUES($1,$2,$3,$4)",
+        &[&name, &hash, &role, &(now_secs() as i64)])
+        .map_err(|e| if e.to_string().contains("duplicate") { "user already exists".into() } else { e.to_string() })?;
+    Ok(())
+}
+fn make_session(c: &mut postgres::Client, u: &User, ip: &str) -> Result<Value, String> {
+    let token = hex(&rand_bytes(32));
+    let now = now_secs();
+    c.execute("INSERT INTO sessions(id,token_hash,username,created_at,expires_at,last_seen,ip) \
+               VALUES($1,$2,$3,$4,$5,$6,$7)",
+        &[&new_id("ses"), &sha256_hex(&token), &u.username, &(now as i64),
+          &((now + SESSION_SECS) as i64), &(now as i64), &ip]).map_err(|e| e.to_string())?;
+    emit(&u.username, "session.created", json!({"username": u.username, "role": u.role}));
+    Ok(json!({"token": token, "user": user_json(u)}))
+}
+fn session_user(c: &mut postgres::Client, token: &str) -> Option<User> {
+    if token.is_empty() { return None; }
+    let now = now_secs() as i64;
+    let row = c.query_opt("SELECT username,expires_at,last_seen FROM sessions WHERE token_hash=$1",
+        &[&sha256_hex(token)]).ok().flatten()?;
+    let (name, exp, seen): (String, i64, i64) = (row.get(0), row.get(1), row.get(2));
+    if exp < now || seen + (IDLE_SECS as i64) < now {
+        let _ = c.execute("DELETE FROM sessions WHERE token_hash=$1", &[&sha256_hex(token)]);
+        emit(&name, "session.expired", json!({"username": name}));
+        return None;
+    }
+    let _ = c.execute("UPDATE sessions SET last_seen=$1 WHERE token_hash=$2", &[&now, &sha256_hex(token)]);
+    get_user(c, &name).filter(|u| !u.disabled)
+}
+fn login(c: &mut postgres::Client, body: &Value, ip: &str) -> (u16, Value) {
+    let name = body["username"].as_str().unwrap_or("").trim().to_string();
+    let pw = body["password"].as_str().unwrap_or("");
+    let Some(u) = get_user(c, &name) else {
+        emit(&name, "auth.login.failed", json!({"username": name, "reason": "unknown user"}));
+        return (401, json!({"error": "invalid username or password"}));
+    };
+    let now = now_secs() as i64;
+    if u.disabled {
+        emit(&name, "auth.login.failed", json!({"username": name, "reason": "disabled"}));
+        return (403, json!({"error": "account disabled"}));
+    }
+    if u.locked_until > now {
+        emit(&name, "auth.login.failed", json!({"username": name, "reason": "locked"}));
+        return (423, json!({"error": format!("account locked, retry in {}s", u.locked_until - now)}));
+    }
+    if !verify_password(pw, &u.hash) {
+        let failed = u.failed + 1;
+        if failed >= LOCK_AFTER {
+            let _ = c.execute("UPDATE users SET failed=0,locked_until=$1 WHERE username=$2",
+                &[&(now + LOCK_SECS as i64), &name]);
+            emit(&name, "auth.lockout", json!({"username": name, "minutes": LOCK_SECS / 60}));
+            return (423, json!({"error": "too many failures, account locked 15 minutes"}));
+        }
+        let _ = c.execute("UPDATE users SET failed=$1 WHERE username=$2", &[&failed, &name]);
+        emit(&name, "auth.login.failed", json!({"username": name, "reason": "bad password", "failed": failed}));
+        return (401, json!({"error": "invalid username or password"}));
+    }
+    let _ = c.execute("UPDATE users SET failed=0 WHERE username=$1", &[&name]);
+    emit(&name, "auth.password.accepted", json!({"username": name, "role": u.role}));
+    // MFA: required for every role except viewer (POC policy).
+    if u.role != "viewer" || u.mfa_enrolled {
+        let token = hex(&rand_bytes(32));
+        let enroll = if u.mfa_enrolled { String::new() } else { new_totp_secret() };
+        let _ = c.execute("INSERT INTO pending_mfa(token_hash,username,expires_at,enroll_secret) VALUES($1,$2,$3,$4)",
+            &[&sha256_hex(&token), &name, &(now + 300), &enroll]);
+        if u.mfa_enrolled {
+            return (200, json!({"mfa_required": true, "mfa_token": token, "username": name}));
+        }
+        emit(&name, "auth.mfa.enroll.started", json!({"username": name}));
+        return (200, json!({"mfa_enroll_required": true, "mfa_token": token, "username": name,
+            "secret": enroll,
+            "otpauth": format!("otpauth://totp/Molecule:{}?secret={}&issuer=Molecule", name, enroll)}));
+    }
+    emit(&name, "auth.login.success", json!({"username": name, "role": u.role}));
+    match make_session(c, &u, ip) { Ok(v) => (200, v), Err(e) => (500, json!({"error": e})) }
+}
+fn mfa(c: &mut postgres::Client, body: &Value, ip: &str) -> (u16, Value) {
+    let token = body["mfa_token"].as_str().unwrap_or("");
+    let code = body["code"].as_str().unwrap_or("");
+    let now = now_secs();
+    let Some(row) = c.query_opt("SELECT username,enroll_secret,expires_at FROM pending_mfa WHERE token_hash=$1",
+        &[&sha256_hex(token)]).ok().flatten() else {
+        return (401, json!({"error": "MFA session expired, log in again"}));
+    };
+    let (name, enroll, exp): (String, String, i64) = (row.get(0), row.get(1), row.get(2));
+    if exp < now as i64 { return (401, json!({"error": "MFA session expired, log in again"})); }
+    let Some(u) = get_user(c, &name) else { return (401, json!({"error": "user gone"})); };
+    let secret = if enroll.is_empty() { u.mfa_secret.clone() } else { enroll.clone() };
+    if !totp_verify(&secret, code, now) {
+        emit(&name, "auth.mfa.failed", json!({"username": name}));
+        return (401, json!({"error": "wrong MFA code"}));
+    }
+    let _ = c.execute("DELETE FROM pending_mfa WHERE token_hash=$1", &[&sha256_hex(token)]);
+    if !enroll.is_empty() {
+        let _ = c.execute("UPDATE users SET mfa_secret=$1,mfa_enrolled=true WHERE username=$2", &[&enroll, &name]);
+        emit(&name, "auth.mfa.enrolled", json!({"username": name}));
+    }
+    emit(&name, "auth.mfa.success", json!({"username": name}));
+    emit(&name, "auth.login.success", json!({"username": name, "role": u.role}));
+    let u = get_user(c, &name).unwrap_or(u);
+    match make_session(c, &u, ip) { Ok(v) => (200, v), Err(e) => (500, json!({"error": e})) }
+}
+
+fn respond(s: &mut TcpStream, code: u16, v: &Value) {
+    let reason = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized",
+        403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", _ => "Error" };
+    let body = v.to_string();
+    let _ = s.write_all(format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+}
+fn handle(mut stream: TcpStream) {
+    let ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    let mut buf = Vec::new(); let mut tmp = [0u8; 8192]; let mut he = None;
+    while he.is_none() {
+        match stream.read(&mut tmp) { Ok(0) => return,
+            Ok(n) => { buf.extend_from_slice(&tmp[..n]);
+                he = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4); }
+            Err(_) => return }
+        if buf.len() > 1_000_000 { return; }
+    }
+    let he = he.unwrap();
+    let head = String::from_utf8_lossy(&buf[..he]).to_string();
+    let mut parts = head.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let raw = parts.next().unwrap_or("/").to_string();
+    let path = raw.split('?').next().unwrap_or("/").to_string();
+    let header = |k: &str| head.lines().find(|l| l.to_lowercase().starts_with(&format!("{}:", k.to_lowercase())))
+        .and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    let clen: usize = header("content-length").parse().unwrap_or(0);
+    while buf.len() - he < clen {
+        match stream.read(&mut tmp) { Ok(0) => break, Ok(n) => buf.extend_from_slice(&tmp[..n]), Err(_) => break }
+    }
+    let body: Value = serde_json::from_slice(&buf[he..]).unwrap_or_else(|_| json!({}));
+    let token = {
+        let a = header("authorization");
+        if let Some(t) = a.strip_prefix("Bearer ") { t.trim().to_string() }
+        else { header("x-session-token") }
+    };
+    let mut c = match db() { Ok(c) => c, Err(e) => return respond(&mut stream, 500, &json!({"error": e, "ok": false})) };
+    let me = session_user(&mut c, &token);
+    let need_admin = |s: &mut TcpStream, me: &Option<User>| -> bool {
+        match me { Some(u) if u.role == "admin" => true,
+            Some(_) => { respond(s, 403, &json!({"error": "admin role required"})); false }
+            None => { respond(s, 401, &json!({"error": "login required"})); false } }
+    };
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/health") => respond(&mut stream, 200, &json!({"ok": true, "service": "iam"})),
+        ("GET", "/api/auth/status") => {
+            let n: i64 = c.query_one("SELECT count(*) FROM users", &[]).map(|r| r.get(0)).unwrap_or(0);
+            respond(&mut stream, 200, &json!({"initialized": n > 0, "users": n}));
+        }
+        ("POST", "/api/auth/setup") => {
+            let n: i64 = c.query_one("SELECT count(*) FROM users", &[]).map(|r| r.get(0)).unwrap_or(0);
+            if n > 0 { return respond(&mut stream, 409, &json!({"error": "already initialized"})); }
+            let name = body["username"].as_str().unwrap_or("admin").trim().to_string();
+            match create_user(&mut c, &name, body["password"].as_str().unwrap_or(""), "admin") {
+                Ok(()) => { emit(&name, "user.created", json!({"username": name, "role": "admin", "via": "setup"}));
+                    emit(&name, "auth.setup", json!({"username": name}));
+                    respond(&mut stream, 200, &json!({"ok": true, "username": name, "role": "admin"})); }
+                Err(e) => respond(&mut stream, 400, &json!({"error": e})),
+            }
+        }
+        ("POST", "/api/auth/login") => { let (code, v) = login(&mut c, &body, &ip); respond(&mut stream, code, &v); }
+        ("POST", "/api/auth/mfa") => { let (code, v) = mfa(&mut c, &body, &ip); respond(&mut stream, code, &v); }
+        ("POST", "/api/auth/logout") => {
+            if let Some(u) = &me {
+                let _ = c.execute("DELETE FROM sessions WHERE token_hash=$1", &[&sha256_hex(&token)]);
+                emit(&u.username, "auth.logout", json!({"username": u.username}));
+                emit(&u.username, "session.revoked", json!({"username": u.username, "via": "logout"}));
+            }
+            respond(&mut stream, 200, &json!({"ok": true}));
+        }
+        ("GET", "/api/auth/me") | ("GET", "/internal/validate") => match &me {
+            Some(u) => respond(&mut stream, 200, &json!({"user": user_json(u),
+                "permissions": roles_json()["roles"].as_array().unwrap().iter()
+                    .find(|r| r["id"] == u.role).map(|r| r["permissions"].clone()).unwrap_or(json!([]))})),
+            None => respond(&mut stream, 401, &json!({"error": "login required"})),
+        },
+        ("POST", "/api/auth/password") => match &me {
+            None => respond(&mut stream, 401, &json!({"error": "login required"})),
+            Some(u) => {
+                if !verify_password(body["current"].as_str().unwrap_or(""), &u.hash) {
+                    respond(&mut stream, 401, &json!({"error": "current password wrong"}));
+                } else if body["new"].as_str().unwrap_or("").len() < 8 {
+                    respond(&mut stream, 400, &json!({"error": "new password min 8 characters"}));
+                } else {
+                    let h = hash_password(body["new"].as_str().unwrap()).unwrap_or_default();
+                    let _ = c.execute("UPDATE users SET password_hash=$1 WHERE username=$2", &[&h, &u.username]);
+                    emit(&u.username, "auth.password.changed", json!({"username": u.username}));
+                    respond(&mut stream, 200, &json!({"ok": true}));
+                }
+            }
+        },
+        ("POST", "/api/auth/mfa/enroll") => match &me {
+            None => respond(&mut stream, 401, &json!({"error": "login required"})),
+            Some(u) => {
+                let secret = new_totp_secret();
+                let _ = c.execute("INSERT INTO pending_mfa(token_hash,username,expires_at,enroll_secret) VALUES($1,$2,$3,$4)",
+                    &[&sha256_hex(&format!("enroll-{token}")), &u.username, &((now_secs() + 300) as i64), &secret]);
+                emit(&u.username, "auth.mfa.enroll.started", json!({"username": u.username}));
+                respond(&mut stream, 200, &json!({"secret": secret,
+                    "otpauth": format!("otpauth://totp/Molecule:{}?secret={}&issuer=Molecule", u.username, secret)}));
+            }
+        },
+        ("POST", "/api/auth/mfa/enroll/verify") => match &me {
+            None => respond(&mut stream, 401, &json!({"error": "login required"})),
+            Some(u) => {
+                let key = sha256_hex(&format!("enroll-{token}"));
+                let row = c.query_opt("SELECT enroll_secret FROM pending_mfa WHERE token_hash=$1", &[&key])
+                    .ok().flatten();
+                match row {
+                    Some(r) if totp_verify(r.get::<_, String>(0).as_str(), body["code"].as_str().unwrap_or(""), now_secs()) => {
+                        let secret: String = r.get(0);
+                        let _ = c.execute("UPDATE users SET mfa_secret=$1,mfa_enrolled=true WHERE username=$2", &[&secret, &u.username]);
+                        let _ = c.execute("DELETE FROM pending_mfa WHERE token_hash=$1", &[&key]);
+                        emit(&u.username, "auth.mfa.enrolled", json!({"username": u.username}));
+                        respond(&mut stream, 200, &json!({"ok": true}));
+                    }
+                    _ => { emit(&u.username, "auth.mfa.failed", json!({"username": u.username, "via": "enroll"}));
+                        respond(&mut stream, 401, &json!({"error": "wrong MFA code"})); }
+                }
+            }
+        },
+        ("GET", "/api/iam/roles") => respond(&mut stream, 200, &roles_json()),
+        ("GET", "/api/iam/users") => {
+            if !need_admin(&mut stream, &me) { return; }
+            let rows = c.query("SELECT username,password_hash,role,disabled,mfa_secret,mfa_enrolled,failed,locked_until FROM users ORDER BY username", &[])
+                .unwrap_or_default();
+            let users: Vec<Value> = rows.iter().map(|r| user_json(&User {
+                username: r.get(0), hash: r.get(1), role: r.get(2), disabled: r.get(3),
+                mfa_secret: r.get(4), mfa_enrolled: r.get(5), failed: r.get(6), locked_until: r.get(7) })).collect();
+            respond(&mut stream, 200, &json!({"users": users}));
+        }
+        ("POST", "/api/iam/users") => {
+            if !need_admin(&mut stream, &me) { return; }
+            let name = body["username"].as_str().unwrap_or("").trim().to_string();
+            let role = body["role"].as_str().unwrap_or("viewer").to_string();
+            match create_user(&mut c, &name, body["password"].as_str().unwrap_or(""), &role) {
+                Ok(()) => { emit(&me.as_ref().unwrap().username, "user.created",
+                        json!({"username": name, "role": role, "by": me.as_ref().unwrap().username}));
+                    respond(&mut stream, 200, &json!({"ok": true, "username": name, "role": role})); }
+                Err(e) => respond(&mut stream, 400, &json!({"error": e})),
+            }
+        }
+        ("GET", "/api/iam/sessions") => match &me {
+            None => respond(&mut stream, 401, &json!({"error": "login required"})),
+            Some(u) => {
+                let rows = if u.role == "admin" {
+                    c.query("SELECT id,username,created_at,expires_at,last_seen,ip FROM sessions ORDER BY last_seen DESC", &[])
+                } else {
+                    c.query("SELECT id,username,created_at,expires_at,last_seen,ip FROM sessions WHERE username=$1 ORDER BY last_seen DESC", &[&u.username])
+                }.unwrap_or_default();
+                let sessions: Vec<Value> = rows.iter().map(|r| json!({
+                    "id": r.get::<_, String>(0), "username": r.get::<_, String>(1),
+                    "created_at": r.get::<_, i64>(2), "expires_at": r.get::<_, i64>(3),
+                    "last_seen": r.get::<_, i64>(4), "ip": r.get::<_, String>(5) })).collect();
+                respond(&mut stream, 200, &json!({"sessions": sessions}));
+            }
+        },
+        _ if path.starts_with("/api/iam/users/") => {
+            if !need_admin(&mut stream, &me) { return; }
+            let actor = me.as_ref().unwrap().username.clone();
+            let rest = path.trim_start_matches("/api/iam/users/").to_string();
+            let (name, action) = match rest.split_once('/') {
+                Some((n, a)) => (n.to_string(), a.to_string()), None => (rest, String::new()) };
+            if get_user(&mut c, &name).is_none() {
+                return respond(&mut stream, 404, &json!({"error": "no such user"}));
+            }
+            match (method.as_str(), action.as_str()) {
+                ("PATCH", "") => {
+                    if let Some(role) = body["role"].as_str() {
+                        if !ROLES.contains(&role) { return respond(&mut stream, 400, &json!({"error": "unknown role"})); }
+                        let _ = c.execute("UPDATE users SET role=$1 WHERE username=$2", &[&role, &name]);
+                        emit(&actor, "role.changed", json!({"username": name, "role": role, "by": actor}));
+                    }
+                    if let Some(dis) = body["disabled"].as_bool() {
+                        let _ = c.execute("UPDATE users SET disabled=$1 WHERE username=$2", &[&dis, &name]);
+                        if dis { let _ = c.execute("DELETE FROM sessions WHERE username=$1", &[&name]); }
+                        emit(&actor, if dis { "user.disabled" } else { "user.enabled" },
+                            json!({"username": name, "by": actor}));
+                    }
+                    respond(&mut stream, 200, &json!({"ok": true}));
+                }
+                ("DELETE", "") => {
+                    if name == actor { return respond(&mut stream, 400, &json!({"error": "cannot delete yourself"})); }
+                    let _ = c.execute("DELETE FROM sessions WHERE username=$1", &[&name]);
+                    let _ = c.execute("DELETE FROM users WHERE username=$1", &[&name]);
+                    emit(&actor, "user.deleted", json!({"username": name, "by": actor}));
+                    respond(&mut stream, 200, &json!({"ok": true}));
+                }
+                ("POST", "mfa-reset") => {
+                    let _ = c.execute("UPDATE users SET mfa_secret='',mfa_enrolled=false WHERE username=$1", &[&name]);
+                    emit(&actor, "auth.mfa.reset", json!({"username": name, "by": actor}));
+                    respond(&mut stream, 200, &json!({"ok": true}));
+                }
+                ("POST", "password") => {
+                    let pw = body["password"].as_str().unwrap_or("");
+                    if pw.len() < 8 { return respond(&mut stream, 400, &json!({"error": "password min 8 characters"})); }
+                    let h = hash_password(pw).unwrap_or_default();
+                    let _ = c.execute("UPDATE users SET password_hash=$1,failed=0,locked_until=0 WHERE username=$2", &[&h, &name]);
+                    emit(&actor, "auth.password.changed", json!({"username": name, "by": actor}));
+                    respond(&mut stream, 200, &json!({"ok": true}));
+                }
+                ("POST", "unlock") => {
+                    let _ = c.execute("UPDATE users SET failed=0,locked_until=0 WHERE username=$1", &[&name]);
+                    emit(&actor, "auth.unlocked", json!({"username": name, "by": actor}));
+                    respond(&mut stream, 200, &json!({"ok": true}));
+                }
+                _ => respond(&mut stream, 404, &json!({"error": "not found"})),
+            }
+        }
+        _ if method == "DELETE" && path.starts_with("/api/iam/sessions/") => {
+            match &me {
+                None => respond(&mut stream, 401, &json!({"error": "login required"})),
+                Some(u) => {
+                    let id = path.trim_start_matches("/api/iam/sessions/").to_string();
+                    let n = if u.role == "admin" {
+                        c.execute("DELETE FROM sessions WHERE id=$1", &[&id])
+                    } else {
+                        c.execute("DELETE FROM sessions WHERE id=$1 AND username=$2", &[&id, &u.username])
+                    }.unwrap_or(0);
+                    if n > 0 { emit(&u.username, "session.revoked", json!({"session_id": id, "by": u.username})); }
+                    respond(&mut stream, 200, &json!({"ok": true, "revoked": n}));
+                }
+            }
+        }
+        _ => respond(&mut stream, 404, &json!({"error": "not found"})),
+    }
+}
+fn seed_demo() {
+    if std::env::var("IAM_SEED_DEMO").ok().as_deref() != Some("1") { return; }
+    if let Ok(mut c) = db() {
+        for (name, pw, role) in [
+            ("admin", "Admin@123", "admin"), ("operator", "Operator@123", "operator"),
+            ("viewer", "Viewer@123", "viewer"), ("provisioning", "Provision@123", "provisioning"),
+            ("operations", "Operations@123", "operations"), ("l1", "L1Eng@123", "l1"),
+            ("l2", "L2Eng@123", "l2"), ("l3", "L3Eng@123", "l3")] {
+            if get_user(&mut c, name).is_none() {
+                let _ = create_user(&mut c, name, pw, role);
+                emit("system", "user.created", json!({"username": name, "role": role, "via": "demo-seed"}));
+            }
+        }
+        println!("iam: demo users seeded (IAM_SEED_DEMO=1) — do not use in prod");
+    }
+}
+fn main() {
+    // Wait for Postgres (compose/k8s start order), then schema + seed.
+    for i in 0..30 {
+        match db() { Ok(_) => break,
+            Err(e) => { if i == 29 { eprintln!("iam: {e}"); } std::thread::sleep(std::time::Duration::from_secs(2)); } }
+    }
+    seed_demo();
+    let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8083);
+    let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind iam");
+    println!("molecule iam on 0.0.0.0:{port} (postgres-backed)");
+    for stream in listener.incoming() {
+        if let Ok(s) = stream { std::thread::spawn(move || handle(s)); }
+    }
+}

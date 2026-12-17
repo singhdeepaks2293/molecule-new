@@ -1,8 +1,10 @@
-# Molecule — Devices + Discovery + Vault
+# Molecule — Network (Devices/Discovery/Vault) + Identity + Logs
 
-Rust. Three lightweight containers, three tabs only: **Devices**,
-**Discovery**, **Vault**. Repo is `molecule-new`; everything inside is
-named Molecule.
+Rust. Lightweight containers: frontend, discovery, vault, **iam**
+(login/MFA/roles) and **Postgres** (devices, events, users, sessions).
+UI: collapsible **Network** (Devices, Discovery, Vault), collapsible
+**Identity** (Users, Roles, Sessions, MFA) and **Logs**. Repo is
+`molecule-new`; everything inside is named Molecule.
 
 ## Architecture
 
@@ -14,7 +16,9 @@ flowchart LR
   Discovery -->|"60s lease, X-Vault-Token"| Vault
   Discovery -->|"Direct: ICMP / SSH tcp22 / SNMP v2c+v3 udp161"| Devices["Devices<br/>Router / Switch / Server"]
   Discovery -->|"Jump host SSH"| Jump["Jump host"] --> Devices
-  Frontend --> Store[("frontend PVC<br/>devices.json + events.jsonl")]
+  Frontend --> IAM["IAM container (Rust) :8083<br/>login, TOTP MFA, lockout, sessions, 8 roles"]
+  Frontend --> Store[("Postgres :5432<br/>devices + events + users + sessions")]
+  IAM --> Store
   Vault --> VaultStore[("vault PVC<br/>vault.json, encrypted")]
   Store -->|"GET /api/events?after_seq="| Studio["Automation Studio (later)"]
 ```
@@ -26,6 +30,27 @@ Full detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 | frontend | 8080 (k8s NodePort 30880) | UI, Devices store, events, scan proxy | PVC `frontend-data` |
 | discovery | 8081, hostNetwork | ICMP/SSH/SNMP probing, Direct or jump host | none (stateless) |
 | vault | 8082, ClusterIP only | encrypted credential profiles, seal/unseal, 60s leases | PVC `vault-data` |
+| iam | 8083, ClusterIP only | login, TOTP MFA, lockout, sessions, users/roles | Postgres |
+| postgres | 5432, ClusterIP only | devices, events, users, sessions | PVC `postgres-data` |
+
+## Login / Identity
+
+First run: open the UI → create the **Admin** account → sign in →
+MFA enrollment (authenticator app TOTP; required for every role
+except Viewer). 5 failed logins lock the account 15 minutes
+(Admin can unlock in Identity → Users). Sessions: 12h, 2h idle,
+revocable in Identity → Sessions.
+
+Roles: **admin, operator, viewer, provisioning, operations, l1, l2,
+l3** (Identity → Roles shows the permission matrix). Viewer is
+read-only; L1 runs discovery; L2 adds import + Vault unseal;
+Provisioning manages credential profiles; Operations removes stale
+devices; L3/Operator full Network; Admin also manages Identity.
+Every `/api/*` call needs a session cookie and is role-checked
+server-side; denials are logged.
+
+Demo users (POC passwords) seed only with `IAM_SEED_DEMO=1` —
+never in prod. OIDC/LDAP are planned, not built.
 
 ## Discovery
 
@@ -68,13 +93,17 @@ Full detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## System events (for later Automation Studio)
 
-Append-only JSONL at `$DATA_DIR/events.jsonl` (frontend volume).
+Append-only `events` table in Postgres (JSONL file fallback when no `DATABASE_URL`). Shown in the **Logs** tab with category filters.
 Every event: `{schema_version:1, seq, event_id, correlation_id,
 ts_unix, ts, type, source, data}` — `seq` monotonic, secrets never
 included. Types: `discovery.started|completed|failed`,
 `device.found|imported|removed`, `jump.tested`,
-`vault.initialized|unsealed|sealed|profile.created|profile.deleted`
-(profile id/name/type only). A scan's `correlation_id` is its `job_id`.
+`vault.initialized|unsealed|sealed|profile.created|profile.deleted`,
+`auth.login.success|failed`, `auth.mfa.*`, `auth.logout`,
+`auth.lockout`, `auth.permission.denied`, `session.created|revoked|
+expired`, `user.created|disabled|enabled|deleted`, `role.changed`.
+Every event carries `actor` (username); secrets never included.
+A scan's `correlation_id` is its `job_id`.
 
 ```bash
 curl 'http://127.0.0.1:8080/api/events?limit=20'
@@ -87,11 +116,13 @@ curl 'http://127.0.0.1:8080/api/events?type=device.found'
 ```bash
 docker compose up -d --build
 curl http://127.0.0.1:8080/health
-# open http://<host-ip>:8080 -> Vault Initialize -> add profile ->
+# open http://<host-ip>:8080 -> create Admin -> login + MFA enroll ->
+# Vault Initialize -> add profile ->
 # Discovery -> Direct -> 10.20.4.0/24 -> Start -> Import -> Devices
 ```
 
-All three containers use `network_mode: host`, so discovery probes
+Containers use `network_mode: host` in compose (change the Postgres
+password in compose env before prod), so discovery probes
 leave from the host IP and device subnets are reachable (this fixes
 the old bridge-NAT timeout).
 
@@ -103,23 +134,26 @@ discovery pod stays Pending and the frontend health check hangs.
 ```bash
 cd ~/molecule-new && git pull
 kubectl label node <node> molecule/discovery=true --overwrite
-# change vault-internal token in k8s/molecule-new.yaml (local only)
+# change vault-internal token + molecule-db password/url in
+# k8s/molecule-new.yaml (local only, do not commit real values)
 docker build -f Dockerfile.frontend  -t molecule-frontend:current .
 docker build -f Dockerfile.discovery -t molecule-discovery:current .
 docker build -f Dockerfile.vault     -t molecule-vault:current .
+docker build -f Dockerfile.iam       -t molecule-iam:current .
 docker save molecule-frontend:current molecule-discovery:current \
-  molecule-vault:current | sudo k3s ctr images import -
+  molecule-vault:current molecule-iam:current | sudo k3s ctr images import -
 kubectl apply -f k8s/molecule-new.yaml
 kubectl rollout restart deployment/frontend deployment/discovery \
-  deployment/vault -n molecule
+  deployment/vault deployment/iam deployment/postgres -n molecule
 kubectl rollout status deployment/frontend -n molecule
 curl http://127.0.0.1:30880/health
 # open http://<node-ip>:30880
 ```
 
 Frontend NodePort 30880; discovery hostNetwork on the labelled node,
-Service :8081; vault ClusterIP :8082 + PVC. Devices persist on the
-frontend PVC (`/data/devices.json`), profiles on the vault PVC.
+Service :8081; vault :8082, iam :8083, postgres :5432 ClusterIP only.
+Devices/events/users/sessions persist in Postgres (`postgres-data`
+PVC); credential profiles stay encrypted on the vault PVC.
 
 ## Dev
 
@@ -138,7 +172,11 @@ ARP/MAC, interfaces/VLAN, vendor/model/serial inventory, topology,
 scheduled rediscovery. Automation Studio comes later and will consume
 the system-events API.
 
-Verified: `cargo test` 20/20; localhost 3-service E2E (vault init,
+Verified: `cargo test` 23/23; localhost E2E with real Postgres
+(first-run Admin setup, MFA enroll+login, 8 roles, viewer 403 on
+import/scan, lockout after 5 + admin unlock, devices/events/users
+in Postgres, logout) — `evidence-iam-postgres.json`; earlier
+3-service E2E (vault init,
 profiles masked, lease blocked for browser, scan by profile ID,
 import, seal/unseal, secrets absent from events/devices/vault files);
 lab k3s rollout at `192.168.1.18:30880` (health `vault:true`, awaiting

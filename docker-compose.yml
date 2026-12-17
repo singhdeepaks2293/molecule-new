@@ -6,6 +6,8 @@ services:
     environment:
       DISCOVERY_URL: http://127.0.0.1:8081
       VAULT_URL: http://127.0.0.1:8082
+      IAM_URL: http://127.0.0.1:8083
+      DATABASE_URL: postgres://molecule:change-me-in-prod@127.0.0.1:5432/molecule
       DATA_DIR: /data
     network_mode: host
     volumes: [molecule-data:/data]
@@ -28,6 +30,25 @@ services:
       VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:-dev-internal-token-change-me}
     network_mode: host
     volumes: [molecule-vault-data:/data]
+  iam:
+    build: { context: ., dockerfile: Dockerfile.iam }
+    image: molecule-iam:current
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://molecule:change-me-in-prod@127.0.0.1:5432/molecule
+      # IAM_SEED_DEMO: "1"   # demo users only, never in prod
+    network_mode: host
+    depends_on: [postgres]
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: molecule
+      POSTGRES_USER: molecule
+      POSTGRES_PASSWORD: change-me-in-prod
+    network_mode: host
+    volumes: [molecule-db:/var/lib/postgresql/data]
 volumes:
   molecule-data:
   molecule-vault-data:
+  molecule-db:

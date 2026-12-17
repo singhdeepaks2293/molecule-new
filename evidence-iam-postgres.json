@@ -1,0 +1,199 @@
+{
+ "unauth_devices": 401,
+ "status": [
+  200,
+  {
+   "initialized": false,
+   "users": 0
+  }
+ ],
+ "setup": [
+  200,
+  {
+   "ok": true,
+   "role": "admin",
+   "username": "admin"
+  }
+ ],
+ "setup_again": 409,
+ "login_mfa_enroll": [
+  200,
+  [
+   "mfa_enroll_required",
+   "mfa_token",
+   "otpauth",
+   "secret",
+   "username"
+  ]
+ ],
+ "mfa_login": [
+  200,
+  {
+   "disabled": false,
+   "locked": false,
+   "mfa_enrolled": true,
+   "mfa_required": true,
+   "role": "admin",
+   "role_label": "Admin",
+   "username": "admin"
+  }
+ ],
+ "me": {
+  "disabled": false,
+  "locked": false,
+  "mfa_enrolled": true,
+  "mfa_required": true,
+  "role": "admin",
+  "role_label": "Admin",
+  "username": "admin"
+ },
+ "roles": [
+  "admin",
+  "operator",
+  "viewer",
+  "provisioning",
+  "operations",
+  "l1",
+  "l2",
+  "l3"
+ ],
+ "create_l1": [
+  200,
+  {
+   "ok": true,
+   "role": "l1",
+   "username": "l1"
+  }
+ ],
+ "create_viewer": [
+  200,
+  {
+   "ok": true,
+   "role": "viewer",
+   "username": "viewer"
+  }
+ ],
+ "viewer_login": {
+  "disabled": false,
+  "locked": false,
+  "mfa_enrolled": false,
+  "mfa_required": false,
+  "role": "viewer",
+  "role_label": "Viewer",
+  "username": "viewer"
+ },
+ "viewer_import_denied": 403,
+ "viewer_scan_denied": 403,
+ "lockout_after_5": [
+  423,
+  {
+   "error": "too many failures, account locked 15 minutes"
+  }
+ ],
+ "locked_correct_pw": 423,
+ "admin_unlock": [
+  200,
+  {
+   "ok": true
+  }
+ ],
+ "import": [
+  200,
+  {
+   "imported": 1,
+   "total": 1
+  }
+ ],
+ "devices": {
+  "devices": [
+   {
+    "credential_profile_id": null,
+    "credential_profile_name": null,
+    "device_type": "Switch",
+    "device_type_confidence": null,
+    "device_type_evidence": null,
+    "found_in": null,
+    "found_in_sources": null,
+    "hostname": "sw1",
+    "icmp": null,
+    "imported_at": 1797531298,
+    "ip": "10.20.4.20",
+    "snmp": null,
+    "snmp_profile_id": null,
+    "snmp_sysdescr": null,
+    "snmp_sysobjectid": null,
+    "snmp_sysservices": null,
+    "snmp_version": null,
+    "ssh": true,
+    "ssh_banner": null,
+    "via": null
+   }
+  ]
+ },
+ "event_types": [
+  "user.created",
+  "auth.setup",
+  "auth.password.accepted",
+  "auth.mfa.enroll.started",
+  "auth.mfa.enrolled",
+  "auth.mfa.success",
+  "auth.login.success",
+  "session.created",
+  "user.created",
+  "user.created",
+  "auth.password.accepted",
+  "auth.login.success",
+  "session.created",
+  "auth.permission.denied",
+  "auth.permission.denied",
+  "auth.login.failed",
+  "auth.login.failed",
+  "auth.login.failed",
+  "auth.login.failed",
+  "auth.lockout",
+  "auth.login.failed",
+  "auth.unlocked",
+  "device.imported"
+ ],
+ "event_actors": [
+  "admin",
+  "l1",
+  "viewer"
+ ],
+ "sessions": {
+  "sessions": [
+   {
+    "created_at": 1797531291,
+    "expires_at": 1797574491,
+    "id": "ses-8d07aeb2e81828fb",
+    "ip": "127.0.0.1",
+    "last_seen": 1797531299,
+    "username": "admin"
+   },
+   {
+    "created_at": 1797531294,
+    "expires_at": 1797574494,
+    "id": "ses-18bb37318639d2d1",
+    "ip": "127.0.0.1",
+    "last_seen": 1797531294,
+    "username": "viewer"
+   }
+  ]
+ },
+ "health": {
+  "database": true,
+  "discovery": true,
+  "iam": true,
+  "ok": true,
+  "vault": true,
+  "vault_initialized": false,
+  "vault_sealed": true
+ },
+ "logout": [
+  200,
+  {
+   "ok": true
+  }
+ ],
+ "after_logout_me": 401
+}

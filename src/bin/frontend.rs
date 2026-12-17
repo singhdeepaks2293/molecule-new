@@ -8,16 +8,35 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 const INDEX: &str = include_str!("../../static/index.html");
+thread_local! { static ACTOR: std::cell::RefCell<String> = std::cell::RefCell::new(String::new()); }
+fn actor() -> String { ACTOR.with(|a| a.borrow().clone()) }
 type Store = Arc<Mutex<StoreInner>>;
 #[derive(Default)]
 struct StoreInner { terminal_jobs: HashSet<String> }
 
 fn data_file() -> std::path::PathBuf { data_dir().join("devices.json") }
 fn load() -> Vec<Value> {
+    if molecule_new::database_url().is_some() {
+        if let Ok(mut c) = molecule_new::db() {
+            if let Ok(rows) = c.query("SELECT data FROM devices ORDER BY ip", &[]) {
+                return rows.iter().map(|r| r.get::<_, Value>(0)).collect();
+            }
+        }
+    }
     std::fs::read_to_string(data_file()).ok()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 fn save(v: &[Value]) -> Result<(), String> {
+    if molecule_new::database_url().is_some() {
+        let mut c = molecule_new::db()?;
+        let mut tx = c.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM devices", &[]).map_err(|e| e.to_string())?;
+        for d in v {
+            tx.execute("INSERT INTO devices(ip,data) VALUES($1,$2)",
+                &[&d["ip"].as_str().unwrap_or(""), d]).map_err(|e| e.to_string())?;
+        }
+        return tx.commit().map_err(|e| e.to_string());
+    }
     let f = data_file();
     let tmp = f.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap()).map_err(|e| e.to_string())?;
@@ -82,7 +101,11 @@ fn append_event_in(dir: &std::path::Path, typ: &str, correlation_id: &str, data:
     ev
 }
 fn emit(typ: &str, correlation_id: &str, data: Value) {
-    append_event_in(&data_dir(), typ, correlation_id, data);
+    if molecule_new::database_url().is_some() {
+        molecule_new::db_emit("frontend", &actor(), typ, correlation_id, data);
+    } else {
+        append_event_in(&data_dir(), typ, correlation_id, data);
+    }
 }
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').filter_map(|kv| kv.split_once('='))
@@ -94,7 +117,17 @@ fn list_events(query: &str) -> Value {
     let after: u64 = query_param(query, "after_seq").and_then(|v| v.parse().ok()).unwrap_or(0);
     let typ = query_param(query, "type");
     let corr = query_param(query, "correlation_id");
-    let all = read_events_in(&data_dir());
+    let all: Vec<Value> = if molecule_new::database_url().is_some() {
+        molecule_new::db().ok().and_then(|mut c| c.query(
+            "SELECT seq,event_id,correlation_id,ts_unix,ts,type,source,actor,data              FROM events ORDER BY seq", &[]).ok())
+            .map(|rows| rows.iter().map(|r| json!({
+                "schema_version": 1, "seq": r.get::<_, i64>(0),
+                "event_id": r.get::<_, String>(1), "correlation_id": r.get::<_, String>(2),
+                "ts_unix": r.get::<_, i64>(3), "ts": r.get::<_, String>(4),
+                "type": r.get::<_, String>(5), "source": r.get::<_, String>(6),
+                "actor": r.get::<_, String>(7), "data": r.get::<_, Value>(8)})).collect())
+            .unwrap_or_default()
+    } else { read_events_in(&data_dir()) };
     let filtered: Vec<Value> = all.iter().filter(|e|
         e["seq"].as_u64().unwrap_or(0) > after
         && typ.map(|t| e["type"].as_str() == Some(t)).unwrap_or(true)
@@ -116,6 +149,10 @@ fn discovery_url() -> String {
     std::env::var("DISCOVERY_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into())
         .trim_end_matches('/').to_string()
 }
+fn iam_url() -> String {
+    std::env::var("IAM_URL").unwrap_or_else(|_| "http://127.0.0.1:8083".into())
+        .trim_end_matches('/').to_string()
+}
 fn vault_url() -> String {
     std::env::var("VAULT_URL").unwrap_or_else(|_| "http://127.0.0.1:8082".into())
         .trim_end_matches('/').to_string()
@@ -125,6 +162,8 @@ fn proxy(method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String
     proxy_to(&discovery_url(), "discovery", method, path, body)
 }
 fn proxy_to(url: &str, name: &str, method: &str, path: &str, body: &[u8])
+    -> Result<(u16, Vec<u8>), String> { proxy_hdr(url, name, method, path, body, "") }
+fn proxy_hdr(url: &str, name: &str, method: &str, path: &str, body: &[u8], extra: &str)
     -> Result<(u16, Vec<u8>), String> {
     let url = url.to_string();
     let rest = url.strip_prefix("http://").ok_or("service URL must be http://")?;
@@ -132,7 +171,7 @@ fn proxy_to(url: &str, name: &str, method: &str, path: &str, body: &[u8])
     let mut s = TcpStream::connect(hostport)
         .map_err(|e| format!("{name} service unreachable at {url}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len());
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     s.write_all(body).map_err(|e| e.to_string())?;
@@ -151,6 +190,41 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
 }
 fn respond_json(stream: &mut TcpStream, code: u16, v: &Value) {
     respond(stream, code, "application/json", v.to_string().as_bytes());
+}
+fn respond_cookie(stream: &mut TcpStream, code: u16, v: &Value, cookie: &str) {
+    let body = v.to_string();
+    let head = format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nSet-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+fn session_cookie(head: &str) -> String {
+    for line in head.lines() {
+        if line.to_lowercase().starts_with("cookie:") {
+            for part in line.split_once(':').map(|x| x.1).unwrap_or("").split(';') {
+                if let Some(v) = part.trim().strip_prefix("molecule_session=") { return v.to_string(); }
+            }
+        }
+    }
+    String::new()
+}
+fn validate_session(token: &str) -> Option<Value> {
+    if token.is_empty() { return None; }
+    let (code, b) = proxy_hdr(&iam_url(), "iam", "GET", "/internal/validate", b"",
+        &format!("X-Session-Token: {token}\r\n")).ok()?;
+    if code != 200 { return None; }
+    serde_json::from_slice::<Value>(&b).ok().map(|v| v["user"].clone())
+}
+fn required_perm(method: &str, path: &str) -> Option<&'static str> {
+    match (method, path) {
+        ("POST", "/api/import") => Some("device.import"),
+        ("DELETE", p) if p.starts_with("/api/devices/") => Some("device.remove"),
+        ("POST", "/api/scan") | ("POST", "/api/jump/test") => Some("discovery.run"),
+        ("POST", p) if p.starts_with("/api/scan/") => Some("discovery.run"),
+        ("POST", "/api/vault/init") | ("POST", "/api/vault/seal") | ("POST", "/api/vault/unseal") => Some("vault.seal"),
+        ("POST", "/api/vault/profiles") => Some("vault.profile.write"),
+        ("DELETE", p) if p.starts_with("/api/vault/profiles/") => Some("vault.profile.write"),
+        _ => None,
+    }
 }
 fn import_devices(body: &Value) -> Result<Value, String> {
     let devices = body["devices"].as_array().cloned().unwrap_or_default();
@@ -219,9 +293,54 @@ fn handle(mut stream: TcpStream, store: Store) {
         let vault: Value = proxy_to(&vault_url(), "vault", "GET", "/health", b"")
             .ok().and_then(|(c, b)| if c == 200 { serde_json::from_slice(&b).ok() } else { None })
             .unwrap_or_else(|| json!({"ok": false}));
-        return respond_json(&mut stream, 200, &json!({"ok": true, "discovery": disc,
+        let iam = proxy_to(&iam_url(), "iam", "GET", "/health", b"")
+            .map(|(c, _)| c == 200).unwrap_or(false);
+        return respond_json(&mut stream, 200, &json!({"ok": true, "discovery": disc, "iam": iam,
+            "database": molecule_new::database_url().is_some(),
             "vault": vault["ok"], "vault_sealed": vault["sealed"],
             "vault_initialized": vault["initialized"]}));
+    }
+    // ---- IAM: login/setup/mfa are public; everything else needs session
+    if path.starts_with("/api/auth/") || path.starts_with("/api/iam/") {
+        let token = session_cookie(&head);
+        let extra = format!("X-Session-Token: {token}\r\n");
+        return match proxy_hdr(&iam_url(), "iam", &method, &path, body_bytes, &extra) {
+            Ok((code, b)) => {
+                let mut resp: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
+                if code == 200 && (path == "/api/auth/login" || path == "/api/auth/mfa") {
+                    if let Some(t) = resp["token"].as_str().map(|x| x.to_string()) {
+                        resp.as_object_mut().map(|o| o.remove("token"));
+                        return respond_cookie(&mut stream, code, &resp,
+                            &format!("molecule_session={t}; HttpOnly; Path=/; SameSite=Lax; Max-Age=43200"));
+                    }
+                }
+                if path == "/api/auth/logout" {
+                    return respond_cookie(&mut stream, code, &resp,
+                        "molecule_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+                }
+                respond(&mut stream, code, "application/json", &b)
+            }
+            Err(e) => respond_json(&mut stream, 502, &json!({"error": e})),
+        };
+    }
+    if path.starts_with("/api/") {
+        let token = session_cookie(&head);
+        match validate_session(&token) {
+            None => return respond_json(&mut stream, 401, &json!({"error": "login required"})),
+            Some(user) => {
+                let role = user["role"].as_str().unwrap_or("viewer").to_string();
+                ACTOR.with(|a| *a.borrow_mut() = user["username"].as_str().unwrap_or("").to_string());
+                if let Some(perm) = required_perm(&method, &path) {
+                    if !molecule_new::can(&role, perm) {
+                        emit("auth.permission.denied", &new_id("perm"),
+                            json!({"username": actor(), "role": role, "permission": perm,
+                                   "method": method, "path": path}));
+                        return respond_json(&mut stream, 403,
+                            &json!({"error": format!("role {role} cannot {perm}")}));
+                    }
+                }
+            }
+        }
     }
     if method == "GET" && path == "/api/devices" {
         let _g = store.lock().unwrap();

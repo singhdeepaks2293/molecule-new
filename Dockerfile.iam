@@ -1,0 +1,13 @@
+FROM rust:1-slim AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY static ./static
+RUN cargo build --release --bin iam
+FROM debian:bookworm-slim
+RUN useradd -r -u 10001 app && mkdir -p /data && chown app /data
+COPY --from=build /src/target/release/iam /usr/local/bin/iam
+USER app
+ENV PORT=8083
+EXPOSE 8083
+CMD ["iam"]

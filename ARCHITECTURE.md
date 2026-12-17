@@ -1,8 +1,9 @@
 # Molecule architecture
 
 Repo name is `molecule-new`; everything inside is named Molecule.
-Rust, three lightweight containers, three tabs only:
-**Devices + Discovery + Vault**.
+Rust, lightweight containers: frontend, discovery, vault, iam,
+Postgres. UI: collapsible **Network** (Devices/Discovery/Vault),
+collapsible **Identity** (Users/Roles/Sessions/MFA), **Logs**.
 
 ```mermaid
 flowchart LR
@@ -12,7 +13,9 @@ flowchart LR
   Discovery -->|"60s lease, X-Vault-Token"| Vault
   Discovery -->|"Direct: ICMP / SSH tcp22 / SNMP v2c+v3 udp161"| Devices["Devices<br/>Router / Switch / Server"]
   Discovery -->|"Jump host SSH"| Jump["Jump host"] --> Devices
-  Frontend --> Store[("frontend PVC<br/>devices.json + events.jsonl")]
+  Frontend --> IAM["IAM :8083 login/MFA/roles"]
+  Frontend --> Store[("Postgres devices+events+users+sessions")]
+  IAM --> Store
   Vault --> VaultStore[("vault PVC<br/>vault.json, encrypted")]
   Store -->|"GET /api/events?after_seq="| Studio["Automation Studio (later)"]
 ```
@@ -21,9 +24,11 @@ flowchart LR
 
 | Container | Port | Network | Job | Storage |
 |---|---|---|---|---|
-| frontend | 8080, k8s NodePort 30880 | normal | UI (Devices/Discovery/Vault), Devices store, system events, scan proxy | PVC `frontend-data` (`devices.json`, `events.jsonl`) |
+| frontend | 8080, k8s NodePort 30880 | normal | UI, session/role gate, scan/vault/iam proxy | Postgres (file fallback) |
 | discovery | 8081 | hostNetwork / `network_mode: host` | ICMP + SSH (tcp22) + SNMP v2c/v3 (udp161) probing, Direct or jump host | none, stateless |
 | vault | 8082, ClusterIP only | normal | encrypted credential profiles, seal/unseal, 60s leases to Discovery | PVC `vault-data` (`vault.json`) |
+| iam | 8083, ClusterIP only | normal | login, TOTP MFA, lockout, sessions, 8 roles | Postgres |
+| postgres | 5432, ClusterIP only | normal | devices, events, users, sessions | PVC `postgres-data` |
 
 Discovery must run on a node labelled `molecule/discovery=true`
 (label first in prod, or the pod stays Pending). hostNetwork means
@@ -67,3 +72,5 @@ probes leave from the node/host IP, so device subnets are reachable.
 - Not yet verified: live SNMP type classification on real switch;
   prod Vault rollout (3 images, label node first, change
   `vault-internal` token placeholder before apply)
+
+- IAM container (login, TOTP MFA, lockout, sessions, 8 roles) + Postgres (devices/events/users/sessions); collapsible Network/Identity nav + Logs tab.

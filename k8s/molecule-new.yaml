@@ -63,6 +63,9 @@ spec:
             - { name: DATA_DIR, value: /data }
             - { name: DISCOVERY_URL, value: "http://discovery.molecule.svc.cluster.local:8081" }
             - { name: VAULT_URL, value: "http://vault.molecule.svc.cluster.local:8082" }
+            - { name: IAM_URL, value: "http://iam.molecule.svc.cluster.local:8083" }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: molecule-db, key: url } }
           volumeMounts: [{ name: data, mountPath: /data }]
           readinessProbe: { httpGet: { path: /health, port: 8080 } }
           securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
@@ -124,3 +127,82 @@ metadata: { name: vault, namespace: molecule }
 spec:
   selector: { app: vault }
   ports: [{ port: 8082, targetPort: 8082 }]
+
+---
+# Postgres: devices + events + users/sessions. Change password + URL
+# in the Secret before prod (local only, do not commit real values).
+apiVersion: v1
+kind: Secret
+metadata: { name: molecule-db, namespace: molecule }
+type: Opaque
+stringData:
+  password: "change-me-in-prod"
+  url: "postgres://molecule:change-me-in-prod@postgres.molecule.svc.cluster.local:5432/molecule"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: postgres-data, namespace: molecule }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 2Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: postgres, namespace: molecule }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: postgres } }
+  template:
+    metadata: { labels: { app: postgres } }
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports: [{ containerPort: 5432 }]
+          env:
+            - { name: POSTGRES_DB, value: molecule }
+            - { name: POSTGRES_USER, value: molecule }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: molecule-db, key: password } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          volumeMounts: [{ name: data, mountPath: /var/lib/postgresql/data }]
+          readinessProbe: { exec: { command: ["pg_isready", "-U", "molecule"] } }
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: postgres-data } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: postgres, namespace: molecule }
+spec:
+  selector: { app: postgres }
+  ports: [{ port: 5432, targetPort: 5432 }]
+---
+# IAM: login, MFA TOTP, lockout, sessions, 8 roles (lightweight Rust).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: iam, namespace: molecule }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: iam } }
+  template:
+    metadata: { labels: { app: iam } }
+    spec:
+      containers:
+        - name: iam
+          image: molecule-iam:current
+          imagePullPolicy: IfNotPresent
+          ports: [{ containerPort: 8083 }]
+          env:
+            - { name: PORT, value: "8083" }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: molecule-db, key: url } }
+          readinessProbe: { httpGet: { path: /health, port: 8083 } }
+          securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: iam, namespace: molecule }
+spec:
+  selector: { app: iam }
+  ports: [{ port: 8083, targetPort: 8083 }]
