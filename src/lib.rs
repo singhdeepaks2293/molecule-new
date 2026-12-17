@@ -104,6 +104,27 @@ pub fn totp_verify(secret_b32: &str, code: &str, unix: u64) -> bool {
         totp_at(secret_b32, (unix as i64 + d).max(0) as u64).as_deref() == Some(code))
 }
 pub fn new_totp_secret() -> String { base32_encode(&rand_bytes(20)) }
+fn pct(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}
+/// Standard otpauth URI authenticator apps scan from the QR code.
+pub fn otpauth_uri(username: &str, secret_b32: &str) -> String {
+    format!("otpauth://totp/Molecule:{}?secret={}&issuer=Molecule&algorithm=SHA1&digits=6&period=30",
+        pct(username), secret_b32)
+}
+/// QR code (SVG, white quiet zone included) encoding the otpauth URI.
+pub fn mfa_qr_svg(username: &str, secret_b32: &str) -> String {
+    use qrcode::render::svg;
+    qrcode::QrCode::new(otpauth_uri(username, secret_b32).as_bytes())
+        .map(|code| code.render::<svg::Color>()
+            .min_dimensions(240, 240).quiet_zone(true)
+            .dark_color(svg::Color("#000000")).light_color(svg::Color("#ffffff"))
+            .build())
+        .unwrap_or_default()
+}
 
 // ---- Postgres ------------------------------------------------------------
 static SCHEMA: Once = Once::new();
@@ -196,6 +217,15 @@ mod tests {
         assert!(totp_verify(&secret, "287082", 89)); // +1 window
         assert!(!totp_verify(&secret, "000000", 59));
         assert_eq!(base32_decode(&secret).unwrap(), b"12345678901234567890");
+    }
+    #[test]
+    fn mfa_qr_otpauth() {
+        let uri = otpauth_uri("admin", "JBSWY3DPEHPK3PXP");
+        assert_eq!(uri, "otpauth://totp/Molecule:admin?secret=JBSWY3DPEHPK3PXP&issuer=Molecule&algorithm=SHA1&digits=6&period=30");
+        let svg = mfa_qr_svg("admin", "JBSWY3DPEHPK3PXP");
+        assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"), "qr svg: {}", &svg[..svg.len().min(80)]);
+        assert!(svg.contains("<path") || svg.contains("<rect"));
+        assert!(svg.len() > 500);
     }
     #[test]
     fn password_roundtrip() {

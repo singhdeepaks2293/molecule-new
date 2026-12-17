@@ -165,6 +165,7 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
 .loginwrap{min-height:100vh;display:grid;place-items:center;padding:20px}
 .logincard{width:min(400px,100%);background:var(--surface);border-radius:8px;box-shadow:var(--shadow);padding:24px}
 .logincard h1{margin-bottom:4px}.logincard .grid{grid-template-columns:1fr}
+.qr{display:block;width:240px;height:240px;max-width:100%;background:#fff;border:1px solid var(--border);border-radius:8px;margin:10px auto}
 @media (max-width:720px){
   .app{grid-template-columns:1fr}
   nav{display:flex;flex-wrap:wrap;gap:2px;border-right:0;border-bottom:1px solid var(--border);padding:10px}
@@ -202,7 +203,9 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
   </div>
   <div id="mfaBox" class="hidden">
     <p class="note" id="mfaNote">Enter the 6-digit code from your authenticator app.</p>
-    <div id="enrollBox" class="hidden"><p class="note">MFA enrollment required. Add this secret to your authenticator app:</p>
+    <div id="enrollBox" class="hidden"><p class="note">MFA enrollment required. Scan this QR code with your authenticator app:</p>
+      <img class="qr" id="enrollQr" alt="MFA QR code — scan with your authenticator app">
+      <p class="note">Or add this secret manually:</p>
       <p class="mono" id="enrollSecret" style="word-break:break-all"></p>
       <p class="note mono" id="enrollUri" style="word-break:break-all"></p></div>
     <div class="grid"><div><label for="mfaCode">MFA code</label><input type="text" id="mfaCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div></div>
@@ -464,7 +467,9 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
     <h1>MFA</h1><p class="sub">TOTP authenticator for your account.</p>
     <section class="frame"><p class="note" id="mfaStatus">Checking…</p>
       <div class="row"><button type="button" class="btn" id="enrollBtn">Enroll / re-enroll authenticator</button><span class="status" id="enrollMsg"></span></div>
-      <div id="enroll2" class="hidden"><p class="note">Secret:</p><p class="mono" id="enrollSecret2" style="word-break:break-all"></p>
+      <div id="enroll2" class="hidden"><p class="note">Scan this QR code with your authenticator app:</p>
+      <img class="qr" id="enrollQr2" alt="MFA QR code — scan with your authenticator app">
+      <p class="note">Or add this secret manually:</p><p class="mono" id="enrollSecret2" style="word-break:break-all"></p>
       <div class="grid"><div><label for="enrollCode">Code from app</label><input type="text" id="enrollCode" inputmode="numeric" maxlength="6"></div></div>
       <div class="row"><button type="button" class="btn primary" id="enrollVerifyBtn">Verify enrollment</button></div></div>
     </section>
@@ -610,6 +615,7 @@ $('profBody').onclick=async e=>{const b=e.target.closest('[data-profdel]');if(!b
 
 // ---- login / identity ----
 let me=null,perms=[],mfaToken=null,logCat='',lastLogs=[];
+function setQr(id,svg){const el=$(id);if(svg){el.src='data:image/svg+xml;utf8,'+encodeURIComponent(svg);el.classList.remove('hidden')}else el.classList.add('hidden')}
 const canDo=p=>perms.includes(p);
 function gate(){const map={scanBtn:'discovery.run',testJump:'discovery.run',importBtn:'device.import',selectReady:'device.import',vaultInit:'vault.seal',vaultSeal:'vault.seal',vaultUnseal:'vault.seal',profAdd:'vault.profile.write',addUserBtn:'identity.admin'};
  for(const[id,p]of Object.entries(map)){const el=$(id);if(el)el.disabled=!canDo(p)}
@@ -628,7 +634,7 @@ async function doLogin(){const m=$('loginMsg');m.className='status';m.textConten
  try{const d=await api('/api/auth/login',{username:$('loginUser').value.trim(),password:$('loginPass').value});
   $('loginPass').value='';
   if(d.mfa_required||d.mfa_enroll_required){mfaToken=d.mfa_token;$('loginBox').classList.add('hidden');$('mfaBox').classList.remove('hidden');
-   if(d.mfa_enroll_required){$('enrollBox').classList.remove('hidden');$('enrollSecret').textContent=d.secret;$('enrollUri').textContent=d.otpauth;
+   if(d.mfa_enroll_required){$('enrollBox').classList.remove('hidden');$('enrollSecret').textContent=d.secret;$('enrollUri').textContent=d.otpauth;setQr('enrollQr',d.qr_svg);
     $('mfaNote').textContent='MFA is required for your role. Enroll, then enter the code.'}
    $('mfaCode').focus();return}
   enterApp(d)}catch(e){m.className='status bad';m.textContent=e.message}}
@@ -666,7 +672,7 @@ async function loadSessions(){try{const d=await(await fetch('/api/iam/sessions')
  $('sessionsBody').innerHTML=(d.sessions||[]).map(x=>`<tr><td>${esc(x.username)}</td><td class="mono">${esc(x.ip||'')}</td><td>${t(x.created_at)}</td><td>${t(x.last_seen)}</td><td>${t(x.expires_at)}</td><td><button class="btn" data-revoke="${esc(x.id)}">Revoke</button></td></tr>`).join('')||'<tr><td colspan="6"><div class="empty">No sessions.</div></td></tr>'}catch(e){}}
 $('sessionsBody').onclick=async e=>{const b=e.target.closest('[data-revoke]');if(b){await fetch('/api/iam/sessions/'+b.dataset.revoke,{method:'DELETE'});loadSessions()}};
 function loadMfa(){$('mfaStatus').innerHTML=me.mfa_enrolled?'<b>MFA enrolled</b> for '+esc(me.username)+'.':(me.mfa_required?'<b>MFA required</b> — enroll below.':'MFA optional for Viewer — enroll below if you want it.')}
-$('enrollBtn').onclick=async()=>{try{const d=await api('/api/auth/mfa/enroll',{});$('enroll2').classList.remove('hidden');$('enrollSecret2').textContent=d.secret+'  '+d.otpauth}
+$('enrollBtn').onclick=async()=>{try{const d=await api('/api/auth/mfa/enroll',{});$('enroll2').classList.remove('hidden');$('enrollSecret2').textContent=d.secret+'  '+d.otpauth;setQr('enrollQr2',d.qr_svg)}
  catch(e){$('enrollMsg').className='status bad';$('enrollMsg').textContent=e.message}};
 $('enrollVerifyBtn').onclick=async()=>{try{await api('/api/auth/mfa/enroll/verify',{code:$('enrollCode').value.trim()});
  me.mfa_enrolled=true;loadMfa();$('enrollMsg').className='status ok';$('enrollMsg').textContent='✓ MFA enrolled'}

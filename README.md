@@ -36,8 +36,9 @@ Full detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 ## Login / Identity
 
 First run: open the UI → create the **Admin** account → sign in →
-MFA enrollment (authenticator app TOTP; required for every role
-except Viewer). 5 failed logins lock the account 15 minutes
+MFA enrollment: scan the **QR code** (otpauth URI) with your
+authenticator app, or type the secret manually (TOTP; required for
+every role except Viewer). QR also shown in Identity → MFA re-enroll. 5 failed logins lock the account 15 minutes
 (Admin can unlock in Identity → Users). Sessions: 12h, 2h idle,
 revocable in Identity → Sessions.
 

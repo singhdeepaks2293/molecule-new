@@ -106,8 +106,8 @@ fn login(c: &mut postgres::Client, body: &Value, ip: &str) -> (u16, Value) {
         }
         emit(&name, "auth.mfa.enroll.started", json!({"username": name}));
         return (200, json!({"mfa_enroll_required": true, "mfa_token": token, "username": name,
-            "secret": enroll,
-            "otpauth": format!("otpauth://totp/Molecule:{}?secret={}&issuer=Molecule", name, enroll)}));
+            "secret": enroll, "otpauth": otpauth_uri(&name, &enroll),
+            "qr_svg": mfa_qr_svg(&name, &enroll)}));
     }
     emit(&name, "auth.login.success", json!({"username": name, "role": u.role}));
     match make_session(c, &u, ip) { Ok(v) => (200, v), Err(e) => (500, json!({"error": e})) }
@@ -236,7 +236,8 @@ fn handle(mut stream: TcpStream) {
                     &[&sha256_hex(&format!("enroll-{token}")), &u.username, &((now_secs() + 300) as i64), &secret]);
                 emit(&u.username, "auth.mfa.enroll.started", json!({"username": u.username}));
                 respond(&mut stream, 200, &json!({"secret": secret,
-                    "otpauth": format!("otpauth://totp/Molecule:{}?secret={}&issuer=Molecule", u.username, secret)}));
+                    "otpauth": otpauth_uri(&u.username, &secret),
+                    "qr_svg": mfa_qr_svg(&u.username, &secret)}));
             }
         },
         ("POST", "/api/auth/mfa/enroll/verify") => match &me {
