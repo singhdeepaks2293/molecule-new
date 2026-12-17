@@ -217,6 +217,7 @@ fn validate_session(token: &str) -> Option<Value> {
 fn required_perm(method: &str, path: &str) -> Option<&'static str> {
     match (method, path) {
         ("POST", "/api/import") => Some("device.import"),
+        ("POST", p) if p.starts_with("/api/devices/") && p.ends_with("/collect") => Some("device.import"),
         ("DELETE", p) if p.starts_with("/api/devices/") => Some("device.remove"),
         ("POST", "/api/scan") | ("POST", "/api/jump/test") => Some("discovery.run"),
         ("POST", p) if p.starts_with("/api/scan/") => Some("discovery.run"),
@@ -256,6 +257,180 @@ fn import_devices(body: &Value) -> Result<Value, String> {
     save(&vals)?;
     Ok(json!({"imported": devices.len(), "total": vals.len()}))
 }
+
+// ---- Raw collection snapshots (not parsed) ------------------------------
+// Import triggers discovery /internal/collect; frontend polls and persists
+// job + raw snapshots (Postgres, or collections.json file fallback).
+fn collections_file() -> std::path::PathBuf { data_dir().join("collections.json") }
+fn load_collections_file() -> Value {
+    std::fs::read_to_string(collections_file()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({"jobs": [], "snapshots": []}))
+}
+fn save_collections_file(v: &Value) {
+    let f = collections_file(); let tmp = f.with_extension("json.tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() { let _ = std::fs::rename(&tmp, &f); }
+}
+fn upsert_job(job: &Value) {
+    if molecule_new::database_url().is_some() {
+        if let Ok(mut c) = molecule_new::db() {
+            let _ = c.execute(
+              "INSERT INTO collection_jobs(id,ip,status,actor,error,created_at,updated_at) \
+               VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(id) DO UPDATE SET \
+               status=EXCLUDED.status,error=EXCLUDED.error,updated_at=EXCLUDED.updated_at",
+              &[&job["id"].as_str().unwrap_or(""), &job["ip"].as_str().unwrap_or(""),
+                &job["status"].as_str().unwrap_or(""), &job["actor"].as_str().unwrap_or(""),
+                &job["error"].as_str().unwrap_or(""),
+                &job["created_at"].as_i64().unwrap_or(0), &job["updated_at"].as_i64().unwrap_or(0)]);
+        }
+    } else {
+        let mut all = load_collections_file();
+        let jobs = all["jobs"].as_array_mut().unwrap();
+        if let Some(j) = jobs.iter_mut().find(|j| j["id"] == job["id"]) { *j = job.clone(); }
+        else { jobs.push(job.clone()); }
+        save_collections_file(&all);
+    }
+}
+fn save_snapshot(job_id: &str, ip: &str, snap: &Value) {
+    if molecule_new::database_url().is_some() {
+        if let Ok(mut c) = molecule_new::db() {
+            let _ = c.execute(
+              "INSERT INTO raw_snapshots(id,job_id,ip,command,status,size_bytes,sha256,raw,error,created_at) \
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(id) DO NOTHING",
+              &[&snap["id"].as_str().unwrap_or(""), &job_id, &ip,
+                &snap["command"].as_str().unwrap_or(""), &snap["status"].as_str().unwrap_or(""),
+                &snap["size_bytes"].as_i64().unwrap_or(0), &snap["sha256"].as_str().unwrap_or(""),
+                &snap["raw"].as_str().unwrap_or(""), &snap["error"].as_str().unwrap_or(""),
+                &snap["created_at"].as_i64().unwrap_or(0)]);
+        }
+    } else {
+        let mut all = load_collections_file();
+        let snaps = all["snapshots"].as_array_mut().unwrap();
+        if !snaps.iter().any(|x| x["id"] == snap["id"]) {
+            let mut v = snap.clone();
+            v["job_id"] = json!(job_id); v["ip"] = json!(ip);
+            snaps.push(v);
+        }
+        save_collections_file(&all);
+    }
+}
+fn collections_for(ip: &str) -> Value {
+    if molecule_new::database_url().is_some() {
+        if let Ok(mut c) = molecule_new::db() {
+            let jobs: Vec<Value> = c.query(
+                "SELECT id,ip,status,actor,error,created_at,updated_at FROM collection_jobs \
+                 WHERE ip=$1 ORDER BY created_at DESC LIMIT 20", &[&ip])
+                .map(|rows| rows.iter().map(|r| json!({
+                    "id": r.get::<_, String>(0), "ip": r.get::<_, String>(1),
+                    "status": r.get::<_, String>(2), "actor": r.get::<_, String>(3),
+                    "error": r.get::<_, String>(4), "created_at": r.get::<_, i64>(5),
+                    "updated_at": r.get::<_, i64>(6)})).collect()).unwrap_or_default();
+            let snaps: Vec<Value> = c.query(
+                "SELECT id,job_id,ip,command,status,size_bytes,sha256,raw,error,created_at \
+                 FROM raw_snapshots WHERE ip=$1 ORDER BY created_at DESC LIMIT 120", &[&ip])
+                .map(|rows| rows.iter().map(|r| json!({
+                    "id": r.get::<_, String>(0), "job_id": r.get::<_, String>(1),
+                    "ip": r.get::<_, String>(2), "command": r.get::<_, String>(3),
+                    "status": r.get::<_, String>(4), "size_bytes": r.get::<_, i64>(5),
+                    "sha256": r.get::<_, String>(6), "raw": r.get::<_, String>(7),
+                    "error": r.get::<_, String>(8), "created_at": r.get::<_, i64>(9)})).collect())
+                .unwrap_or_default();
+            return json!({"ip": ip, "jobs": jobs, "snapshots": snaps, "parsed": false});
+        }
+    }
+    let all = load_collections_file();
+    let mut jobs: Vec<Value> = all["jobs"].as_array().cloned().unwrap_or_default()
+        .into_iter().filter(|j| j["ip"].as_str() == Some(ip)).collect();
+    jobs.reverse(); jobs.truncate(20);
+    let mut snaps: Vec<Value> = all["snapshots"].as_array().cloned().unwrap_or_default()
+        .into_iter().filter(|x| x["ip"].as_str() == Some(ip)).collect();
+    snaps.reverse(); snaps.truncate(120);
+    json!({"ip": ip, "jobs": jobs, "snapshots": snaps, "parsed": false})
+}
+fn delete_collections(ip: &str) {
+    if molecule_new::database_url().is_some() {
+        if let Ok(mut c) = molecule_new::db() {
+            let _ = c.execute("DELETE FROM collection_jobs WHERE ip=$1", &[&ip]);
+        }
+    } else {
+        let mut all = load_collections_file();
+        all["jobs"] = json!(all["jobs"].as_array().cloned().unwrap_or_default()
+            .into_iter().filter(|j| j["ip"].as_str() != Some(ip)).collect::<Vec<_>>());
+        all["snapshots"] = json!(all["snapshots"].as_array().cloned().unwrap_or_default()
+            .into_iter().filter(|x| x["ip"].as_str() != Some(ip)).collect::<Vec<_>>());
+        save_collections_file(&all);
+    }
+}
+fn emit_as(actor_name: &str, typ: &str, corr: &str, data: Value) {
+    if molecule_new::database_url().is_some() {
+        molecule_new::db_emit("frontend", actor_name, typ, corr, data);
+    } else { append_event_in(&data_dir(), typ, corr, data); }
+}
+/// Start async raw collection for one imported device. Returns job summary.
+fn start_collection(ip: &str, profile_id: &str, actor_name: &str) -> Value {
+    let now = molecule_new::now_secs() as i64;
+    if profile_id.is_empty() {
+        return json!({"ip": ip, "status": "skipped",
+                      "error": "no SSH credential profile on device"});
+    }
+    let job_id = new_id("col");
+    let mut job = json!({"id": job_id, "ip": ip, "status": "queued",
+        "actor": actor_name, "error": "", "created_at": now, "updated_at": now});
+    upsert_job(&job);
+    emit_as(actor_name, "collection.started", &job_id,
+        json!({"ip": ip, "job_id": job_id, "credential_profile_id": profile_id}));
+    let (ip2, prof2, actor2, jid2) =
+        (ip.to_string(), profile_id.to_string(), actor_name.to_string(), job_id.clone());
+    std::thread::spawn(move || {
+        let mut job = json!({"id": jid2, "ip": ip2, "status": "running",
+            "actor": actor2, "error": "", "created_at": now,
+            "updated_at": molecule_new::now_secs() as i64});
+        upsert_job(&job);
+        let finish = |job: &mut Value, status: &str, error: &str| {
+            job["status"] = json!(status); job["error"] = json!(error);
+            job["updated_at"] = json!(molecule_new::now_secs() as i64);
+            upsert_job(job);
+            let typ = if status == "error" { "collection.failed" } else { "collection.completed" };
+            emit_as(job["actor"].as_str().unwrap_or(""), typ,
+                job["id"].as_str().unwrap_or(""),
+                json!({"ip": job["ip"], "job_id": job["id"], "status": status, "error": error}));
+        };
+        let body = json!({"ip": ip2, "profile_id": prof2}).to_string();
+        let disc_id = match proxy("POST", "/internal/collect", body.as_bytes()) {
+            Ok((200, b)) => serde_json::from_slice::<Value>(&b).ok()
+                .and_then(|v| v["job_id"].as_str().map(|x| x.to_string())),
+            Ok((_, b)) => {
+                let e = serde_json::from_slice::<Value>(&b).ok()
+                    .and_then(|v| v["error"].as_str().map(|x| x.to_string()))
+                    .unwrap_or_else(|| "discovery collection rejected".into());
+                return finish(&mut job, "error", &e);
+            }
+            Err(e) => return finish(&mut job, "error", &e),
+        };
+        let Some(disc_id) = disc_id else {
+            return finish(&mut job, "error", "discovery returned no collection job");
+        };
+        for _ in 0..600 {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Ok((200, b)) = proxy("GET", &format!("/internal/collect/{disc_id}"), b"") {
+                if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                    for snap in v["snapshots"].as_array().cloned().unwrap_or_default() {
+                        save_snapshot(&jid2, &ip2, &snap);
+                    }
+                    let st = v["status"].as_str().unwrap_or("running");
+                    if st != "running" {
+                        let err = v["error"].as_str().unwrap_or("");
+                        return finish(&mut job, st, err);
+                    }
+                }
+            }
+        }
+        finish(&mut job, "error", "collection timed out waiting for discovery");
+    });
+    job["status"] = json!("running");
+    json!({"ip": ip, "job_id": job_id, "status": "running"})
+}
+
 fn handle(mut stream: TcpStream, store: Store) {
     let mut buf = Vec::new(); let mut tmp = [0u8; 8192]; let mut header_end = None;
     while header_end.is_none() {
@@ -363,9 +538,33 @@ fn handle(mut stream: TcpStream, store: Store) {
                         "credential_profile_id": d["credential_profile_id"],
                         "via": d["via"], "found_in": d["found_in"], "total": v["total"]}));
                 }
+                let mut collections = Vec::new();
+                for d in body["devices"].as_array().cloned().unwrap_or_default() {
+                    collections.push(start_collection(
+                        d["ip"].as_str().unwrap_or(""),
+                        d["credential_profile_id"].as_str().unwrap_or(""), &actor()));
+                }
+                let mut v = v; v["collections"] = json!(collections);
                 respond_json(&mut stream, 200, &v)
             }
             Err(e) => respond_json(&mut stream, 400, &json!({"error": e})),
+        };
+    }
+    if method == "GET" && path.starts_with("/api/devices/") && path.ends_with("/snapshots") {
+        let ip = path.trim_start_matches("/api/devices/").trim_end_matches("/snapshots")
+            .trim_end_matches('/').to_string();
+        let _g = store.lock().unwrap();
+        return respond_json(&mut stream, 200, &collections_for(&ip));
+    }
+    if method == "POST" && path.starts_with("/api/devices/") && path.ends_with("/collect") {
+        let ip = path.trim_start_matches("/api/devices/").trim_end_matches("/collect")
+            .trim_end_matches('/').to_string();
+        let dev = { let _g = store.lock().unwrap();
+            load().into_iter().find(|d| d["ip"].as_str() == Some(&ip)) };
+        return match dev {
+            Some(d) => respond_json(&mut stream, 200, &start_collection(&ip,
+                d["credential_profile_id"].as_str().unwrap_or(""), &actor())),
+            None => respond_json(&mut stream, 404, &json!({"error": "device not found"})),
         };
     }
     if method == "DELETE" && path.starts_with("/api/devices/") {
@@ -375,7 +574,7 @@ fn handle(mut stream: TcpStream, store: Store) {
         let existed = before.iter().any(|d| d["ip"].as_str() == Some(&ip));
         let vals: Vec<Value> = before.into_iter().filter(|d| d["ip"].as_str() != Some(&ip)).collect();
         let _ = save(&vals);
-        if existed {
+        if existed { delete_collections(&ip);
             emit("device.removed", &new_id("remove"),
                 json!({"ip": ip, "total": vals.len()}));
         }
@@ -536,6 +735,24 @@ mod tests {
         let after = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert!(after.starts_with(&before) && after.len() > before.len());
         assert_eq!(read_events_in(&dir).len(), 4);
+    }
+    #[test]
+    fn snapshots_persist_raw_not_parsed() {
+        let dir = std::path::PathBuf::from("target").join(format!("molnew-col-{}", std::process::id()));
+        std::env::set_var("DATA_DIR", &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        upsert_job(&json!({"id":"col-1","ip":"10.20.4.20","status":"done","actor":"admin","error":"","created_at":1,"updated_at":2}));
+        save_snapshot("col-1", "10.20.4.20", &json!({"id":"snap-1","command":"show ip route",
+            "status":"ok","size_bytes":5,"sha256":"abc","raw":"S* 0.0.0.0/0","error":"","created_at":2}));
+        save_snapshot("col-1", "10.20.4.20", &json!({"id":"snap-1","command":"show ip route",
+            "status":"ok","size_bytes":5,"sha256":"abc","raw":"dup","error":"","created_at":2}));
+        let v = collections_for("10.20.4.20");
+        assert_eq!(v["parsed"], false);
+        assert_eq!(v["jobs"][0]["status"], "done");
+        assert_eq!(v["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(v["snapshots"][0]["raw"], "S* 0.0.0.0/0");
+        delete_collections("10.20.4.20");
+        assert_eq!(collections_for("10.20.4.20")["snapshots"].as_array().unwrap().len(), 0);
     }
     #[test]
     fn iso_utc_known_dates() {

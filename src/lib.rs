@@ -160,6 +160,18 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
   created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
   last_seen BIGINT NOT NULL, ip TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS collection_jobs (
+  id TEXT PRIMARY KEY, ip TEXT NOT NULL, status TEXT NOT NULL,
+  actor TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+  created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS collection_jobs_ip_idx ON collection_jobs(ip, created_at DESC);
+CREATE TABLE IF NOT EXISTS raw_snapshots (
+  id TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES collection_jobs(id) ON DELETE CASCADE,
+  ip TEXT NOT NULL, command TEXT NOT NULL, status TEXT NOT NULL,
+  size_bytes BIGINT NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '',
+  raw TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+  created_at BIGINT NOT NULL);
+CREATE INDEX IF NOT EXISTS raw_snapshots_ip_idx ON raw_snapshots(ip, created_at DESC);
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');

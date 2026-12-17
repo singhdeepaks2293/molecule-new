@@ -529,7 +529,7 @@ fn ssh_cmd(jump: &Jump, remote: &str, timeout: Duration) -> Result<(bool, String
     let mut cmd;
     if jump.auth == "key" {
         if jump.secret.is_empty() { return Err("Private key required".into()); }
-        let path = std::env::temp_dir().join(format!("molnew-key-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("molnew-key-{}-{:x}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
         std::fs::write(&path, &jump.secret).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         { use std::os::unix::fs::PermissionsExt;
@@ -682,6 +682,73 @@ fn run_job(job: Arc<Job>, payload: Payload, targets_list: Vec<(Ipv4Addr, Vec<Str
 }
 
 
+
+// ---- Raw SSH collection (no parsing) -----------------------------------
+// After import, frontend asks discovery (hostNetwork) to SSH to the device
+// with its leased Vault credential and run ONLY this fixed read-only set.
+// Raw output is returned to frontend for snapshot storage; never parsed,
+// never logged here, credential never returned.
+pub const COLLECT_COMMANDS: [&str; 6] = [
+    "show version", "show vlan brief", "show ip interface brief",
+    "show ip route", "show mac address-table", "show running-config",
+];
+fn allowlisted(cmd: &str) -> bool { COLLECT_COMMANDS.contains(&cmd) }
+
+struct CollectJob {
+    ip: String,
+    status: Mutex<String>, // running | done | partial | error
+    snapshots: Mutex<Vec<Value>>,
+    error: Mutex<String>,
+}
+type CollectJobs = Arc<Mutex<HashMap<String, Arc<CollectJob>>>>;
+
+fn snapshot(cmd: &str, status: &str, raw: &str, error: &str) -> Value {
+    json!({
+        "id": format!("snap-{:x}", std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
+        "command": cmd, "status": status,
+        "size_bytes": raw.len(),
+        "sha256": molecule_new::sha256_hex(raw),
+        "raw": raw, "error": error,
+        "created_at": molecule_new::now_secs(),
+    })
+}
+// Runner is injected so tests use a fake SSH device.
+fn run_collect_with<F>(job: &Arc<CollectJob>, mut runner: F)
+where F: FnMut(&str) -> Result<(bool, String, String), String> {
+    let mut ok = 0usize;
+    for cmd in COLLECT_COMMANDS {
+        debug_assert!(allowlisted(cmd));
+        let snap = match runner(cmd) {
+            Ok((true, stdout, _)) => { ok += 1; snapshot(cmd, "ok", &stdout, "") }
+            Ok((false, stdout, stderr)) => {
+                let e = stderr.lines().last().unwrap_or("command failed").trim().to_string();
+                snapshot(cmd, "error", &stdout, &e)
+            }
+            Err(e) => snapshot(cmd, "error", "", &e),
+        };
+        job.snapshots.lock().unwrap().push(snap);
+    }
+    *job.status.lock().unwrap() = if ok == COLLECT_COMMANDS.len() { "done" }
+        else if ok > 0 { "partial" } else { "error" }.into();
+    if ok == 0 {
+        *job.error.lock().unwrap() = job.snapshots.lock().unwrap().first()
+            .and_then(|s| s["error"].as_str()).unwrap_or("collection failed").to_string();
+    }
+}
+fn lease_ssh_target(profile_id: &str, ip: &str) -> Result<Jump, String> {
+    let p = vault_lease(profile_id)?;
+    let f = &p["fields"];
+    let (auth, secret) = match p["type"].as_str().unwrap_or("") {
+        "ssh" => ("password", f["password"].as_str().unwrap_or("")),
+        "ssh_key" => ("key", f["private_key"].as_str().unwrap_or("")),
+        t => return Err(format!("credential profile is {t}, not an SSH profile")),
+    };
+    Ok(Jump { ip: ip.into(), port: Some(22),
+        user: f["username"].as_str().unwrap_or("").into(),
+        auth: auth.into(), secret: secret.into() })
+}
+
 // ---- Vault lease -------------------------------------------------------
 // Browser sends only profile IDs. Discovery redeems a 60s lease directly
 // from Vault (service-to-service, X-Vault-Token); secrets live only in this
@@ -767,7 +834,7 @@ fn respond_json(stream: &mut TcpStream, code: u16, v: &Value) {
     respond(stream, code, "application/json", v.to_string().as_bytes());
 }
 
-fn handle(mut stream: TcpStream, jobs: Jobs) {
+fn handle(mut stream: TcpStream, jobs: Jobs, collect_jobs: CollectJobs) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     // read headers, then body per Content-Length
@@ -800,6 +867,18 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
 
     if method == "GET" {
         if path == "/health" { return respond_json(&mut stream, 200, &json!({"ok": true})); }
+        if let Some(id) = path.strip_prefix("/internal/collect/") {
+            let job = collect_jobs.lock().unwrap().get(id).cloned();
+            return match job {
+                Some(j) => respond_json(&mut stream, 200, &json!({
+                    "job_id": id, "ip": j.ip,
+                    "status": j.status.lock().unwrap().clone(),
+                    "error": j.error.lock().unwrap().clone(),
+                    "commands": COLLECT_COMMANDS,
+                    "snapshots": j.snapshots.lock().unwrap().clone()})),
+                None => respond_json(&mut stream, 404, &json!({"error": "not found"})),
+            };
+        }
         if let Some(id) = path.strip_prefix("/api/scan/") {
             let job = jobs.lock().unwrap().get(id).cloned();
             return match job {
@@ -820,6 +899,26 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
     }
     if method == "POST" {
         let result: Result<Value, String> = (|| {
+            if path == "/internal/collect" {
+                let ip = body["ip"].as_str().unwrap_or("").trim().to_string();
+                ip.parse::<Ipv4Addr>().map_err(|_| "bad device ip".to_string())?;
+                let profile_id = body["profile_id"].as_str().unwrap_or("").trim().to_string();
+                if profile_id.is_empty() { return Err("credential profile required for collection".into()); }
+                // Lease first (fail fast if Vault sealed / wrong type); the
+                // secret stays in this process and is dropped after the job.
+                let target = lease_ssh_target(&profile_id, &ip)?;
+                let jid = format!("col-{:x}", std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+                let job = Arc::new(CollectJob { ip: ip.clone(),
+                    status: Mutex::new("running".into()),
+                    snapshots: Mutex::new(Vec::new()), error: Mutex::new(String::new()) });
+                collect_jobs.lock().unwrap().insert(jid.clone(), job.clone());
+                std::thread::spawn(move || {
+                    run_collect_with(&job, |cmd| ssh_cmd(&target, cmd, Duration::from_secs(60)));
+                });
+                return Ok(json!({"job_id": jid, "ip": ip, "status": "running",
+                                 "commands": COLLECT_COMMANDS}));
+            }
             if path == "/api/jump/test" {
                 let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
                 resolve_profiles(&mut payload)?;
@@ -872,13 +971,14 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
 
 fn main() {
     let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
+    let collect_jobs: CollectJobs = Arc::new(Mutex::new(HashMap::new()));
     let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8081);
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind discovery");
     println!("molecule-new discovery on 0.0.0.0:{port}");
     for stream in listener.incoming() {
         if let Ok(s) = stream {
-            let jobs = jobs.clone();
-            std::thread::spawn(move || handle(s, jobs));
+            let jobs = jobs.clone(); let collect_jobs = collect_jobs.clone();
+            std::thread::spawn(move || handle(s, jobs, collect_jobs));
         }
     }
 }
@@ -1030,6 +1130,40 @@ mod tests {
         assert_eq!(objid, "1.3.6.1.4.1.9.1.1");
         assert_eq!(host, "sw1");
         assert_eq!(svc, Some(78));
+    }
+    #[test]
+    fn collect_allowlist_only() {
+        for c in COLLECT_COMMANDS { assert!(allowlisted(c)); }
+        for c in ["configure terminal", "show run; reload", "reload", "show version | include x"] {
+            assert!(!allowlisted(c), "{c}");
+        }
+    }
+    #[test]
+    fn collect_fake_ssh_raw_snapshots_not_parsed() {
+        let job = Arc::new(CollectJob { ip: "10.20.4.20".into(),
+            status: Mutex::new("running".into()), snapshots: Mutex::new(Vec::new()),
+            error: Mutex::new(String::new()) });
+        run_collect_with(&job, |cmd| Ok((true, format!("RAW OUTPUT for {cmd}\nline2\n"), String::new())));
+        assert_eq!(job.status.lock().unwrap().as_str(), "done");
+        let snaps = job.snapshots.lock().unwrap();
+        assert_eq!(snaps.len(), 6);
+        assert_eq!(snaps[3]["command"], "show ip route");
+        assert!(snaps[3]["raw"].as_str().unwrap().contains("RAW OUTPUT"));
+        assert_eq!(snaps[3]["size_bytes"], snaps[3]["raw"].as_str().unwrap().len());
+        assert_eq!(snaps[3]["sha256"], molecule_new::sha256_hex(snaps[3]["raw"].as_str().unwrap()));
+        assert!(snaps.iter().all(|s| s.get("parsed").is_none()));
+    }
+    #[test]
+    fn collect_partial_and_error_honest() {
+        let job = Arc::new(CollectJob { ip: "10.0.0.1".into(),
+            status: Mutex::new("running".into()), snapshots: Mutex::new(Vec::new()),
+            error: Mutex::new(String::new()) });
+        let mut n = 0;
+        run_collect_with(&job, |_| { n += 1;
+            if n == 1 { Ok((true, "ok".into(), String::new())) }
+            else { Err("ssh timeout".into()) } });
+        assert_eq!(job.status.lock().unwrap().as_str(), "partial");
+        assert_eq!(job.snapshots.lock().unwrap()[1]["status"], "error");
     }
     #[test]
     fn ssh_closed_port() {

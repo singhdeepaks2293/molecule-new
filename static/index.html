@@ -237,9 +237,15 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
   <main>
    <section id="viewDevices" class="hidden">
     <h1>Devices</h1>
-    <p class="sub">Imported devices. Import from Discovery to add more.</p>
+    <p class="sub">Imported devices. On import, Molecule SSHes with the Vault credential and saves raw command output (not parsed).</p>
     <div class="tablewrap"><div class="empty" id="devEmpty"><b>No devices yet</b>Run Discovery and import selected devices.</div>
     <table id="devTbl" class="hidden"><thead><tr><th>Device</th><th>Type</th><th>ICMP</th><th>SSH</th><th>SNMP</th><th>Credential</th><th>Found in</th><th>Via</th><th></th></tr></thead><tbody id="devBody"></tbody></table></div>
+    <section class="frame hidden" id="devDetail" style="margin-top:14px">
+      <h2 id="devDetailTitle">Raw outputs</h2>
+      <p class="sub" id="devDetailStatus">Saved raw · not parsed</p>
+      <div style="display:flex;gap:8px;margin-bottom:10px"><button type="button" class="btn" id="devRecollect">Run commands again</button><button type="button" class="btn" id="devDetailClose">Close</button></div>
+      <div id="devSnaps"></div>
+    </section>
    </section>
    <section id="viewDiscovery">
     <h1>Discovery</h1>
@@ -552,7 +558,7 @@ $('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList
  }catch(e){$('scanBtn').disabled=false;$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
 $('cancelBtn').onclick=async()=>{if(job)await api('/api/scan/'+job+'/cancel',{})};
 $('selectReady').onclick=()=>{devices.forEach(d=>d.selected=!!d.ssh);render()};
-$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents()}catch(e){alert(e.message)}};
+$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents();if(d.collections?.length)log('Raw collection: '+d.collections.map(c=>c.ip+' '+c.status+(c.error?' ('+c.error+')':'')).join(', '))}catch(e){alert(e.message)}};
 const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],['users','Users'],['roles','Roles'],['sessions','Sessions'],['mfa','Mfa'],['logs','Logs']];
 function show(v){for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
  if(v==='devices')loadDevices();else if(v==='vault')loadVault();
@@ -562,8 +568,19 @@ function show(v){for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden'
 for(const[n,id]of VIEWS)$('nav'+id).onclick=e=>{e.preventDefault();show(n)};
 for(const g of['Network','Identity'])$('grp'+g).onclick=()=>{const k=$('kids'+g),open=k.classList.toggle('hidden')===false;$('grp'+g).setAttribute('aria-expanded',open)};
 async function loadDevices(){try{const r=await fetch('/api/devices');const d=await r.json();const devs=d.devices||[];$('devEmpty').classList.toggle('hidden',devs.length>0);$('devTbl').classList.toggle('hidden',!devs.length);
-$('devBody').innerHTML=devs.map(x=>`<tr class="dev"><td><span class="host mono">${x.ip}</span><span class="host"><small>${esc(x.hostname||'')}</small></span></td><td data-l="Type">${esc(x.device_type||'Unknown')}</td><td data-l="ICMP">${pill(x.icmp,true)}</td><td data-l="SSH">${pill(x.ssh,true)}</td><td data-l="SNMP">${pill(x.snmp,true)}</td><td data-l="Credential">${esc(x.credential_profile_name||x.credential_profile_id||'—')}</td><td data-l="Found in" class="mono">${esc(x.found_in||'')}</td><td data-l="Via">${esc(x.via||'')}</td><td><button class="btn" data-del="${x.ip}">Remove</button></td></tr>`).join('')}catch(e){}}
-$('devBody').onclick=async e=>{const b=e.target.closest('[data-del]');if(b){await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});loadDevices()}};
+$('devBody').innerHTML=devs.map(x=>`<tr class="dev"><td><span class="host mono">${x.ip}</span><span class="host"><small>${esc(x.hostname||'')}</small></span></td><td data-l="Type">${esc(x.device_type||'Unknown')}</td><td data-l="ICMP">${pill(x.icmp,true)}</td><td data-l="SSH">${pill(x.ssh,true)}</td><td data-l="SNMP">${pill(x.snmp,true)}</td><td data-l="Credential">${esc(x.credential_profile_name||x.credential_profile_id||'—')}</td><td data-l="Found in" class="mono">${esc(x.found_in||'')}</td><td data-l="Via">${esc(x.via||'')}</td><td><button class="btn" data-raw="${x.ip}">Raw outputs</button> <button class="btn" data-del="${x.ip}">Remove</button></td></tr>`).join('')}catch(e){}}
+let detailIp=null,detailTimer=null;
+async function loadSnapshots(){if(!detailIp)return;try{const r=await fetch('/api/devices/'+detailIp+'/snapshots');const d=await r.json();const job=(d.jobs||[])[0];
+ $('devDetailTitle').textContent='Raw outputs — '+detailIp;
+ $('devDetailStatus').textContent=job?`Collection ${job.status}${job.error?' — '+job.error:''} · saved raw · not parsed`:'No collection yet. Import with an SSH credential, or Run commands again.';
+ const snaps=d.snapshots||[];const latest=job?snaps.filter(x=>x.job_id===job.id).slice().reverse():snaps;
+ $('devSnaps').innerHTML=latest.length?latest.map(x=>`<details style="margin:8px 0"><summary class="mono">${esc(x.command)} — ${esc(x.status)} · ${x.size_bytes} bytes · sha256 ${esc((x.sha256||'').slice(0,16))}… · ${esc(x.id)}</summary>${x.error?`<p class="status bad">${esc(x.error)}</p>`:''}<pre style="white-space:pre-wrap;overflow:auto;max-height:420px">${esc(x.raw||'')}</pre></details>`).join(''):'<p class="sub">No raw snapshots saved yet.</p>';
+ clearTimeout(detailTimer);if(job&&(job.status==='running'||job.status==='queued'))detailTimer=setTimeout(loadSnapshots,2000);
+}catch(e){}}
+$('devBody').onclick=async e=>{const raw=e.target.closest('[data-raw]');if(raw){detailIp=raw.dataset.raw;$('devDetail').classList.remove('hidden');loadSnapshots();return}
+ const b=e.target.closest('[data-del]');if(b){await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});if(detailIp===b.dataset.del)$('devDetail').classList.add('hidden');loadDevices()}};
+$('devDetailClose').onclick=()=>{$('devDetail').classList.add('hidden');detailIp=null;clearTimeout(detailTimer)};
+$('devRecollect').onclick=async()=>{if(!detailIp)return;try{const d=await api('/api/devices/'+detailIp+'/collect',{});log('Raw collection '+detailIp+' '+d.status+(d.error?' ('+d.error+')':''));loadSnapshots()}catch(e){alert(e.message)}};
 
 async function loadEvents(){try{const r=await fetch('/api/events?limit=20');const d=await r.json();
  $('events').textContent=(d.events||[]).slice().reverse().map(e=>`#${e.seq} ${e.ts} ${e.type}`+(e.data&&e.data.ip?' '+e.data.ip:'')+(e.data&&e.data.found!=null?' found='+e.data.found:'')+(e.data&&e.data.error?' — '+e.data.error:'')).join('\n')||'No events yet.'}catch(e){}}
