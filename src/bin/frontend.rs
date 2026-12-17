@@ -231,6 +231,8 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
             | ("POST", "/api/collector/parse-test") => Some("collector.run"),
         ("POST", "/api/collector/commands") | ("POST", "/api/collector/templates")
             => Some("collector.template.write"),
+        ("POST", p) if p.starts_with("/api/collector/commands/")
+            => Some("collector.template.write"),
         ("POST", p) if p.starts_with("/api/collector/templates/") => Some("collector.template.write"),
         ("POST", "/api/collector/first-import/approve") | ("POST", "/api/collector/drift/decide")
             => Some("collector.approve"),

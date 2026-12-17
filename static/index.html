@@ -475,13 +475,27 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
       <span class="status" id="colMsg" role="status"></span></div>
       <pre class="log show" id="colOut">No collection yet.</pre></section>
     <section class="frame"><h2>Commands registry</h2><div id="cmdList" class="note">Loading…</div>
-      <div class="grid"><div><label>Verb</label><input type="text" id="newVerb" placeholder="ospf_neighbours"></div>
-      <div><label>Command (show/display only)</label><input type="text" id="newCmd" class="mono" placeholder="show ip ospf neighbor"></div></div>
-      <div class="row"><button type="button" class="btn" id="addCmd">Add command</button><span class="status" id="cmdMsg"></span></div></section>
+      <h3>Add custom command</h3>
+      <div class="grid"><div><label>Name</label><input type="text" id="newName" placeholder="OSPF neighbours"></div>
+      <div><label>Verb (snake_case)</label><input type="text" id="newVerb" placeholder="ospf_neighbours"></div>
+      <div><label>Adapter (vendor/os)</label><input type="text" id="newAdapter" class="mono" value="cisco/ios-xe"></div>
+      <div><label>Command (read-only show/display/get, no chaining)</label><input type="text" id="newCmd" class="mono" placeholder="show ip ospf neighbor"></div>
+      <div><label>Output fields (comma, optional)</label><input type="text" id="newFields" class="mono" placeholder="neighbor_id, state, interface"></div></div>
+      <div class="row"><button type="button" class="btn" id="addCmd">Add command</button><span class="status" id="cmdMsg"></span></div>
+      <p class="note">Or add it with its parser in <b>TextFSM parsers</b> — command + template draft in one step.</p></section>
     <section class="frame"><h2>Device data (observed)</h2><div id="obsList" class="note">Loading…</div></section>
    </section>
    <section id="viewTextfsm" class="hidden">
     <h1>TextFSM parsers</h1><p class="sub">Edit template + test raw, live records + normalized JSON. Save draft, publish version (golden fixture + output contract must pass).</p>
+    <section class="frame"><h2>Add custom command + parser</h2>
+      <p class="note">New read-only command for an adapter, with the TextFSM template + raw fixture from the editor below saved as its first draft. It then appears in Collector commands and Template variants; publish it here when the fixture parses.</p>
+      <div class="grid"><div><label>Name</label><input type="text" id="tfNewName" placeholder="OSPF neighbours"></div>
+      <div><label>Verb (snake_case)</label><input type="text" id="tfNewVerb" placeholder="ospf_neighbours"></div>
+      <div><label>Adapter (vendor/os)</label><input type="text" id="tfNewAdapter" class="mono" value="cisco/ios-xe"></div>
+      <div><label>Command (show/display/get only, no chaining/write)</label><input type="text" id="tfNewCmd" class="mono" placeholder="show ip ospf neighbor"></div>
+      <div><label>Output fields (comma; TextFSM Value = FIELD upper-case)</label><input type="text" id="tfNewFields" class="mono" placeholder="neighbor_id, state, interface"></div></div>
+      <div class="row"><button type="button" class="btn primary" id="tfAddCmd">Add command + create template draft</button>
+      <span class="status" id="tfCmdMsg" role="status"></span></div></section>
     <section class="frame"><div class="grid">
       <div><label>Template</label><select id="tfTpl"></select></div>
       <div><label>Command</label><select id="tfCmd"></select></div></div>
@@ -512,13 +526,18 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
       <div class="row"><button type="button" class="btn primary" id="varAdd">Add template (draft)</button>
       <span class="status" id="varMsg"></span></div>
       <p class="note">Then select it in <b>TextFSM parsers</b> to edit/save/publish. Publish is blocked if golden fixture or output contract fails.</p></section>
-    <section class="frame"><h2>SoT linking — main key → subkey → instance map</h2>
-      <div class="grid"><div><label>Main key</label><select id="sotMain"></select></div>
+    <section class="frame"><h2>SoT linking — parser → main key → subkey → instance map</h2>
+      <p class="note">Select a published TextFSM parser (like a Vault profile): its normalized fields populate below, and the command's saved SoT link is loaded. Adjust, then save the link on the command.</p>
+      <div class="grid"><div><label>TextFSM parser (published)</label><select id="sotParser"></select></div>
+      <div><label>Normalized field</label><select id="sotField"></select></div>
+      <div><label>Main key</label><select id="sotMain"></select></div>
       <div><label>Subkey</label><select id="sotSub"></select></div>
-      <div><label>Instance selector</label><input type="text" id="sotSel" class="mono" placeholder="name"></div>
-      <div><label>Source</label><input type="text" id="sotSrc" class="mono" placeholder="row.local_interface or run_target"></div>
+      <div><label>Instance selector</label><select id="sotSel"></select></div>
+      <div><label>Instance source</label><select id="sotSrc"></select></div>
       <div><label>Transform</label><select id="sotTr"><option>none</option><option>canon_if</option><option>lower</option><option>upper</option><option>slug</option><option>int</option></select></div></div>
       <p class="note"><span class="pill ok">writes: observed</span> <span class="pill wait">authority: human</span></p>
+      <div class="row"><button type="button" class="btn primary" id="sotSave">Save SoT link</button>
+      <span class="status" id="sotMsg" role="status"></span></div>
       <pre class="log show" id="sotKeyOut"></pre></section>
    </section>
    <section id="viewParserfixes" class="hidden">
@@ -811,9 +830,10 @@ async function loadCollector(){try{const r=await fetch('/api/collector/state');c
  $('varClone').innerHTML='<option value="">Blank</option>'+tplOpts;
  fillPicker('colCred',['ssh','ssh_key'],'None — manual raw below');
  fillPicker('nsCred',['ssh','token'],'Select Vault profile…');
- $('cmdList').innerHTML=d.commands.map(c=>`<div><b>${esc(c.verb)}</b> <span class="mono">${esc(c.command)}</span> · contract: ${c.contract.fields.map(f=>esc(f.name)).join(', ')} · SoT ${esc(c.sot_link.main)}.${esc(c.sot_link.sub)}</div>`).join('');
+ $('cmdList').innerHTML=d.commands.map(c=>`<div><b>${esc(c.name||c.verb)}</b> (${esc(c.verb)}) <span class="mono">${esc(c.command)}</span> · ${esc(c.adapter||'cisco/ios-xe')}${c.custom?' · custom':''} · contract: ${(c.contract?.fields||[]).map(f=>esc(f.name)).join(', ')||'—'} · SoT ${esc(c.sot_link?.main||'-')}.${esc(c.sot_link?.sub||'-')}</div>`).join('');
  $('varList').innerHTML=(d.overlap_lint.length?'<p class="status bad">'+d.overlap_lint.map(esc).join('<br>')+'</p>':'')
-  +d.templates.map(t=>`<div><b>${esc(t.name)}</b> ${esc(t.status)} v${esc(t.version)} · scope host=${esc(t.scope.host||'-')} os=${esc(t.scope.os||'-')} ver=[${esc(t.scope.version_min||'')},${esc(t.scope.version_max||'')}) tag=${esc(t.scope.tag||'-')} hw=${esc(t.scope.hardware||'-')}${t.scope.fallback?' · fallback':''} · priority=${t.priority??'-'} · use=${esc(t.use_for||'both')}</div>`).join('');
+  +d.templates.map(t=>{const c=d.commands.find(x=>x.id===t.command_id);
+   return `<div><b>${esc(t.name)}</b> ${esc(t.status)} v${esc(t.version)} · ${esc(c?c.name||c.verb:t.command_id)} <span class="mono">${esc(c?c.command:'')}</span> · scope host=${esc(t.scope.host||'-')} os=${esc(t.scope.os||'-')} ver=[${esc(t.scope.version_min||'')},${esc(t.scope.version_max||'')}) tag=${esc(t.scope.tag||'-')} hw=${esc(t.scope.hardware||'-')}${t.scope.fallback?' · fallback':''} · priority=${t.priority??'-'} · use=${esc(t.use_for||'both')}</div>`}).join('');
  $('obsList').innerHTML=d.observations.map(o=>`<div><b>${esc(o.device_key)}</b> ${esc(o.verb||o.command_id)} ${esc(o.status)} ${o.parser_version?'parser v'+esc(o.parser_version):''}<pre class="log show">${esc(jstr(o.normalized))}</pre></div>`).join('')||'No observations yet — collect a device.';
  $('pfList').innerHTML=d.parser_fixes.map(p=>`<div><b>${esc(p.id)}</b> ${esc(p.status)} ${esc(p.device_key||'')} ${esc(p.reason||'')}
    <button type="button" class="btn" data-pf-reparse="${p.id}">Re-parse raw (dry-run)</button>
@@ -826,15 +846,76 @@ async function loadCollector(){try{const r=await fetch('/api/collector/state');c
     <button type="button" class="btn" data-drift-keep="${esc(x.device_key)}">Keep SoT</button>
     <button type="button" class="btn" data-drift-approve="${esc(x.device_key)}">Approve observed</button></div>`).join('')||'No drift.');
  const mains=d.sot_catalog.map(c=>`<option value="${c.main}">${c.main}</option>`).join('');
- if($('sotMain').innerHTML!==mains){$('sotMain').innerHTML=mains;syncSotSub()}
+ if($('sotMain').innerHTML!==mains)$('sotMain').innerHTML=mains;
+ // Published parsers only, like selecting a Vault profile.
+ const pub=d.templates.filter(t=>t.status==='published');
+ const pubOpts=pub.map(t=>{const c=d.commands.find(x=>x.id===t.command_id);
+  return `<option value="${t.id}">${esc(t.name)} · ${esc(c?c.command:t.command_id)} · v${esc(t.version)}</option>`}).join('')
+  ||'<option value="">No published parser — publish one in TextFSM parsers</option>';
+ const prevParser=$('sotParser').value;
+ $('sotParser').innerHTML=pubOpts;
+ if(prevParser&&pub.some(t=>t.id===prevParser))$('sotParser').value=prevParser;
+ syncSotFromParser();
  syncTfFromTpl();
+ return d;
  }catch(e){$('colMsg').className='status bad';$('colMsg').textContent='Collector: '+e.message}}
-function syncSotSub(){const c=(colState?.sot_catalog||[]).find(x=>x.main===$('sotMain').value);
- $('sotSub').innerHTML=(c?c.subkeys:[]).map(x=>`<option>${x}</option>`).join('');
- if(c&&c.selectors.length)$('sotSel').value=c.selectors[c.selectors.length-1];sotKeyPreview()}
-function sotKeyPreview(){$('sotKeyOut').textContent=
- `${$('sotMain').value}[${$('sotSel').value}=<${$('sotSrc').value||'row.field'} via ${$('sotTr').value}>].${$('sotSub').value}\nwrites: observed · authority: human · proposed if instance missing → First import & drift approval`}
-for(const id of['sotMain','sotSub','sotSel','sotSrc','sotTr'])$(id).oninput=()=>{if(id==='sotMain')syncSotSub();else sotKeyPreview()};
+function parserFields(cmd,tpl){
+ const out=[];
+ for(const f of(cmd?.contract?.fields||[]))if(f.name&&!out.includes(f.name))out.push(f.name);
+ for(const m of(cmd?.mapping||[]))if(m.to&&!out.includes(m.to))out.push(m.to);
+ if(!out.length){ // derive from TextFSM Value names, lower-cased
+  for(const m of(tpl?.textfsm||'').matchAll(/^Value\s+(?:Filldown\s+|List\s+|Required\s+)*([A-Za-z_][A-Za-z0-9_]*)/gm)){
+   const f=m[1].toLowerCase();if(!out.includes(f))out.push(f)}}
+ return out}
+function syncSotSub(keep){const c=(colState?.sot_catalog||[]).find(x=>x.main===$('sotMain').value);
+ const prevSub=$('sotSub').value,prevSel=$('sotSel').value;
+ $('sotSub').innerHTML=(c?c.subkeys:[]).map(x=>`<option>${esc(x)}</option>`).join('');
+ $('sotSel').innerHTML=(c?c.selectors:[]).map(x=>`<option>${esc(x)}</option>`).join('');
+ if(keep&&prevSub&&c?.subkeys.includes(prevSub))$('sotSub').value=prevSub;
+ if(keep&&prevSel&&c?.selectors.includes(prevSel))$('sotSel').value=prevSel;
+ else if(c&&c.selectors.length)$('sotSel').value=c.selectors[c.selectors.length-1];
+ sotKeyPreview()}
+function syncSotFromParser(){
+ const tpl=(colState?.templates||[]).find(t=>t.id===$('sotParser').value);
+ const cmd=(colState?.commands||[]).find(c=>c.id===tpl?.command_id);
+ const fields=parserFields(cmd,tpl);
+ $('sotField').innerHTML=fields.map(f=>`<option>${esc(f)}</option>`).join('')
+  ||'<option value="">No normalized fields</option>';
+ $('sotSrc').innerHTML='<option value="run_target">run_target (device)</option>'
+  +fields.map(f=>`<option value="row.${esc(f)}">row.${esc(f)}</option>`).join('');
+ const link=cmd?.sot_link||{};
+ if(link.main&&(colState?.sot_catalog||[]).some(c=>c.main===link.main))$('sotMain').value=link.main;
+ syncSotSub(false);
+ if(link.sub)$('sotSub').value=link.sub;
+ if(link.field&&fields.includes(link.field))$('sotField').value=link.field;
+ else if(fields.includes(link.sub))$('sotField').value=link.sub;
+ const inst=(link.instance||[])[(link.instance||[]).length-1];
+ if(inst){if(inst.selector)$('sotSel').value=inst.selector;
+  if(inst.source)$('sotSrc').value=inst.source;
+  if(inst.transform)$('sotTr').value=inst.transform}
+ sotKeyPreview()}
+function sotKeyPreview(){const tpl=(colState?.templates||[]).find(t=>t.id===$('sotParser').value);
+ $('sotKeyOut').textContent=
+ `parser: ${tpl?tpl.name+' v'+tpl.version:'—'} · field: ${$('sotField').value||'—'}\n`
+ +`${$('sotMain').value}[${$('sotSel').value}=<${$('sotSrc').value||'row.field'} via ${$('sotTr').value}>].${$('sotSub').value} ← row.${$('sotField').value||'field'}`
+ +`\nwrites: observed · authority: human · proposed if instance missing → First import & drift approval`}
+$('sotParser').onchange=syncSotFromParser;
+$('sotField').onchange=()=>{ // field drives subkey/source defaults when they match
+ const f=$('sotField').value;
+ if([...$('sotSub').options].some(o=>o.value===f))$('sotSub').value=f;
+ sotKeyPreview()};
+for(const id of['sotMain','sotSub','sotSel','sotSrc','sotTr'])$(id).oninput=()=>{
+ if(id==='sotMain')syncSotSub(true);else sotKeyPreview()};
+$('sotSave').onclick=async()=>{const m=$('sotMsg');try{
+ const tpl=(colState?.templates||[]).find(t=>t.id===$('sotParser').value);
+ if(!tpl)throw new Error('Select a published TextFSM parser first');
+ const d=await api('/api/collector/commands/'+tpl.command_id+'/sot-link',{
+  parser_template_id:tpl.id,field:$('sotField').value,
+  main:$('sotMain').value,sub:$('sotSub').value,
+  instance:[{selector:$('sotSel').value,source:$('sotSrc').value,transform:$('sotTr').value}]});
+ m.className='status ok';m.textContent='✓ SoT link saved: '+d.compiled_key_example;
+ await loadCollector();$('sotParser').value=tpl.id;syncSotFromParser();
+ }catch(e){m.className='status bad';m.textContent=e.message}};
 function colDevice(){return{ip:$('colIp').value.trim(),hostname:$('colHost').value.trim(),os:$('colOs').value.trim(),
  version:$('colVer').value.trim(),hardware:$('colHw').value.trim(),
  tags:$('colTags').value.split(',').map(x=>x.trim()).filter(Boolean),credential_profile_id:$('colCred').value}}
@@ -846,10 +927,26 @@ $('colRun').onclick=async()=>{const m=$('colMsg');m.className='status';m.textCon
  catch(e){m.className='status bad';m.textContent=e.message}};
 $('colResolve').onclick=async()=>{try{const d=await api('/api/collector/resolve-test',
  {command_id:$('colCmd').value,device:colDevice()});$('colOut').textContent=jstr(d)}catch(e){$('colOut').textContent=e.message}};
-$('addCmd').onclick=async()=>{try{await api('/api/collector/commands',{verb:$('newVerb').value.trim(),
- command:$('newCmd').value.trim(),os:'ios-xe',contract:{fields:[],row_key:''},mapping:[],
- sot_link:{main:'observed.config',sub:'hostname',instance:[{selector:'device',source:'run_target',transform:'none'}]}});
- $('cmdMsg').textContent='✓ command added — add a template variant for it';loadCollector()}catch(e){$('cmdMsg').textContent=e.message}};
+const fieldList=id=>$(id).value.split(',').map(x=>x.trim()).filter(Boolean);
+$('addCmd').onclick=async()=>{try{const d=await api('/api/collector/commands',{name:$('newName').value.trim(),
+ verb:$('newVerb').value.trim(),adapter:$('newAdapter').value.trim(),
+ command:$('newCmd').value.trim(),fields:fieldList('newFields')});
+ $('cmdMsg').className='status ok';
+ $('cmdMsg').textContent='✓ '+d.command.name+' added — create its parser in TextFSM parsers / Template variants';
+ await loadCollector();$('colCmd').value=d.command.id}
+ catch(e){$('cmdMsg').className='status bad';$('cmdMsg').textContent=e.message}};
+$('tfAddCmd').onclick=async()=>{const m=$('tfCmdMsg');try{
+ if(!$('tfText').value.trim())throw new Error('Write the TextFSM template in the editor below first');
+ const d=await api('/api/collector/commands',{name:$('tfNewName').value.trim(),
+  verb:$('tfNewVerb').value.trim(),adapter:$('tfNewAdapter').value.trim(),
+  command:$('tfNewCmd').value.trim(),fields:fieldList('tfNewFields'),
+  textfsm:$('tfText').value,fixture_raw:$('tfRaw').value});
+ await loadCollector();
+ if(d.template){$('tfTpl').value=d.template.id;syncTfFromTpl()}
+ $('tfCmd').value=d.command.id;$('varCmd').value=d.command.id;$('colCmd').value=d.command.id;
+ m.className='status ok';
+ m.textContent='✓ '+d.command.name+' ('+d.command.adapter+') added with draft parser — Parse live, Save draft, Publish version';
+ }catch(e){m.className='status bad';m.textContent=e.message}};
 function syncTfFromTpl(){const t=(colState?.templates||[]).find(x=>x.id===$('tfTpl').value);if(!t)return;
  $('tfCmd').value=t.command_id;$('tfText').value=t.textfsm||'';$('tfRaw').value=t.fixture_raw||''}
 $('tfTpl').onchange=syncTfFromTpl;

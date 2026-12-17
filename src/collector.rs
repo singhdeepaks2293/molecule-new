@@ -467,9 +467,41 @@ pub fn compiled_key(link: &Value, row: &Value, dev: &Value) -> String {
 }
 pub fn allowlisted(command: &str) -> bool {
     let c = command.trim().to_lowercase();
-    if c.contains(';') || c.contains('|') || c.contains('>') || c.contains('<')
-        || c.contains('\n') || c.contains("&&") { return false; }
-    c.starts_with("show ") || c.starts_with("display ")
+    // No chaining/redirection/substitution of any kind.
+    if c.chars().any(|ch| ";|><&`$\\\n\r".contains(ch)) { return false; }
+    let words: Vec<&str> = c.split_whitespace().collect();
+    if words.len() < 2 { return false; }
+    if !matches!(words[0], "show" | "display" | "get") { return false; }
+    // Write/admin verbs anywhere in the command are refused, even
+    // after a read-only prefix (e.g. "show ... reload").
+    const WRITE: &[&str] = &["configure", "config", "reload", "reboot", "write",
+        "erase", "delete", "set", "unset", "edit", "commit", "clear", "debug",
+        "copy", "telnet", "ssh", "ping", "traceroute", "enable", "disable",
+        "shutdown", "no", "add", "remove", "create", "update", "apply"];
+    !words[1..].iter().any(|w| WRITE.contains(w))
+}
+/// Validate a user-added custom command. Returns the OS flavour
+/// derived from the adapter (`cisco/ios-xe` -> `ios-xe`).
+pub fn validate_custom_command(name: &str, verb: &str, adapter: &str,
+                               command: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err("name required (max 80 chars)".into());
+    }
+    let verb_ok = verb.len() >= 2 && verb.len() <= 64
+        && verb.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+        && verb.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !verb_ok { return Err("verb must be snake_case (a-z, 0-9, _)".into()); }
+    let seg_ok = |s: &str| !s.is_empty() && s.len() <= 32
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let parts: Vec<&str> = adapter.trim().split('/').collect();
+    if parts.len() > 2 || !parts.iter().all(|p| seg_ok(p)) {
+        return Err("adapter must be vendor/os-flavour, e.g. cisco/ios-xe".into());
+    }
+    if !allowlisted(command) {
+        return Err("only read-only show/display/get commands, no chaining or write verbs".into());
+    }
+    Ok(parts.last().unwrap().to_string())
 }
 
 #[cfg(test)]
@@ -582,7 +614,26 @@ Start
     #[test]
     fn allowlist_readonly() {
         assert!(allowlisted("show ip route"));
+        assert!(allowlisted("display ip routing-table"));
+        assert!(allowlisted("get system status"));
         assert!(!allowlisted("configure terminal"));
         assert!(!allowlisted("show run; reload"));
+        assert!(!allowlisted("show run | include vlan"));
+        assert!(!allowlisted("show run && reload"));
+        assert!(!allowlisted("get system status > file"));
+        assert!(!allowlisted("show version reload"));
+        assert!(!allowlisted("set system hostname x"));
+        assert!(!allowlisted("show"));
+    }
+    #[test]
+    fn custom_command_validation() {
+        assert_eq!(validate_custom_command("OSPF neighbours", "ospf_neighbours",
+            "cisco/ios-xe", "show ip ospf neighbor").unwrap(), "ios-xe");
+        assert_eq!(validate_custom_command("System status", "system_status",
+            "fortinet/fortios", "get system status").unwrap(), "fortios");
+        assert!(validate_custom_command("", "x_verb", "cisco/ios-xe", "show version").is_err());
+        assert!(validate_custom_command("X", "Bad Verb", "cisco/ios-xe", "show version").is_err());
+        assert!(validate_custom_command("X", "x_verb", "Cisco/IOS XE", "show version").is_err());
+        assert!(validate_custom_command("X", "x_verb", "cisco/ios-xe", "configure terminal").is_err());
     }
 }

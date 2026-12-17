@@ -192,7 +192,8 @@ Parser fixes, First import & drift**; new **Source of Truth** group
 adds **ForgeSoT** and **External SoT · netsot**. No Route-flow/demo pages.
 
 - **Collector** container :8084, hostNetwork, ClusterIP only. Owns
-  commands registry (read-only `show`/`display` allowlist, no chaining),
+  commands registry (read-only `show`/`display`/`get` allowlist, no
+  chaining/write verbs),
   SSH fetch via 60s Vault lease (sshpass env / 0600 key temp, deleted),
   raw artifacts (SHA-256, config secrets redacted), observed revisions.
   Seeded IOS-XE commands: identity, vlans, neighbours, arp, routes
@@ -207,10 +208,21 @@ adds **ForgeSoT** and **External SoT · netsot**. No Route-flow/demo pages.
   `parsed_via_fallback`. Publish blocked by golden-fixture failure,
   output-contract failure, or overlap lint.
 - **TextFSM parsers GUI**: edit template + raw, live records +
-  normalized JSON, save draft, publish version (bump).
-- **SoT linking**: main-key dropdown → subkey dropdown → instance-map
+  normalized JSON, save draft, publish version (bump). **Add custom
+  command + parser** here (or in Collector): name, snake_case verb,
+  adapter `vendor/os`, read-only `show`/`display`/`get` command (no
+  chaining/write verbs, duplicate verb/command per adapter rejected),
+  output fields → contract + mapping; the editor's TextFSM + raw
+  fixture become its first template draft. It then appears in
+  Collector commands, TextFSM parsers and Template variants.
+- **SoT linking**: select a **published TextFSM parser** from the
+  dropdown (like a Vault profile) — its normalized fields populate
+  the field/source dropdowns and the command's saved link loads —
+  then main-key dropdown → subkey dropdown → instance-map
   selector←source + transform, compiled-key preview,
-  `writes: observed` / `authority: human` chips.
+  `writes: observed` / `authority: human` chips. Save persists the
+  link on the command (`POST /api/collector/commands/{id}/sot-link`,
+  catalog/field validated).
 - **First import & drift**: first collect = proposal; approve once
   creates SoT record. Later collects update observed only; manual SoT
   edit → drift, SoT kept, never auto-overwritten/deleted. Decide

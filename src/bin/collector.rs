@@ -16,7 +16,8 @@ fn data_dir() -> std::path::PathBuf {
 }
 fn seed() -> Value {
     let cmd = |id:&str,verb:&str,command:&str,fields:Value,row_key:&str,mapping:Value,link:Value| json!({
-        "id":id,"verb":verb,"command":command,"os":"ios-xe",
+        "id":id,"name":verb,"verb":verb,"command":command,"adapter":"cisco/ios-xe",
+        "os":"ios-xe","custom":false,
         "contract":{"fields":fields,"row_key":row_key},"mapping":mapping,"sot_link":link});
     let f = |n:&str,t:&str,r:bool| json!({"name":n,"type":t,"required":r});
     let m = |a:&str,b:&str,t:&str| json!({"from":a,"to":b,"transform":t});
@@ -421,13 +422,65 @@ fn route(st: &mut Value, method: &str, path: &str, body: &Value, actor: &str) ->
                 .into_iter().collect::<Vec<_>>()),
         })),
         ("POST", "/api/collector/commands") => {
-            let command = body["command"].as_str().unwrap_or("");
-            if !allowlisted(command) { return err("only read-only show/display commands, no chaining".into()); }
-            if body["verb"].as_str().unwrap_or("").is_empty() { return err("verb required".into()); }
-            let mut c = body.clone();
-            c["id"] = json!(molecule_new::new_id("cmd"));
+            // Custom command: name + verb + adapter + read-only command.
+            // Optional output `fields` -> contract+mapping; optional
+            // `textfsm` (+fixture_raw) creates its first template draft
+            // in the same call, so it appears in Collector, TextFSM
+            // parsers and Template variants immediately.
+            let name = body["name"].as_str().unwrap_or("").trim().to_string();
+            let verb = body["verb"].as_str().unwrap_or("").trim().to_string();
+            let adapter = body["adapter"].as_str().unwrap_or("").trim().to_string();
+            let command = body["command"].as_str().unwrap_or("").trim().to_string();
+            let os = match validate_custom_command(&name, &verb, &adapter, &command) {
+                Ok(os) => os, Err(e) => return err(e) };
+            let norm = command.to_lowercase();
+            let dup = st["commands"].as_array().cloned().unwrap_or_default().iter().any(|c|
+                c["adapter"].as_str().unwrap_or("cisco/ios-xe") == adapter
+                && (c["verb"].as_str() == Some(&verb)
+                    || c["command"].as_str().unwrap_or("").trim().to_lowercase() == norm));
+            if dup { return (409, json!({"error":
+                "command already exists for this adapter (same verb or command)"})); }
+            // contract/mapping: explicit, or derived from `fields`
+            let fields: Vec<String> = body["fields"].as_array().cloned().unwrap_or_default()
+                .iter().filter_map(|f| f.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty()).collect();
+            for f in &fields {
+                if !f.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+                    || !f.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                    return err(format!("field {f} must be snake_case"));
+                }
+            }
+            let contract = if body["contract"].is_object() { body["contract"].clone() }
+                else { json!({"fields": fields.iter().map(|f| json!(
+                    {"name":f,"type":"string","required":true})).collect::<Vec<_>>(),
+                    "row_key": fields.first().cloned().unwrap_or_default()}) };
+            let mapping = if body["mapping"].is_array() { body["mapping"].clone() }
+                else { json!(fields.iter().map(|f| json!(
+                    {"from":f.to_uppercase(),"to":f,"transform":"none"})).collect::<Vec<_>>()) };
+            let sot_link = if body["sot_link"].is_object() { body["sot_link"].clone() }
+                else { json!({"main":"observed.config","sub":"hostname","instance":[
+                    {"selector":"device","source":"run_target","transform":"none"}]}) };
+            let c = json!({"id": molecule_new::new_id("cmd"), "name": name, "verb": verb,
+                "adapter": adapter, "os": os, "command": command, "custom": true,
+                "contract": contract, "mapping": mapping, "sot_link": sot_link,
+                "created_by": actor, "created_at": molecule_new::now_secs()});
             arr(st, "commands").push(c.clone());
-            (200, json!({"command": c, "event": "collector.command.created"}))
+            let mut template = Value::Null;
+            if let Some(tf) = body["textfsm"].as_str().filter(|s| !s.trim().is_empty()) {
+                let scope = if body["scope"].is_object() { body["scope"].clone() }
+                    else { json!({"os": os, "host":"", "version_min":"", "version_max":"",
+                                  "tag":"", "hardware":"", "fallback":false}) };
+                template = json!({"id": molecule_new::new_id("tpl"),
+                    "command_id": c["id"], "name": body["template_name"].as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string()).unwrap_or_else(|| format!("{name} base")),
+                    "status":"draft", "version":"0.1.0", "scope": scope,
+                    "priority": body["priority"].clone(), "use_for":"both",
+                    "textfsm": tf, "fixture_raw": body["fixture_raw"].as_str().unwrap_or("")});
+                arr(st, "templates").push(template.clone());
+            }
+            (200, json!({"command": c, "template": template,
+                         "event": "collector.command.created"}))
         }
         ("POST", "/api/collector/templates") => {
             // add or clone (clone_from) a scoped variant; select parser text
@@ -526,10 +579,79 @@ fn route(st: &mut Value, method: &str, path: &str, body: &Value, actor: &str) ->
             (200, json!({"parser_fix": pf, "event": "parser.reported"}))
         }
         _ => {
+            // /api/collector/commands/{id}/sot-link
             // /api/collector/templates/{id}/draft|publish
             // /api/collector/parser-fixes/{id}/reparse|approve|rollback
             let seg: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-            if method == "POST" && seg.len() == 5 && seg[2] == "templates" {
+            if method == "POST" && seg.len() == 5 && seg[2] == "commands" && seg[4] == "sot-link" {
+                let cid = seg[3];
+                let idx = st["commands"].as_array().cloned().unwrap_or_default().iter()
+                    .position(|c| c["id"].as_str() == Some(cid));
+                let Some(idx) = idx else { return err("command not found".into()) };
+                // parser must be a published template of this command
+                let tpl = body["parser_template_id"].as_str()
+                    .and_then(|tid| find(st, "templates", tid).cloned());
+                match &tpl {
+                    Some(t) if t["command_id"].as_str() == Some(cid)
+                        && t["status"].as_str() == Some("published") => {}
+                    _ => return err("select a published TextFSM parser for this command".into()),
+                }
+                let cmd = st["commands"][idx].clone();
+                let mut fields: Vec<String> = Vec::new();
+                for f in cmd["contract"]["fields"].as_array().cloned().unwrap_or_default() {
+                    if let Some(n) = f["name"].as_str() { fields.push(n.into()); }
+                }
+                for m in cmd["mapping"].as_array().cloned().unwrap_or_default() {
+                    if let Some(n) = m["to"].as_str() {
+                        if !fields.contains(&n.to_string()) { fields.push(n.into()); }
+                    }
+                }
+                let field = body["field"].as_str().unwrap_or("");
+                if !fields.is_empty() && !fields.contains(&field.to_string()) {
+                    return err(format!("field {field} is not a normalized field of this parser ({})",
+                        fields.join(", ")));
+                }
+                let catalog = sot_catalog();
+                let main = body["main"].as_str().unwrap_or("");
+                let entry = catalog.as_array().cloned().unwrap_or_default().into_iter()
+                    .find(|e| e["main"].as_str() == Some(main));
+                let Some(entry) = entry else { return err("main key not in SoT catalog".into()) };
+                let sub = body["sub"].as_str().unwrap_or("");
+                if !entry["subkeys"].as_array().cloned().unwrap_or_default()
+                    .iter().any(|s| s.as_str() == Some(sub)) {
+                    return err(format!("subkey {sub} not valid for {main}"));
+                }
+                let instance = body["instance"].as_array().cloned().unwrap_or_default();
+                if instance.is_empty() { return err("instance map required".into()); }
+                for m in &instance {
+                    let sel = m["selector"].as_str().unwrap_or("");
+                    if !entry["selectors"].as_array().cloned().unwrap_or_default()
+                        .iter().any(|s| s.as_str() == Some(sel)) {
+                        return err(format!("selector {sel} not valid for {main}"));
+                    }
+                    let src = m["source"].as_str().unwrap_or("");
+                    let src_ok = src == "run_target"
+                        || src.strip_prefix("row.").map(|f| fields.is_empty()
+                            || fields.contains(&f.to_string())).unwrap_or(false)
+                        || src.starts_with("device.");
+                    if !src_ok { return err(format!(
+                        "instance source {src} must be run_target or row.<normalized field>")); }
+                    if !matches!(m["transform"].as_str().unwrap_or("none"),
+                        "none"|"canon_if"|"lower"|"upper"|"slug"|"int") {
+                        return err("bad transform".into());
+                    }
+                }
+                let link = json!({"main": main, "sub": sub, "field": field,
+                    "parser_template_id": body["parser_template_id"],
+                    "instance": instance});
+                st["commands"][idx]["sot_link"] = link.clone();
+                let example = compiled_key(&link,
+                    &json!({field: format!("<{field}>")}),
+                    &json!({"hostname":"<device>","ip":"<device>"}));
+                (200, json!({"ok":true, "command": st["commands"][idx].clone(),
+                    "sot_link": link, "compiled_key_example": example,
+                    "event": "collector.sot_link.saved"}))
+            } else if method == "POST" && seg.len() == 5 && seg[2] == "templates" {
                 let (id, action) = (seg[3], seg[4]);
                 let idx = st["templates"].as_array().cloned().unwrap_or_default().iter()
                     .position(|t| t["id"].as_str() == Some(id));
@@ -671,6 +793,58 @@ mod tests {
         let (code2, _) = route(&mut st, "POST", "/api/collector/first-import/approve",
             &json!({"device_key":"IN-PUN-YER-ASWR-1"}), "tester");
         assert_eq!(code2, 409);
+    }
+    #[test]
+    fn custom_command_with_template_publish_collect() {
+        let mut st = seed();
+        let body = json!({"name":"OSPF neighbours","verb":"ospf_neighbours",
+            "adapter":"cisco/ios-xe","command":"show ip ospf neighbor",
+            "fields":["neighbor_id","state","interface"],
+            "textfsm":"Value NEIGHBOR_ID (\\S+)\nValue STATE (\\S+)\nValue INTERFACE (\\S+)\n\nStart\n  ^${NEIGHBOR_ID}\\s+\\d+\\s+${STATE}\\s+\\S+\\s+\\S+\\s+${INTERFACE} -> Record\n",
+            "fixture_raw":"10.20.4.2       1   FULL/DR         00:00:31    10.20.4.2       GigabitEthernet1/0/24\n"});
+        let (code, v) = route(&mut st, "POST", "/api/collector/commands", &body, "tester");
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["command"]["custom"], true);
+        assert_eq!(v["command"]["os"], "ios-xe");
+        assert_eq!(v["template"]["status"], "draft");
+        let cid = v["command"]["id"].as_str().unwrap().to_string();
+        let tid = v["template"]["id"].as_str().unwrap().to_string();
+        // duplicate verb/command for same adapter -> 409; write -> 400
+        assert_eq!(route(&mut st, "POST", "/api/collector/commands", &body, "t").0, 409);
+        let mut bad = body.clone(); bad["verb"] = json!("evil"); bad["command"] = json!("show run; reload");
+        assert_eq!(route(&mut st, "POST", "/api/collector/commands", &bad, "t").0, 400);
+        // appears in state (Collector + Template variants read this)
+        let (_, state) = route(&mut st, "GET", "/api/collector/state", &json!({}), "t");
+        assert!(state["commands"].as_array().unwrap().iter().any(|c| c["id"] == cid));
+        assert!(state["templates"].as_array().unwrap().iter().any(|t| t["id"] == tid));
+        // publish (golden fixture + contract), then collect manual raw
+        let (code, v) = route(&mut st, "POST",
+            &format!("/api/collector/templates/{tid}/publish"), &json!({}), "tester");
+        assert_eq!(code, 200, "{v}");
+        let body2 = json!({"device":{"ip":"10.20.4.20","hostname":"sw1","os":"ios-xe",
+                "version":"17.9.4a","hardware":"C9300-48P","tags":[]},
+            "command_ids":[cid],
+            "raw_by_command":{cid.clone(): body["fixture_raw"]}});
+        let v2 = collect(&mut st, &body2, "tester").unwrap();
+        assert_eq!(v2["results"][0]["status"], "ok");
+        assert_eq!(v2["observed"]["ospf_neighbours"][0]["neighbor_id"], "10.20.4.2");
+        assert_eq!(v2["observed"]["ospf_neighbours"][0]["state"], "FULL/DR");
+        // SoT link via published-parser dropdown payload
+        let link = json!({"parser_template_id": tid, "field": "state",
+            "main": "observed.neighbour", "sub": "remote_device",
+            "instance": [{"selector":"device","source":"run_target","transform":"none"},
+                         {"selector":"local_interface","source":"row.interface","transform":"canon_if"}]});
+        let (code, v) = route(&mut st, "POST",
+            &format!("/api/collector/commands/{cid}/sot-link"), &link, "tester");
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["sot_link"]["field"], "state");
+        // bad field / bad subkey rejected
+        let mut bad = link.clone(); bad["field"] = json!("nope");
+        assert_eq!(route(&mut st, "POST",
+            &format!("/api/collector/commands/{cid}/sot-link"), &bad, "t").0, 400);
+        let mut bad2 = link.clone(); bad2["sub"] = json!("nope");
+        assert_eq!(route(&mut st, "POST",
+            &format!("/api/collector/commands/{cid}/sot-link"), &bad2, "t").0, 400);
     }
     #[test]
     fn unparsed_goes_to_parser_fixes() {
