@@ -323,10 +323,12 @@ td.sel input{width:17px;height:17px;accent-color:var(--highlight);margin:0;verti
       </div>
 
       <div class="filters hidden" id="filters" role="group" aria-label="Filter devices">
-        <button type="button" class="chip" data-f="all" aria-pressed="true">All</button>
-        <button type="button" class="chip" data-f="ready" aria-pressed="false">Ready to import (SSH)</button>
-        <button type="button" class="chip" data-f="pingoff" aria-pressed="false">Ping off, still alive</button>
-        <button type="button" class="chip" data-f="dead" aria-pressed="false">No response</button>
+        <button type="button" class="chip" data-f="all" aria-pressed="true">All <span data-count="all"></span></button>
+        <button type="button" class="chip" data-f="alive" aria-pressed="false">Alive <span data-count="alive"></span></button>
+        <button type="button" class="chip" data-f="ssh" aria-pressed="false">SSH <span data-count="ssh"></span></button>
+        <button type="button" class="chip" data-f="icmp" aria-pressed="false">ICMP <span data-count="icmp"></span></button>
+        <button type="button" class="chip" data-f="snmp" aria-pressed="false">SNMP <span data-count="snmp"></span></button>
+        <button type="button" class="chip" data-f="noreply" aria-pressed="false">No reply <span data-count="noreply"></span></button>
       </div>
 
       <div class="tablewrap">
@@ -401,12 +403,12 @@ $('testJump').onclick=async()=>{const st=$('jumpStatus');st.className='status';s
 function pill(v,on){if(!on)return'<span class="pill skip">Not checked</span>';if(v===null||v===undefined)return'<span class="pill wait">Checking…</span>';return v?'<span class="pill ok">Reachable</span>':'<span class="pill no">No reply</span>'}
 function verdict(d){if(d.ssh)return'<span class="verdict ready">Ready to import</span>';if(d.icmp||d.snmp)return'<span class="verdict partial">Alive, no SSH</span>';return'<span class="verdict dead">No response</span>'}
 function render(){const on={icmp:$('pIcmp').checked,ssh:$('pSsh').checked,snmp:$('pSnmp').checked};let h='';
- devices.forEach((d,i)=>{if(filter==='ready'&&!d.ssh)return;if(filter==='pingoff'&&!(!d.icmp&&(d.ssh||d.snmp)))return;if(filter==='dead'&&(d.icmp||d.ssh||d.snmp))return;
+ devices.forEach((d,i)=>{if(filter==='alive'&&!(d.icmp||d.ssh||d.snmp))return;if(filter==='ssh'&&!d.ssh)return;if(filter==='icmp'&&!d.icmp)return;if(filter==='snmp'&&!d.snmp)return;if(filter==='noreply'&&(d.icmp||d.ssh||d.snmp))return;
  h+=`<tr class="dev" data-i="${i}"><td class="sel"><input type="checkbox" data-sel="${i}" ${d.selected?'checked':''} ${d.ssh?'':'disabled'}></td><td><span class="host mono">${d.ip}</span><span class="host"><small>${d.hostname||''}</small></span></td><td data-l="Found in" class="mono">${d.found_in||''}</td><td data-l="ICMP">${pill(d.icmp,on.icmp)}</td><td data-l="SSH">${pill(d.ssh,on.ssh)}</td><td data-l="SNMP">${pill(d.snmp,on.snmp)}</td><td data-l="Verdict">${verdict(d)}</td></tr>`;
  if(expanded===i)h+=`<tr class="detail"><td colspan="7"><dl><div><dt>ICMP</dt><dd>${d.icmp_ms!=null?d.icmp_ms+' ms':(d.errors?.icmp||'no reply')}</dd></div><div><dt>SSH banner</dt><dd>${d.ssh_banner||d.errors?.ssh||'—'}</dd></div><div><dt>SNMP ${d.snmp_version||''} sysDescr</dt><dd>${d.snmp_sysdescr||d.errors?.snmp||'—'}</dd></div><div><dt>Found in</dt><dd>${(d.found_in_sources||[]).join(', ')||d.found_in||'—'}</dd></div><div><dt>Probed via</dt><dd>${d.via}</dd></div></dl></td></tr>`});
  $('tbody').innerHTML=h||'<tr><td colspan="7"><div class="empty">No devices match.</div></td></tr>';
  $('sFound').textContent=devices.filter(d=>d.icmp||d.ssh||d.snmp).length;$('sSsh').textContent=devices.filter(d=>d.ssh).length;$('sSnmp').textContent=devices.filter(d=>d.snmp).length;$('sPingOff').textContent=devices.filter(d=>!d.icmp&&(d.ssh||d.snmp)).length;
- const n=devices.filter(d=>d.selected).length;$('importBtn').disabled=!n;$('importBtn').textContent=`Import selected (${n})`}
+ const counts={all:devices.length,alive:devices.filter(d=>d.icmp||d.ssh||d.snmp).length,ssh:devices.filter(d=>d.ssh).length,icmp:devices.filter(d=>d.icmp).length,snmp:devices.filter(d=>d.snmp).length,noreply:devices.filter(d=>!(d.icmp||d.ssh||d.snmp)).length};document.querySelectorAll('[data-count]').forEach(e=>e.textContent='('+counts[e.dataset.count]+')');const n=devices.filter(d=>d.selected).length;$('importBtn').disabled=!n;$('importBtn').textContent=`Import selected (${n})`}
 $('tbody').onclick=e=>{const cb=e.target.closest('[data-sel]');if(cb){devices[+cb.dataset.sel].selected=cb.checked;render();return}const tr=e.target.closest('tr.dev');if(tr){const i=+tr.dataset.i;expanded=expanded===i?null:i;render()}};
 $('filters').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;filter=b.dataset.f;[...$('filters').children].forEach(c=>c.setAttribute('aria-pressed',c===b));render()};
 $('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList.add('hidden');$('tbl').classList.remove('hidden');$('summary').classList.remove('hidden');$('filters').classList.remove('hidden');$('importBar').classList.remove('hidden');$('done').classList.remove('show');$('log').textContent='';$('bar').classList.add('show');$('scanBtn').disabled=true;$('cancelBtn').classList.remove('hidden');

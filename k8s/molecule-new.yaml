@@ -1,47 +1,48 @@
 apiVersion: v1
 kind: Namespace
-metadata: { name: Molecule }
+metadata: { name: molecule }
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: { name: frontend-data, namespace: Molecule }
+metadata: { name: frontend-data, namespace: molecule }
 spec:
   accessModes: [ReadWriteOnce]
   resources: { requests: { storage: 1Gi } }
 ---
 # Discovery: hostNetwork so probes leave from node IP and reach device subnets.
-# Pin to a node that can reach devices (label it Molecule/discovery=true).
+# Pin to a node that can reach devices (label it molecule/discovery=true).
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: discovery, namespace: Molecule }
+metadata: { name: discovery, namespace: molecule }
 spec:
   replicas: 1
+  strategy: { type: Recreate }
   selector: { matchLabels: { app: discovery } }
   template:
     metadata: { labels: { app: discovery } }
     spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
-      nodeSelector: { Molecule/discovery: "true" }
+      nodeSelector: { molecule/discovery: "true" }
       containers:
         - name: discovery
-          image: Molecule-discovery:current
+          image: molecule-discovery:current
           imagePullPolicy: IfNotPresent
           ports: [{ containerPort: 8081 }]
           env: [{ name: PORT, value: "8081" }]
           readinessProbe: { httpGet: { path: /health, port: 8081 } }
-          securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: true, capabilities: { drop: [ALL], add: [NET_RAW] } }
 ---
 apiVersion: v1
 kind: Service
-metadata: { name: discovery, namespace: Molecule }
+metadata: { name: discovery, namespace: molecule }
 spec:
   selector: { app: discovery }
   ports: [{ port: 8081, targetPort: 8081 }]
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: frontend, namespace: Molecule }
+metadata: { name: frontend, namespace: molecule }
 spec:
   replicas: 1
   selector: { matchLabels: { app: frontend } }
@@ -50,13 +51,13 @@ spec:
     spec:
       containers:
         - name: frontend
-          image: Molecule-frontend:current
+          image: molecule-frontend:current
           imagePullPolicy: IfNotPresent
           ports: [{ containerPort: 8080 }]
           env:
             - { name: PORT, value: "8080" }
             - { name: DATA_DIR, value: /data }
-            - { name: DISCOVERY_URL, value: "http://discovery.Molecule.svc.cluster.local:8081" }
+            - { name: DISCOVERY_URL, value: "http://discovery.molecule.svc.cluster.local:8081" }
           volumeMounts: [{ name: data, mountPath: /data }]
           readinessProbe: { httpGet: { path: /health, port: 8080 } }
           securityContext: { runAsNonRoot: true, runAsUser: 10001, allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
@@ -65,8 +66,8 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata: { name: frontend, namespace: Molecule }
+metadata: { name: frontend, namespace: molecule }
 spec:
   type: NodePort
   selector: { app: frontend }
-  ports: [{ port: 8080, targetPort: 8080, nodePort: 30080 }]
+  ports: [{ port: 8080, targetPort: 8080, nodePort: 30880 }]

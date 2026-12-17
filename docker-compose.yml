@@ -1,18 +1,18 @@
 services:
   frontend:
     build: { context: ., dockerfile: Dockerfile.frontend }
-    image: Molecule-frontend:current
+    image: molecule-frontend:current
     restart: unless-stopped
     environment:
       DISCOVERY_URL: http://127.0.0.1:8081
       DATA_DIR: /data
     network_mode: host
-    volumes: [Molecule-data:/data]
+    volumes: [molecule-data:/data]
   discovery:
     build: { context: ., dockerfile: Dockerfile.discovery }
-    image: Molecule-discovery:current
+    image: molecule-discovery:current
     restart: unless-stopped
     # host network: probes leave from host IP, device subnets reachable
     network_mode: host
 volumes:
-  Molecule-data:
+  molecule-data:

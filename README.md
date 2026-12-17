@@ -54,12 +54,12 @@ so device subnets are reachable (fixes bridge NAT timeout).
 
 ## Kubernetes
 ```bash
-docker build -f Dockerfile.frontend -t Molecule-frontend:current .
-docker build -f Dockerfile.discovery -t Molecule-discovery:current .
+docker build -f Dockerfile.frontend -t molecule-frontend:current .
+docker build -f Dockerfile.discovery -t molecule-discovery:current .
 # push/load images to cluster, label a node that reaches devices:
-kubectl label node <node> Molecule/discovery=true
+kubectl label node <node> molecule/discovery=true
 kubectl apply -f k8s/Molecule.yaml
-# frontend NodePort 30080; discovery hostNetwork on labelled node, svc :8081
+# frontend NodePort 30880; discovery hostNetwork on labelled node, svc :8081
 ```
 Frontend env `DISCOVERY_URL` defaults to discovery service DNS.
 Devices persist on frontend PVC (`/data/devices.json`).
