@@ -1,4 +1,6 @@
-// Molecule New frontend: UI + Devices store, proxies scans to discovery service.
+// Molecule frontend: UI (Devices/Discovery/Vault) + Devices store,
+// proxies scans to discovery and profile management to vault. Secrets
+// never pass through here: browser sends profile IDs, discovery leases.
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -114,13 +116,21 @@ fn discovery_url() -> String {
     std::env::var("DISCOVERY_URL").unwrap_or_else(|_| "http://127.0.0.1:8081".into())
         .trim_end_matches('/').to_string()
 }
-// Minimal HTTP client to discovery service (http://host:port/path)
+fn vault_url() -> String {
+    std::env::var("VAULT_URL").unwrap_or_else(|_| "http://127.0.0.1:8082".into())
+        .trim_end_matches('/').to_string()
+}
+// Minimal HTTP client to a backend service (http://host:port/path)
 fn proxy(method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    let url = discovery_url();
-    let rest = url.strip_prefix("http://").ok_or("DISCOVERY_URL must be http://")?;
+    proxy_to(&discovery_url(), "discovery", method, path, body)
+}
+fn proxy_to(url: &str, name: &str, method: &str, path: &str, body: &[u8])
+    -> Result<(u16, Vec<u8>), String> {
+    let url = url.to_string();
+    let rest = url.strip_prefix("http://").ok_or("service URL must be http://")?;
     let (hostport, _) = match rest.split_once('/') { Some((h, _)) => (h, ""), None => (rest, "") };
     let mut s = TcpStream::connect(hostport)
-        .map_err(|e| format!("discovery service unreachable at {url}: {e}"))?;
+        .map_err(|e| format!("{name} service unreachable at {url}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
     let req = format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len());
@@ -128,13 +138,13 @@ fn proxy(method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String
     s.write_all(body).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad discovery response")?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad service response")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
     let code: u16 = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502);
     Ok((code, raw[split + 4..].to_vec()))
 }
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
-    let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", 502 => "Bad Gateway", _ => "Error" };
+    let reason = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", 502 => "Bad Gateway", _ => "Error" };
     let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
@@ -154,7 +164,15 @@ fn import_devices(body: &Value) -> Result<Value, String> {
         by.insert(ip.into(), json!({
             "ip": d["ip"], "hostname": d["hostname"], "icmp": d["icmp"], "ssh": d["ssh"],
             "snmp": d["snmp"], "snmp_version": d["snmp_version"], "ssh_banner": d["ssh_banner"],
-            "snmp_sysdescr": d["snmp_sysdescr"], "via": d["via"], "found_in": d["found_in"],
+            "snmp_sysdescr": d["snmp_sysdescr"], "snmp_sysobjectid": d["snmp_sysobjectid"],
+            "snmp_sysservices": d["snmp_sysservices"],
+            "device_type": d["device_type"],
+            "device_type_confidence": d["device_type_confidence"],
+            "device_type_evidence": d["device_type_evidence"],
+            "credential_profile_id": d["credential_profile_id"],
+            "credential_profile_name": d["credential_profile_name"],
+            "snmp_profile_id": d["snmp_profile_id"],
+            "via": d["via"], "found_in": d["found_in"],
             "found_in_sources": d["found_in_sources"],
             "imported_at": now }));
     }
@@ -198,7 +216,12 @@ fn handle(mut stream: TcpStream, store: Store) {
     }
     if method == "GET" && path == "/health" {
         let disc = proxy("GET", "/health", b"").map(|(c, _)| c == 200).unwrap_or(false);
-        return respond_json(&mut stream, 200, &json!({"ok": true, "discovery": disc}));
+        let vault: Value = proxy_to(&vault_url(), "vault", "GET", "/health", b"")
+            .ok().and_then(|(c, b)| if c == 200 { serde_json::from_slice(&b).ok() } else { None })
+            .unwrap_or_else(|| json!({"ok": false}));
+        return respond_json(&mut stream, 200, &json!({"ok": true, "discovery": disc,
+            "vault": vault["ok"], "vault_sealed": vault["sealed"],
+            "vault_initialized": vault["initialized"]}));
     }
     if method == "GET" && path == "/api/devices" {
         let _g = store.lock().unwrap();
@@ -217,6 +240,8 @@ fn handle(mut stream: TcpStream, store: Store) {
                     emit("device.imported", &corr, json!({
                         "ip": d["ip"], "hostname": d["hostname"],
                         "icmp": d["icmp"], "ssh": d["ssh"], "snmp": d["snmp"],
+                        "device_type": d["device_type"],
+                        "credential_profile_id": d["credential_profile_id"],
                         "via": d["via"], "found_in": d["found_in"], "total": v["total"]}));
                 }
                 respond_json(&mut stream, 200, &v)
@@ -237,6 +262,40 @@ fn handle(mut stream: TcpStream, store: Store) {
         }
         return respond_json(&mut stream, 200, &json!({"ok": true, "total": vals.len()}));
     }
+    if path.starts_with("/api/vault/") {
+        // Lease redemption is discovery->vault only, never via browser.
+        if path == "/api/vault/lease" {
+            return respond_json(&mut stream, 403,
+                &json!({"error": "lease is service-to-service only"}));
+        }
+        let _g = store.lock().unwrap();
+        return match proxy_to(&vault_url(), "vault", &method, &path, body_bytes) {
+            Ok((code, b)) => {
+                if code == 200 {
+                    let resp: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
+                    // Secret-free audit events: ids/names/types only.
+                    match (method.as_str(), path.as_str()) {
+                        ("POST", "/api/vault/init") =>
+                            emit("vault.initialized", &new_id("vault"), json!({})),
+                        ("POST", "/api/vault/unseal") =>
+                            emit("vault.unsealed", &new_id("vault"), json!({})),
+                        ("POST", "/api/vault/seal") =>
+                            emit("vault.sealed", &new_id("vault"), json!({})),
+                        ("POST", "/api/vault/profiles") =>
+                            emit("vault.profile.created", &new_id("vault"), json!({
+                                "profile_id": resp["id"], "name": resp["name"],
+                                "type": resp["type"]})),
+                        ("DELETE", _) =>
+                            emit("vault.profile.deleted", &new_id("vault"), json!({
+                                "profile_id": resp["id"]})),
+                        _ => {}
+                    }
+                }
+                respond(&mut stream, code, "application/json", &b)
+            }
+            Err(e) => respond_json(&mut stream, 502, &json!({"error": e})),
+        };
+    }
     if path.starts_with("/api/scan") || path == "/api/jump/test" {
         let mut guard = store.lock().unwrap();
         return match proxy(&method, &path, body_bytes) {
@@ -247,7 +306,10 @@ fn handle(mut stream: TcpStream, store: Store) {
                         // correlation_id = scan job_id for the whole run
                         emit("discovery.started", resp["job_id"].as_str().unwrap_or(""),
                             json!({"job_id": resp["job_id"], "total": resp["total"],
-                                "mode": body["mode"], "targets": body["targets"]}));
+                                "mode": body["mode"], "targets": body["targets"],
+                                "snmp_profile_id": body["snmp_profile_id"],
+                                "ssh_profile_id": body["ssh_profile_id"],
+                                "jump_profile_id": body["jump_profile_id"]}));
                     } else {
                         emit("discovery.failed", &new_id("scan"),
                             json!({"mode": body["mode"], "targets": body["targets"],
@@ -275,6 +337,7 @@ fn handle(mut stream: TcpStream, store: Store) {
                                     "hostname": d["hostname"], "icmp": d["icmp"],
                                     "ssh": d["ssh"], "snmp": d["snmp"],
                                     "snmp_version": d["snmp_version"],
+                                    "device_type": d["device_type"],
                                     "via": d["via"], "found_in": d["found_in"]}));
                             }
                         }
@@ -323,10 +386,12 @@ mod tests {
         let dir = std::path::PathBuf::from("target").join(format!("molnew-fe-{}", std::process::id()));
         std::env::set_var("DATA_DIR", &dir);
         let _ = std::fs::remove_dir_all(&dir);
-        let b = json!({"devices":[{"ip":"10.20.4.20","hostname":"sw1","ssh":true}]});
+        let b = json!({"devices":[{"ip":"10.20.4.20","hostname":"sw1","ssh":true,"device_type":"Switch","credential_profile_id":"prof-1"}]});
         assert_eq!(import_devices(&b).unwrap()["imported"], 1);
         assert_eq!(import_devices(&b).unwrap()["total"], 1);
         assert_eq!(load()[0]["hostname"], "sw1");
+        assert_eq!(load()[0]["device_type"], "Switch");
+        assert_eq!(load()[0]["credential_profile_id"], "prof-1");
         assert!(import_devices(&json!({"devices":[]})).is_err());
     }
 

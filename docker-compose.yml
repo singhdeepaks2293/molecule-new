@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     environment:
       DISCOVERY_URL: http://127.0.0.1:8081
+      VAULT_URL: http://127.0.0.1:8082
       DATA_DIR: /data
     network_mode: host
     volumes: [molecule-data:/data]
@@ -12,7 +13,21 @@ services:
     build: { context: ., dockerfile: Dockerfile.discovery }
     image: molecule-discovery:current
     restart: unless-stopped
+    environment:
+      VAULT_URL: http://127.0.0.1:8082
+      # set a real value in prod: VAULT_INTERNAL_TOKEN=... docker compose up -d
+      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:-dev-internal-token-change-me}
     # host network: probes leave from host IP, device subnets reachable
     network_mode: host
+  vault:
+    build: { context: ., dockerfile: Dockerfile.vault }
+    image: molecule-vault:current
+    restart: unless-stopped
+    environment:
+      DATA_DIR: /data
+      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:-dev-internal-token-change-me}
+    network_mode: host
+    volumes: [molecule-vault-data:/data]
 volumes:
   molecule-data:
+  molecule-vault-data:

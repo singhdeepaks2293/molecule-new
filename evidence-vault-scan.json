@@ -1,0 +1,39 @@
+{
+ "cancel": false,
+ "devices": [
+  {
+   "credential_profile_id": "prof-858885982d99d6a4",
+   "device_type": "Unknown",
+   "device_type_confidence": "none",
+   "device_type_evidence": "no SNMP evidence",
+   "errors": {
+    "icmp": "no reply",
+    "snmp": "Operation not permitted (os error 1)",
+    "ssh": ""
+   },
+   "found_in": "127.0.0.2",
+   "found_in_sources": [
+    "127.0.0.2"
+   ],
+   "hostname": "",
+   "icmp": false,
+   "icmp_ms": null,
+   "ip": "127.0.0.2",
+   "snmp": false,
+   "snmp_profile_id": "prof-bcf734013217e052",
+   "snmp_sysdescr": "",
+   "snmp_sysobjectid": "",
+   "snmp_sysservices": null,
+   "snmp_version": "v2c",
+   "ssh": true,
+   "ssh_banner": "SSH-2.0-TestDevice",
+   "via": "direct",
+   "credential_profile_name": "sw-ssh"
+  }
+ ],
+ "done": 1,
+ "error": "",
+ "job_id": "18f21a3fba97e727",
+ "status": "done",
+ "total": 1
+}

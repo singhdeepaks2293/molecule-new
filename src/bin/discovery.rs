@@ -23,7 +23,14 @@ struct Device {
     icmp_ms: Option<f64>,
     ssh_banner: String,
     snmp_sysdescr: String,
+    snmp_sysobjectid: String,
+    snmp_sysservices: Option<i64>,
     snmp_version: String,
+    device_type: String,
+    device_type_confidence: String,
+    device_type_evidence: String,
+    credential_profile_id: String,
+    snmp_profile_id: String,
     via: String,
     found_in: String,
     found_in_sources: Vec<String>,
@@ -123,6 +130,12 @@ struct Payload {
     snmp: Snmp,
     #[serde(default)]
     jump: Jump,
+    #[serde(default)]
+    snmp_profile_id: String,
+    #[serde(default)]
+    ssh_profile_id: String,
+    #[serde(default)]
+    jump_profile_id: String,
 }
 fn default_community() -> String { "public".into() }
 fn default_timeout() -> u64 { 1000 }
@@ -254,9 +267,9 @@ fn oid_tlv(s: &str) -> Vec<u8> {
     tlv(6, &out)
 }
 
-fn snmp_probe(ip: Ipv4Addr, t: Duration, community: &str) -> (bool, String, String, String) {
+fn snmp_probe(ip: Ipv4Addr, t: Duration, community: &str) -> (bool, String, String, String, Option<i64>, String) {
     let mut varbinds = Vec::new();
-    for o in ["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"] {
+    for o in ["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.2.0", "1.3.6.1.2.1.1.5.0", "1.3.6.1.2.1.1.7.0"] {
         let mut vb = oid_tlv(o); vb.extend(tlv(5, b""));
         varbinds.extend(tlv(48, &vb));
     }
@@ -275,26 +288,119 @@ fn snmp_probe(ip: Ipv4Addr, t: Duration, community: &str) -> (bool, String, Stri
         Ok(buf[..n].to_vec())
     })();
     match res {
-        Ok(data) => {
-            // printable strings >=4, excluding community (same heuristic as before)
-            let mut vals: Vec<String> = Vec::new();
-            let mut cur: Vec<u8> = Vec::new();
-            for &b in data.iter().chain(std::iter::once(&0)) {
-                if (0x20..=0x7e).contains(&b) { cur.push(b); } else {
-                    if cur.len() >= 4 {
-                        let s = String::from_utf8_lossy(&cur).to_string();
-                        if s != community { vals.push(s); }
-                    }
-                    cur.clear();
-                }
-            }
-            (true,
-             vals.first().cloned().unwrap_or_else(|| "SNMP reply".into()),
-             vals.get(1).cloned().unwrap_or_default(),
-             String::new())
-        }
-        Err(e) => (false, String::new(), String::new(), e.to_string()),
+        Ok(data) => match parse_snmp_response(&data) {
+            Some((descr, objid, host, services)) => (true,
+                if descr.is_empty() { "SNMP reply".into() } else { descr },
+                objid, host, services, String::new()),
+            None => (true, "SNMP reply".into(), String::new(), String::new(), None, String::new()),
+        },
+        Err(e) => (false, String::new(), String::new(), String::new(), None, e.to_string()),
     }
+}
+// Minimal BER reader for SNMP response varbinds (sysDescr/sysObjectID/
+// sysName/sysServices), enough to classify device type honestly.
+fn read_tlv(data: &[u8], pos: usize) -> Option<(u8, usize, usize)> {
+    if pos + 2 > data.len() { return None; }
+    let tag = data[pos];
+    let first = data[pos + 1] as usize;
+    let (len, hdr) = if first < 128 { (first, 2) } else {
+        let n = first & 0x7f;
+        if n == 0 || n > 4 || pos + 2 + n > data.len() { return None; }
+        let mut l = 0usize;
+        for i in 0..n { l = (l << 8) | data[pos + 2 + i] as usize; }
+        (l, 2 + n)
+    };
+    let start = pos + hdr;
+    if start + len > data.len() { return None; }
+    Some((tag, start, start + len))
+}
+fn decode_oid(v: &[u8]) -> String {
+    if v.is_empty() { return String::new(); }
+    let mut parts = vec![(v[0] / 40).to_string(), (v[0] % 40).to_string()];
+    let mut cur: u64 = 0;
+    for &b in &v[1..] {
+        cur = (cur << 7) | (b & 0x7f) as u64;
+        if b & 0x80 == 0 { parts.push(cur.to_string()); cur = 0; }
+    }
+    parts.join(".")
+}
+fn decode_int(v: &[u8]) -> i64 { v.iter().fold(0i64, |a, &b| (a << 8) | b as i64) }
+// GetResponse -> (sysDescr, sysObjectID, sysName, sysServices)
+fn parse_snmp_response(data: &[u8]) -> Option<(String, String, String, Option<i64>)> {
+    let (tag, mut pos, end) = read_tlv(data, 0)?;
+    if tag != 0x30 { return None; }
+    for _ in 0..2 { let (_, _, e) = read_tlv(data, pos)?; pos = e; }
+    let (tag, pdu, _) = read_tlv(data, pos)?;
+    if tag != 0xa2 { return None; }
+    pos = pdu;
+    for _ in 0..3 { let (_, _, e) = read_tlv(data, pos)?; pos = e; }
+    let (tag, mut pos, list_end) = read_tlv(data, pos)?;
+    if tag != 0x30 { return None; }
+    let (mut descr, mut objid, mut name, mut services) =
+        (String::new(), String::new(), String::new(), None);
+    while pos < list_end.min(end) {
+        let (tag, vb, vb_end) = read_tlv(data, pos)?;
+        if tag != 0x30 { break; }
+        let (tag, vs, ve) = read_tlv(data, vb)?;
+        if tag != 0x06 { break; }
+        let oid = decode_oid(&data[vs..ve]);
+        let (vtag, vs, ve) = read_tlv(data, ve)?;
+        match oid.as_str() {
+            "1.3.6.1.2.1.1.1.0" => descr = String::from_utf8_lossy(&data[vs..ve]).trim().into(),
+            "1.3.6.1.2.1.1.2.0" => objid = decode_oid(&data[vs..ve]),
+            "1.3.6.1.2.1.1.5.0" => name = String::from_utf8_lossy(&data[vs..ve]).trim().into(),
+            "1.3.6.1.2.1.1.7.0" if vtag == 0x02 => services = Some(decode_int(&data[vs..ve])),
+            _ => {}
+        }
+        pos = vb_end;
+    }
+    Some((descr, objid, name, services))
+}
+
+// Device type from SNMP evidence. sysServices bits: L2=2, L3=4, L7=64.
+// sysDescr keywords win; services bits break ties; otherwise Unknown --
+// never guessed from the SSH banner alone.
+fn classify_device(sysdescr: &str, sysobjectid: &str, sysservices: Option<i64>)
+    -> (String, String, String) {
+    let d = sysdescr.to_lowercase();
+    let svc = sysservices.unwrap_or(0);
+    let has = |words: &[&str]| words.iter().find(|w| d.contains(**w)).map(|w| w.to_string());
+    let ev = |why: String| format!("{why}; sysObjectID={} sysServices={}",
+        if sysobjectid.is_empty() { "?" } else { sysobjectid },
+        sysservices.map(|v| v.to_string()).unwrap_or_else(|| "?".into()));
+    if d.is_empty() && sysobjectid.is_empty() && sysservices.is_none() {
+        return ("Unknown".into(), "none".into(), "no SNMP evidence".into());
+    }
+    if let Some(w) = has(&["linux", "windows", "ubuntu", "debian", "centos", "red hat",
+                           "freebsd", "vmware", "esxi", "server"]) {
+        return ("Server".into(), "high".into(), ev(format!("sysDescr mentions '{w}'")));
+    }
+    if let Some(w) = has(&["switch", "catalyst", "nexus", "procurve", "aruba",
+                           "qfx", "l2 switch"]) {
+        return ("Switch".into(), "high".into(), ev(format!("sysDescr mentions '{w}'")));
+    }
+    if let Some(w) = has(&["router", "ios", "junos", "asr", "isr", "vyos",
+                           "mikrotik", "routeros", "fortigate", "pan-os"]) {
+        if svc & 2 != 0 && svc & 4 == 0 {
+            return ("Switch".into(), "medium".into(),
+                    ev(format!("sysDescr mentions '{w}' but sysServices is L2-only")));
+        }
+        return ("Router".into(), "high".into(), ev(format!("sysDescr mentions '{w}'")));
+    }
+    if svc & 64 != 0 && svc & 4 == 0 {
+        return ("Server".into(), "medium".into(), ev("sysServices application layer, no routing".into()));
+    }
+    if svc & 4 != 0 {
+        return ("Router".into(), "medium".into(), ev("sysServices L3 (routing)".into()));
+    }
+    if svc & 2 != 0 {
+        return ("Switch".into(), "medium".into(), ev("sysServices L2 only (bridging)".into()));
+    }
+    ("Unknown".into(), "low".into(), ev("SNMP replied but type unclear".into()))
+}
+fn apply_classification(d: &mut Device) {
+    let (t, c, e) = classify_device(&d.snmp_sysdescr, &d.snmp_sysobjectid, d.snmp_sysservices);
+    d.device_type = t; d.device_type_confidence = c; d.device_type_evidence = e;
 }
 
 fn validate_snmp(snmp: &Snmp) -> Result<(), String> {
@@ -338,12 +444,12 @@ fn snmp_v3_config(snmp: &Snmp) -> String {
 
 static SNMP_TMP: AtomicUsize = AtomicUsize::new(0);
 
-fn snmp_v3_probe(ip: Ipv4Addr, t: Duration, snmp: &Snmp) -> (bool, String, String, String) {
+fn snmp_v3_probe(ip: Ipv4Addr, t: Duration, snmp: &Snmp) -> (bool, String, String, String, Option<i64>, String) {
     let n = SNMP_TMP.fetch_add(1, Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("molnew-snmp-{}-{n}", std::process::id()));
     let cleanup = |dir: &std::path::Path| { let _ = std::fs::remove_dir_all(dir); };
     if std::fs::create_dir_all(&dir).is_err() {
-        return (false, String::new(), String::new(), "cannot create temp dir for SNMPv3 config".into());
+        return (false, String::new(), String::new(), String::new(), None, "cannot create temp dir for SNMPv3 config".into());
     }
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt;
@@ -351,7 +457,7 @@ fn snmp_v3_probe(ip: Ipv4Addr, t: Duration, snmp: &Snmp) -> (bool, String, Strin
     let conf = dir.join("snmp.conf");
     if std::fs::write(&conf, snmp_v3_config(snmp)).is_err() {
         cleanup(&dir);
-        return (false, String::new(), String::new(), "cannot write SNMPv3 config".into());
+        return (false, String::new(), String::new(), String::new(), None, "cannot write SNMPv3 config".into());
     }
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt;
@@ -361,41 +467,47 @@ fn snmp_v3_probe(ip: Ipv4Addr, t: Duration, snmp: &Snmp) -> (bool, String, Strin
         .env("SNMPCONFPATH", &dir)
         .env("SNMP_PERSISTENT_DIR", &dir)
         .args(["-t", &secs, "-r", "0", "-Ovq", &ip.to_string(),
-               "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"])
+               "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.2.0", "1.3.6.1.2.1.1.5.0", "1.3.6.1.2.1.1.7.0"])
         .stdout(Stdio::piped()).stderr(Stdio::piped()).output();
     cleanup(&dir);
     match out {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
-            (false, String::new(), String::new(),
+            (false, String::new(), String::new(), String::new(), None,
              "snmpget not installed (SNMPv3 needs net-snmp, included in Docker image)".into()),
-        Err(e) => (false, String::new(), String::new(), e.to_string()),
+        Err(e) => (false, String::new(), String::new(), String::new(), None, e.to_string()),
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);
             let mut lines = text.lines().map(|l| l.trim().trim_matches('"').to_string());
             let sys = lines.next().unwrap_or_default();
+            let objid = lines.next().unwrap_or_default();
+            let objid = objid.trim_start_matches("iso.").to_string();
+            let objid = if objid.is_empty() || objid.starts_with("1.") { objid } else { format!("1.{objid}") };
             let host = lines.next().unwrap_or_default();
-            (true, if sys.is_empty() { "SNMP reply".into() } else { sys }, host, String::new())
+            let services = lines.next().and_then(|v| v.parse::<i64>().ok());
+            (true, if sys.is_empty() { "SNMP reply".into() } else { sys }, objid, host, services, String::new())
         }
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
             let first = err.lines().next().unwrap_or("SNMPv3 no reply").trim().to_string();
-            (false, String::new(), String::new(), first)
+            (false, String::new(), String::new(), String::new(), None, first)
         }
     }
 }
 
 fn probe_direct(ip: Ipv4Addr, p: &Probes, t: Duration, community: &str, snmp: &Snmp) -> Device {
-    let mut d = Device { ip: ip.to_string(), via: "direct".into(), ..Default::default() };
+    let mut d = Device { ip: ip.to_string(), via: "direct".into(), device_type: "Unknown".into(), device_type_confidence: "none".into(), device_type_evidence: "no SNMP evidence".into(), ..Default::default() };
     if p.icmp { let (ok, ms, e) = icmp(ip, t); d.icmp = Some(ok); d.icmp_ms = ms; d.errors.insert("icmp".into(), e); }
     if p.ssh { let (ok, b, e) = ssh_probe(ip, t); d.ssh = Some(ok); d.ssh_banner = b; d.errors.insert("ssh".into(), e); }
     if p.snmp {
-        let (ok, sys, host, e) = if snmp.version == "v3" {
+        let (ok, sys, objid, host, services, e) = if snmp.version == "v3" {
             snmp_v3_probe(ip, t, snmp)
         } else {
             let c = if snmp.community.is_empty() { community } else { &snmp.community };
             snmp_probe(ip, t, c)
         };
-        d.snmp = Some(ok); d.snmp_sysdescr = sys; d.hostname = host;
+        d.snmp = Some(ok); d.snmp_sysdescr = sys; d.snmp_sysobjectid = objid;
+        d.snmp_sysservices = services; d.hostname = host;
+        apply_classification(&mut d);
         d.snmp_version = snmp.version.clone();
         d.errors.insert("snmp".into(), e);
     }
@@ -463,17 +575,17 @@ if [ "$P_SNMP" = 1 ] && [ "$SNMP_VER" = v3 ]; then
  } > "$SNMPDIR/snmp.conf" && chmod 600 "$SNMPDIR/snmp.conf"
 fi
 for ip in "$@"; do
- icmp=no; ms=""; ssh=no; banner=""; snmp=no; sys=""; host=""; serr=""
+ icmp=no; ms=""; ssh=no; banner=""; snmp=no; sys=""; objid=""; host=""; svc=""; serr=""
  if [ "$P_ICMP" = 1 ]; then out=$(ping -c1 -W"$TSEC" "$ip" 2>/dev/null) && icmp=yes; ms=$(printf %s "$out"|sed -n 's/.*time[=<]\([0-9.]*\).*/\1/p'); fi
  if [ "$P_SSH" = 1 ]; then banner=$(timeout "$TSEC" bash -c "exec 3<>/dev/tcp/$ip/22; head -c 200 <&3" 2>/dev/null|tr -d '\r\n\t'); [ -n "$banner" ] && ssh=yes; fi
  if [ "$P_SNMP" = 1 ]; then
   if command -v snmpget >/dev/null; then
    if [ "$SNMP_VER" = v3 ]; then
-    out=$(SNMPCONFPATH="$SNMPDIR" SNMP_PERSISTENT_DIR="$SNMPDIR" snmpget -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.5.0 2>/tmp/molnew-snmp-err.$$)
+    out=$(SNMPCONFPATH="$SNMPDIR" SNMP_PERSISTENT_DIR="$SNMPDIR" snmpget -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.2.0 1.3.6.1.2.1.1.5.0 1.3.6.1.2.1.1.7.0 2>/tmp/molnew-snmp-err.$$)
    else
-    out=$(snmpget -v2c -c "$COMM" -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.5.0 2>/tmp/molnew-snmp-err.$$)
+    out=$(snmpget -v2c -c "$COMM" -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.2.0 1.3.6.1.2.1.1.5.0 1.3.6.1.2.1.1.7.0 2>/tmp/molnew-snmp-err.$$)
    fi
-   if [ $? -eq 0 ]; then snmp=yes; sys=$(printf %s "$out"|sed -n 1p|tr -d '"\t'); host=$(printf %s "$out"|sed -n 2p|tr -d '"\t');
+   if [ $? -eq 0 ]; then snmp=yes; sys=$(printf %s "$out"|sed -n 1p|tr -d '"\t'); objid=$(printf %s "$out"|sed -n 2p|tr -d '"\t'); host=$(printf %s "$out"|sed -n 3p|tr -d '"\t'); svc=$(printf %s "$out"|sed -n 4p|tr -d '"\t');
    else serr=$(head -1 /tmp/molnew-snmp-err.$$ 2>/dev/null|tr -d '\t'); fi
    rm -f /tmp/molnew-snmp-err.$$
   else serr="snmpget not installed on jump host"; fi
@@ -506,8 +618,8 @@ fn probe_jump(ips: &[Ipv4Addr], payload: &Payload, job: &Arc<Job>) -> Result<(),
         }
         for line in stdout.lines() {
             let mut f: Vec<&str> = line.split('\t').collect();
-            f.resize(9, "");
-            let mut d = Device { ip: f[0].into(), via: format!("jump {}", payload.jump.ip), ..Default::default() };
+            f.resize(11, "");
+            let mut d = Device { ip: f[0].into(), via: format!("jump {}", payload.jump.ip), device_type: "Unknown".into(), device_type_confidence: "none".into(), device_type_evidence: "no SNMP evidence".into(), ..Default::default() };
             if payload.probes.icmp { d.icmp = Some(f[1] == "yes"); }
             d.icmp_ms = f[2].parse().ok();
             if payload.probes.ssh { d.ssh = Some(f[3] == "yes"); }
@@ -515,6 +627,12 @@ fn probe_jump(ips: &[Ipv4Addr], payload: &Payload, job: &Arc<Job>) -> Result<(),
             if payload.probes.snmp { d.snmp = Some(f[5] == "yes"); }
             d.snmp_sysdescr = f[6].into();
             d.hostname = f[7].into();
+            d.snmp_sysobjectid = f[9].trim_start_matches("iso.").to_string();
+            if !d.snmp_sysobjectid.is_empty() && !d.snmp_sysobjectid.starts_with("1.") {
+                d.snmp_sysobjectid = format!("1.{}", d.snmp_sysobjectid);
+            }
+            d.snmp_sysservices = f[10].parse().ok();
+            apply_classification(&mut d);
             d.snmp_version = payload.snmp.version.clone();
             d.errors.insert("snmp".into(), f[8].into());
             job.devices.lock().unwrap().push(d);
@@ -550,6 +668,8 @@ fn run_job(job: Arc<Job>, payload: Payload, targets_list: Vec<(Ipv4Addr, Vec<Str
         Ok(())
     };
     for d in job.devices.lock().unwrap().iter_mut() {
+        d.credential_profile_id = payload.ssh_profile_id.clone();
+        d.snmp_profile_id = payload.snmp_profile_id.clone();
         d.found_in_sources = found.get(&d.ip).cloned().unwrap_or_default();
         d.found_in = d.found_in_sources.join(", ");
     }
@@ -559,6 +679,82 @@ fn run_job(job: Arc<Job>, payload: Payload, targets_list: Vec<(Ipv4Addr, Vec<Str
             if job.cancel.load(Ordering::SeqCst) { "cancelled".into() } else { "done".into() },
         Err(e) => { *job.error.lock().unwrap() = e; *job.status.lock().unwrap() = "error".into(); }
     }
+}
+
+
+// ---- Vault lease -------------------------------------------------------
+// Browser sends only profile IDs. Discovery redeems a 60s lease directly
+// from Vault (service-to-service, X-Vault-Token); secrets live only in this
+// process memory for the scan and are never returned or logged.
+fn vault_url() -> String {
+    std::env::var("VAULT_URL").unwrap_or_else(|_| "http://127.0.0.1:8082".into())
+        .trim_end_matches('/').to_string()
+}
+fn vault_lease(profile_id: &str) -> Result<Value, String> {
+    let url = vault_url();
+    let rest = url.strip_prefix("http://").ok_or("VAULT_URL must be http://")?;
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let body = json!({"profile_id": profile_id}).to_string();
+    let token = std::env::var("VAULT_INTERNAL_TOKEN").unwrap_or_default();
+    let mut s = TcpStream::connect(hostport)
+        .map_err(|e| format!("vault unreachable at {url}: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    let req = format!("POST /api/vault/lease HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: application/json\r\nX-Vault-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(), body);
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad vault response")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let code: u16 = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502);
+    let resp: Value = serde_json::from_slice(&raw[split + 4..]).unwrap_or_else(|_| json!({}));
+    if code != 200 {
+        return Err(format!("vault lease failed: {}",
+            resp["error"].as_str().unwrap_or("unknown error")));
+    }
+    Ok(resp["profile"].clone())
+}
+fn resolve_profiles(payload: &mut Payload) -> Result<(), String> {
+    if !payload.snmp_profile_id.is_empty() {
+        let p = vault_lease(&payload.snmp_profile_id)?;
+        let f = &p["fields"];
+        match p["type"].as_str().unwrap_or("") {
+            "snmpv3" => {
+                payload.snmp.version = "v3".into();
+                payload.snmp.user = f["username"].as_str().unwrap_or("").into();
+                payload.snmp.level = f["level"].as_str().unwrap_or("authPriv").into();
+                payload.snmp.auth_proto = f["auth_proto"].as_str().unwrap_or("SHA").into();
+                payload.snmp.auth_pass = f["auth_pass"].as_str().unwrap_or("").into();
+                payload.snmp.priv_proto = f["priv_proto"].as_str().unwrap_or("AES").into();
+                payload.snmp.priv_pass = f["priv_pass"].as_str().unwrap_or("").into();
+            }
+            "snmpv2c" => {
+                payload.snmp.version = "v2c".into();
+                payload.snmp.community = f["community"].as_str().unwrap_or("").into();
+            }
+            t => return Err(format!("profile {} is {t}, not an SNMP profile",
+                payload.snmp_profile_id)),
+        }
+    }
+    if !payload.jump_profile_id.is_empty() {
+        let p = vault_lease(&payload.jump_profile_id)?;
+        let f = &p["fields"];
+        match p["type"].as_str().unwrap_or("") {
+            "ssh" => {
+                payload.jump.user = f["username"].as_str().unwrap_or("").into();
+                payload.jump.auth = "password".into();
+                payload.jump.secret = f["password"].as_str().unwrap_or("").into();
+            }
+            "ssh_key" => {
+                payload.jump.user = f["username"].as_str().unwrap_or("").into();
+                payload.jump.auth = "key".into();
+                payload.jump.secret = f["private_key"].as_str().unwrap_or("").into();
+            }
+            t => return Err(format!("profile {} is {t}, not an SSH profile",
+                payload.jump_profile_id)),
+        }
+    }
+    Ok(())
 }
 
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
@@ -625,7 +821,8 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
     if method == "POST" {
         let result: Result<Value, String> = (|| {
             if path == "/api/jump/test" {
-                let payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                resolve_profiles(&mut payload)?;
                 let (ok, stdout, stderr) = ssh_cmd(&payload.jump,
                     "echo molecule-new-jump-ok; command -v ping; command -v snmpget || echo no-snmpget",
                     Duration::from_secs(20))?;
@@ -636,7 +833,8 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
                 return Ok(json!({"ok": true, "message": msg}));
             }
             if path == "/api/scan" {
-                let payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                resolve_profiles(&mut payload)?;
                 let ips = payload_targets(&payload)?;
                 if !payload.probes.icmp && !payload.probes.ssh && !payload.probes.snmp {
                     return Err("Select at least one probe".into());
@@ -790,7 +988,7 @@ mod tests {
     }
     #[test]
     fn snmp_v3_unreachable_honest_error() {
-        let (ok, _, _, e) = snmp_v3_probe(Ipv4Addr::LOCALHOST, Duration::from_millis(300), &v3("authPriv"));
+        let (ok, _, _, _, _, e) = snmp_v3_probe(Ipv4Addr::LOCALHOST, Duration::from_millis(300), &v3("authPriv"));
         assert!(!ok);
         assert!(!e.is_empty());
         assert!(!e.contains("authpass123") && !e.contains("privpass123"));
@@ -799,6 +997,39 @@ mod tests {
     fn shell_quote_escapes() {
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_quote("plain"), "'plain'");
+    }
+    #[test]
+    fn classify_router_switch_server() {
+        assert_eq!(classify_device("Cisco IOS Software, C2900 Software", "1.3.6.1.4.1.9.1.1", Some(78)).0, "Router");
+        assert_eq!(classify_device("Cisco IOS Software, Catalyst 2960 Switch", "1.3.6.1.4.1.9.1.1", Some(6)).0, "Switch");
+        assert_eq!(classify_device("Linux ubuntu 5.15.0 x86_64", "1.3.6.1.4.1.8072.3.2.10", Some(72)).0, "Server");
+        assert_eq!(classify_device("", "", Some(2)).0, "Switch");
+        assert_eq!(classify_device("", "", Some(6)).0, "Router");
+        assert_eq!(classify_device("", "", Some(72)).0, "Server");
+        assert_eq!(classify_device("", "", None).0, "Unknown");
+        assert_eq!(classify_device("Mystery box", "1.3.6.1.4.1.9999", Some(1)).0, "Unknown");
+        let (_, conf, ev) = classify_device("Cisco IOS", "1.3.6.1.4.1.9", Some(78));
+        assert_eq!(conf, "high"); assert!(ev.contains("sysServices=78"));
+    }
+    #[test]
+    fn parse_snmp_response_varbinds() {
+        // Build a GetResponse with the same tlv helpers the probe uses.
+        let vb = |oid: &str, val: Vec<u8>| { let mut inner = oid_tlv(oid); inner.extend(val); tlv(48, &inner) };
+        let mut vbs = Vec::new();
+        vbs.extend(vb("1.3.6.1.2.1.1.1.0", tlv(4, b"Cisco IOS Software")));
+        vbs.extend(vb("1.3.6.1.2.1.1.2.0", oid_tlv("1.3.6.1.4.1.9.1.1")));
+        vbs.extend(vb("1.3.6.1.2.1.1.5.0", tlv(4, b"sw1")));
+        vbs.extend(vb("1.3.6.1.2.1.1.7.0", tlv(2, &[78])));
+        let mut pdu = tlv(2, b"\x01"); pdu.extend(tlv(2, b"\x00"));
+        pdu.extend(tlv(2, b"\x00")); pdu.extend(tlv(48, &vbs));
+        let mut inner = tlv(2, b"\x01"); inner.extend(tlv(4, b"public"));
+        inner.extend(tlv(162, &pdu));
+        let msg = tlv(48, &inner);
+        let (descr, objid, host, svc) = parse_snmp_response(&msg).unwrap();
+        assert_eq!(descr, "Cisco IOS Software");
+        assert_eq!(objid, "1.3.6.1.4.1.9.1.1");
+        assert_eq!(host, "sw1");
+        assert_eq!(svc, Some(78));
     }
     #[test]
     fn ssh_closed_port() {
