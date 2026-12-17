@@ -12,7 +12,25 @@ const IDLE_SECS: u64 = 2 * 3600;
 const LOCK_AFTER: i32 = 5;
 const LOCK_SECS: u64 = 15 * 60;
 
-fn emit(actor: &str, typ: &str, data: Value) { db_emit("iam", actor, typ, &new_id("auth"), data); }
+fn enrich_event(actor: &str, mut data: Value) -> Value {
+    if let Some(o) = data.as_object_mut() {
+        o.entry("actor").or_insert_with(|| json!(actor));
+        if !o.contains_key("target_username") {
+            if let Some(u) = o.get("username").cloned() { o.insert("target_username".into(), u); }
+        }
+        if !o.contains_key("target") {
+            if let Some(u) = o.get("target_username").cloned() { o.insert("target".into(), u); }
+        }
+    }
+    data
+}
+fn emit(actor: &str, typ: &str, data: Value) {
+    db_emit("iam", actor, typ, &new_id("auth"), enrich_event(actor, data));
+}
+fn emit_user_failed(actor: &str, target: &str, action: &str, error: &str) {
+    emit(actor, "user.action.failed", json!({"username": target,
+        "target_username": target, "action": action, "error": error}));
+}
 
 /// Secret-free `user.modified` payload for Logs: who acted, whose account
 /// changed, and which fields changed. Safe values (role/disabled) may be in
@@ -194,8 +212,11 @@ fn handle(mut stream: TcpStream) {
     let me = session_user(&mut c, &token);
     let need_admin = |s: &mut TcpStream, me: &Option<User>| -> bool {
         match me { Some(u) if u.role == "admin" => true,
-            Some(_) => { respond(s, 403, &json!({"error": "admin role required"})); false }
-            None => { respond(s, 401, &json!({"error": "login required"})); false } }
+            Some(u) => { emit(&u.username, "auth.permission.denied",
+                    json!({"username": u.username, "role": u.role, "permission": "admin"}));
+                respond(s, 403, &json!({"error": "admin role required"})); false }
+            None => { emit("anonymous", "auth.login.required", json!({}));
+                respond(s, 401, &json!({"error": "login required"})); false } }
     };
     match (method.as_str(), path.as_str()) {
         ("GET", "/health") => respond(&mut stream, 200, &json!({"ok": true, "service": "iam"})),
@@ -205,13 +226,16 @@ fn handle(mut stream: TcpStream) {
         }
         ("POST", "/api/auth/setup") => {
             let n: i64 = c.query_one("SELECT count(*) FROM users", &[]).map(|r| r.get(0)).unwrap_or(0);
-            if n > 0 { return respond(&mut stream, 409, &json!({"error": "already initialized"})); }
+            if n > 0 { emit(body["username"].as_str().unwrap_or("anonymous"), "auth.setup.failed",
+                    json!({"username": body["username"], "error": "already initialized"}));
+                return respond(&mut stream, 409, &json!({"error": "already initialized"})); }
             let name = body["username"].as_str().unwrap_or("admin").trim().to_string();
             match create_user(&mut c, &name, body["password"].as_str().unwrap_or(""), "admin") {
                 Ok(()) => { emit(&name, "user.created", json!({"username": name, "role": "admin", "via": "setup"}));
                     emit(&name, "auth.setup", json!({"username": name}));
                     respond(&mut stream, 200, &json!({"ok": true, "username": name, "role": "admin"})); }
-                Err(e) => respond(&mut stream, 400, &json!({"error": e})),
+                Err(e) => { emit(&name, "auth.setup.failed", json!({"username": name, "error": e}));
+                    respond(&mut stream, 400, &json!({"error": e})); }
             }
         }
         ("POST", "/api/auth/login") => { let (code, v) = login(&mut c, &body, &ip); respond(&mut stream, code, &v); }
@@ -221,6 +245,8 @@ fn handle(mut stream: TcpStream) {
                 let _ = c.execute("DELETE FROM sessions WHERE token_hash=$1", &[&sha256_hex(&token)]);
                 emit(&u.username, "auth.logout", json!({"username": u.username}));
                 emit(&u.username, "session.revoked", json!({"username": u.username, "via": "logout"}));
+            } else {
+                emit("anonymous", "auth.logout.failed", json!({"error": "no session"}));
             }
             respond(&mut stream, 200, &json!({"ok": true}));
         }
@@ -234,8 +260,10 @@ fn handle(mut stream: TcpStream) {
             None => respond(&mut stream, 401, &json!({"error": "login required"})),
             Some(u) => {
                 if !verify_password(body["current"].as_str().unwrap_or(""), &u.hash) {
+                    emit_user_failed(&u.username, &u.username, "password.change", "current password wrong");
                     respond(&mut stream, 401, &json!({"error": "current password wrong"}));
                 } else if body["new"].as_str().unwrap_or("").len() < 8 {
+                    emit_user_failed(&u.username, &u.username, "password.change", "new password min 8 characters");
                     respond(&mut stream, 400, &json!({"error": "new password min 8 characters"}));
                 } else {
                     let h = hash_password(body["new"].as_str().unwrap()).unwrap_or_default();
@@ -297,7 +325,8 @@ fn handle(mut stream: TcpStream) {
                 Ok(()) => { emit(&me.as_ref().unwrap().username, "user.created",
                         json!({"username": name, "role": role, "by": me.as_ref().unwrap().username}));
                     respond(&mut stream, 200, &json!({"ok": true, "username": name, "role": role})); }
-                Err(e) => respond(&mut stream, 400, &json!({"error": e})),
+                Err(e) => { emit_user_failed(&me.as_ref().unwrap().username, &name, "user.create", &e);
+                    respond(&mut stream, 400, &json!({"error": e})); }
             }
         }
         ("GET", "/api/iam/sessions") => match &me {
@@ -322,13 +351,15 @@ fn handle(mut stream: TcpStream) {
             let (name, action) = match rest.split_once('/') {
                 Some((n, a)) => (n.to_string(), a.to_string()), None => (rest, String::new()) };
             let Some(before) = get_user(&mut c, &name) else {
+                emit_user_failed(&actor, &name, "user.action", "no such user");
                 return respond(&mut stream, 404, &json!({"error": "no such user"}));
             };
             match (method.as_str(), action.as_str()) {
                 ("PATCH", "") => {
                     // Validate first so a bad role cannot half-apply a disable.
                     if let Some(role) = body["role"].as_str() {
-                        if !ROLES.contains(&role) { return respond(&mut stream, 400, &json!({"error": "unknown role"})); }
+                        if !ROLES.contains(&role) { emit_user_failed(&actor, &name, "user.modify", "unknown role");
+                            return respond(&mut stream, 400, &json!({"error": "unknown role"})); }
                     }
                     let mut changed: Vec<&str> = Vec::new();
                     let mut changes = json!({});
@@ -354,7 +385,8 @@ fn handle(mut stream: TcpStream) {
                     respond(&mut stream, 200, &json!({"ok": true, "changed_fields": changed}));
                 }
                 ("DELETE", "") => {
-                    if name == actor { return respond(&mut stream, 400, &json!({"error": "cannot delete yourself"})); }
+                    if name == actor { emit_user_failed(&actor, &name, "user.delete", "cannot delete yourself");
+                        return respond(&mut stream, 400, &json!({"error": "cannot delete yourself"})); }
                     let _ = c.execute("DELETE FROM sessions WHERE username=$1", &[&name]);
                     let _ = c.execute("DELETE FROM users WHERE username=$1", &[&name]);
                     emit(&actor, "user.deleted", json!({"actor": actor, "by": actor,
@@ -370,7 +402,8 @@ fn handle(mut stream: TcpStream) {
                 }
                 ("POST", "password") => {
                     let pw = body["password"].as_str().unwrap_or("");
-                    if pw.len() < 8 { return respond(&mut stream, 400, &json!({"error": "password min 8 characters"})); }
+                    if pw.len() < 8 { emit_user_failed(&actor, &name, "password.reset", "password min 8 characters");
+                        return respond(&mut stream, 400, &json!({"error": "password min 8 characters"})); }
                     let h = hash_password(pw).unwrap_or_default();
                     let _ = c.execute("UPDATE users SET password_hash=$1,failed=0,locked_until=0 WHERE username=$2", &[&h, &name]);
                     emit(&actor, "auth.password.changed", json!({"username": name, "by": actor}));
@@ -384,7 +417,8 @@ fn handle(mut stream: TcpStream) {
                         json!({"locked": {"from": before.locked_until > now_secs() as i64, "to": false}}));
                     respond(&mut stream, 200, &json!({"ok": true}));
                 }
-                _ => respond(&mut stream, 404, &json!({"error": "not found"})),
+                _ => { emit_user_failed(&actor, &name, "user.action", "not found");
+                    respond(&mut stream, 404, &json!({"error": "not found"})); }
             }
         }
         _ if method == "DELETE" && path.starts_with("/api/iam/sessions/") => {
@@ -397,7 +431,8 @@ fn handle(mut stream: TcpStream) {
                     } else {
                         c.execute("DELETE FROM sessions WHERE id=$1 AND username=$2", &[&id, &u.username])
                     }.unwrap_or(0);
-                    if n > 0 { emit(&u.username, "session.revoked", json!({"session_id": id, "by": u.username})); }
+                    if n > 0 { emit(&u.username, "session.revoked", json!({"session_id": id, "by": u.username, "target": id})); }
+                    else { emit(&u.username, "session.revoke.failed", json!({"session_id": id, "target": id, "error": "not found or not owned"})); }
                     respond(&mut stream, 200, &json!({"ok": true, "revoked": n}));
                 }
             }
@@ -453,6 +488,13 @@ mod tests {
         assert_eq!(d["changes"]["role"]["to"], "l2");
     }
 
+    #[test]
+    fn event_enrichment_actor_target() {
+        let d = enrich_event("admin", json!({"username": "l2"}));
+        assert_eq!(d["actor"], "admin");
+        assert_eq!(d["target_username"], "l2");
+        assert_eq!(d["target"], "l2");
+    }
     #[test]
     fn user_modified_password_and_mfa_carry_no_secret_values() {
         for field in ["password", "mfa"] {

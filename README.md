@@ -95,20 +95,43 @@ never in prod. OIDC/LDAP are planned, not built.
 ## System events (for later Automation Studio)
 
 Append-only `events` table in Postgres (JSONL file fallback when no `DATABASE_URL`). Shown in the **Logs** tab with category filters.
-Every event: `{schema_version:1, seq, event_id, correlation_id,
-ts_unix, ts, type, source, data}` — `seq` monotonic, secrets never
-included. Types: `discovery.started|completed|failed`,
-`device.found|imported|removed`, `jump.tested`,
-`vault.initialized|unsealed|sealed|profile.created|profile.deleted`,
-`auth.login.success|failed`, `auth.mfa.*`, `auth.logout`,
-`auth.lockout`, `auth.permission.denied`, `session.created|revoked|
-expired`, `user.created|modified|disabled|enabled|deleted`, `role.changed`.
-Every event carries `actor` (username); secrets never included.
-`user.modified` is emitted on role change, disable/enable, password
-change/reset, MFA enroll/reset and unlock, with `actor`,
-`target_username` and `changed_fields` (password/MFA named only, no
-values); `user.deleted` carries actor, target username and its role.
+Every event: `{schema_version:1, seq, event_id, correlation_id, ts_unix, ts, type, source, actor, data}` — `seq` monotonic.
+`data` carries `actor` and, where applicable, `target`/`target_username` and `changed_fields`.
+Secrets, passwords, MFA secrets, tokens, Vault profile field values and raw device output are never included.
 A scan's `correlation_id` is its `job_id`.
+
+### Event catalogue by tab
+
+| Tab | User action | Event(s) |
+|---|---|---|
+| Devices | Import new device | `device.created`, `device.imported` |
+| Devices | Re-import changed device | `device.modified` (`changed_fields`), `device.imported` |
+| Devices | Import fails | `device.import.failed` |
+| Devices | Remove device | `device.removed`, `device.deleted` |
+| Devices | Remove missing device | `device.delete.failed` |
+| Discovery | Start scan | `discovery.started`; start failure `discovery.failed` |
+| Discovery | Scan finishes | `device.found` per alive device, `discovery.completed` |
+| Discovery | Scan errors | `discovery.failed` |
+| Discovery | Cancel scan | `discovery.cancel.requested`, then `discovery.cancelled`; failure `discovery.cancel.failed` |
+| Discovery | Test jump host | `jump.tested`, `jump.test.completed` or `jump.test.failed` |
+| Vault | Initialize / unseal / seal | `vault.initialized` / `vault.unsealed` / `vault.sealed`; failures `vault.initialize.failed` / `vault.unseal.failed` / `vault.seal.failed` |
+| Vault | Create profile | `vault.profile.created`; failure `vault.profile.create.failed` |
+| Vault | Delete profile | `vault.profile.deleted`; failure `vault.profile.delete.failed` |
+| Vault | Browser tries lease | `vault.lease.denied` (lease is service-to-service only) |
+| Identity | First Admin setup | `user.created`, `auth.setup`; failure `auth.setup.failed` |
+| Identity | Login | `auth.password.accepted`, `auth.login.success`, `session.created`; failure `auth.login.failed`, lockout `auth.lockout` |
+| Identity | MFA login/enroll | `auth.mfa.enroll.started`, `auth.mfa.enrolled`, `auth.mfa.success`; failure `auth.mfa.failed` |
+| Identity | Logout | `auth.logout`, `session.revoked`; no session `auth.logout.failed` |
+| Identity | Create user | `user.created`; failure `user.action.failed` (`action=user.create`) |
+| Identity | Modify user (role/disable/enable/password/MFA/unlock) | `user.modified` (`changed_fields`) plus `role.changed` / `user.disabled` / `user.enabled` / `auth.password.changed` / `auth.mfa.reset` / `auth.unlocked`; failure `user.action.failed` |
+| Identity | Delete user | `user.deleted`; failure `user.action.failed` (`action=user.delete`) |
+| Identity | Revoke session | `session.revoked`; failure `session.revoke.failed`; expiry `session.expired` |
+| Identity | Permission denied / login required | `auth.permission.denied` / `auth.login.required` |
+| Logs | Download logs | `logs.exported` (`count`, `category`) |
+
+Read-only views (Devices/Discovery results/Vault status+profiles/Users/Roles/Sessions/Logs refresh+filter)
+and client-only controls (mode, filters, select, expand) emit no event, to avoid flooding Logs.
+There is no Vault profile edit action in the UI/API, so no `vault.profile.modified` event exists.
 
 ```bash
 curl 'http://127.0.0.1:8080/api/events?limit=20'

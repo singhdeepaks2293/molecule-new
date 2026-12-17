@@ -100,12 +100,34 @@ fn append_event_in(dir: &std::path::Path, typ: &str, correlation_id: &str, data:
     }
     ev
 }
+fn enrich_event(actor_name: &str, mut data: Value) -> Value {
+    if let Some(o) = data.as_object_mut() {
+        o.entry("actor").or_insert_with(|| json!(actor_name));
+        if !o.contains_key("target") {
+            for k in ["ip", "profile_id", "job_id", "username", "jump_ip"] {
+                if let Some(v) = o.get(k).cloned() { if !v.is_null() { o.insert("target".into(), v); break; } }
+            }
+        }
+    }
+    data
+}
 fn emit(typ: &str, correlation_id: &str, data: Value) {
+    let data = enrich_event(&actor(), data);
     if molecule_new::database_url().is_some() {
         molecule_new::db_emit("frontend", &actor(), typ, correlation_id, data);
     } else {
         append_event_in(&data_dir(), typ, correlation_id, data);
     }
+}
+fn changed_fields(before: Option<&Value>, after: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(a) = after.as_object() {
+        for (k, v) in a {
+            if k == "imported_at" { continue; }
+            if before.and_then(|b| b.get(k)) != Some(v) { out.push(k.clone()); }
+        }
+    }
+    out.sort(); out
 }
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').filter_map(|kv| kv.split_once('='))
@@ -326,7 +348,8 @@ fn handle(mut stream: TcpStream, store: Store) {
     if path.starts_with("/api/") {
         let token = session_cookie(&head);
         match validate_session(&token) {
-            None => return respond_json(&mut stream, 401, &json!({"error": "login required"})),
+            None => { emit("auth.login.required", &new_id("auth"), json!({"method": method, "path": path}));
+                return respond_json(&mut stream, 401, &json!({"error": "login required"})); }
             Some(user) => {
                 let role = user["role"].as_str().unwrap_or("viewer").to_string();
                 ACTOR.with(|a| *a.borrow_mut() = user["username"].as_str().unwrap_or("").to_string());
@@ -350,12 +373,28 @@ fn handle(mut stream: TcpStream, store: Store) {
         let _g = store.lock().unwrap();
         return respond_json(&mut stream, 200, &list_events(&query));
     }
+    if method == "POST" && path == "/api/logs/exported" {
+        emit("logs.exported", &new_id("logs"), json!({"count": body["count"], "category": body["category"]}));
+        return respond_json(&mut stream, 200, &json!({"ok": true}));
+    }
     if method == "POST" && path == "/api/import" {
         let _g = store.lock().unwrap();
+        let before: HashMap<String, Value> = load().into_iter()
+            .filter_map(|d| d["ip"].as_str().map(|ip| (ip.to_string(), d.clone()))).collect();
         return match import_devices(&body) {
             Ok(v) => {
                 let corr = new_id("import");
+                let after: HashMap<String, Value> = load().into_iter()
+                    .filter_map(|d| d["ip"].as_str().map(|ip| (ip.to_string(), d.clone()))).collect();
                 for d in body["devices"].as_array().cloned().unwrap_or_default() {
+                    let ip = d["ip"].as_str().unwrap_or("");
+                    let old = before.get(ip);
+                    let changed = after.get(ip).map(|a| changed_fields(old, a)).unwrap_or_default();
+                    if old.is_none() {
+                        emit("device.created", &corr, json!({"ip": d["ip"], "hostname": d["hostname"], "changed_fields": changed}));
+                    } else if !changed.is_empty() {
+                        emit("device.modified", &corr, json!({"ip": d["ip"], "hostname": d["hostname"], "changed_fields": changed}));
+                    }
                     emit("device.imported", &corr, json!({
                         "ip": d["ip"], "hostname": d["hostname"],
                         "icmp": d["icmp"], "ssh": d["ssh"], "snmp": d["snmp"],
@@ -365,7 +404,9 @@ fn handle(mut stream: TcpStream, store: Store) {
                 }
                 respond_json(&mut stream, 200, &v)
             }
-            Err(e) => respond_json(&mut stream, 400, &json!({"error": e})),
+            Err(e) => { emit("device.import.failed", &new_id("import"),
+                    json!({"count": body["devices"].as_array().map(|a| a.len()).unwrap_or(0), "error": e}));
+                respond_json(&mut stream, 400, &json!({"error": e})) }
         };
     }
     if method == "DELETE" && path.starts_with("/api/devices/") {
@@ -376,22 +417,39 @@ fn handle(mut stream: TcpStream, store: Store) {
         let vals: Vec<Value> = before.into_iter().filter(|d| d["ip"].as_str() != Some(&ip)).collect();
         let _ = save(&vals);
         if existed {
-            emit("device.removed", &new_id("remove"),
-                json!({"ip": ip, "total": vals.len()}));
+            let corr = new_id("remove");
+            emit("device.removed", &corr, json!({"ip": ip, "total": vals.len()}));
+            emit("device.deleted", &corr, json!({"ip": ip, "total": vals.len()}));
+        } else {
+            emit("device.delete.failed", &new_id("remove"), json!({"ip": ip, "error": "not found"}));
         }
         return respond_json(&mut stream, 200, &json!({"ok": true, "total": vals.len()}));
     }
     if path.starts_with("/api/vault/") {
         // Lease redemption is discovery->vault only, never via browser.
         if path == "/api/vault/lease" {
+            emit("vault.lease.denied", &new_id("vault"), json!({"via": "browser"}));
             return respond_json(&mut stream, 403,
                 &json!({"error": "lease is service-to-service only"}));
         }
         let _g = store.lock().unwrap();
         return match proxy_to(&vault_url(), "vault", &method, &path, body_bytes) {
             Ok((code, b)) => {
+                let resp: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
+                if code != 200 && method != "GET" {
+                    let typ = match (method.as_str(), path.as_str()) {
+                        ("POST", "/api/vault/init") => "vault.initialize.failed",
+                        ("POST", "/api/vault/unseal") => "vault.unseal.failed",
+                        ("POST", "/api/vault/seal") => "vault.seal.failed",
+                        ("POST", "/api/vault/profiles") => "vault.profile.create.failed",
+                        ("DELETE", _) => "vault.profile.delete.failed",
+                        _ => "vault.action.failed",
+                    };
+                    let target = path.trim_start_matches("/api/vault/profiles/").to_string();
+                    emit(typ, &new_id("vault"), json!({"profile_id": if method=="DELETE" { json!(target) } else { Value::Null },
+                        "name": body["name"], "type": body["type"], "status": code, "error": resp["error"]}));
+                }
                 if code == 200 {
-                    let resp: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
                     // Secret-free audit events: ids/names/types only.
                     match (method.as_str(), path.as_str()) {
                         ("POST", "/api/vault/init") =>
@@ -412,7 +470,9 @@ fn handle(mut stream: TcpStream, store: Store) {
                 }
                 respond(&mut stream, code, "application/json", &b)
             }
-            Err(e) => respond_json(&mut stream, 502, &json!({"error": e})),
+            Err(e) => { if method != "GET" { emit("vault.action.failed", &new_id("vault"),
+                    json!({"method": method, "path": path, "error": e})); }
+                respond_json(&mut stream, 502, &json!({"error": e})) }
         };
     }
     if path.starts_with("/api/scan") || path == "/api/jump/test" {
@@ -435,9 +495,16 @@ fn handle(mut stream: TcpStream, store: Store) {
                                 "error": resp["error"]}));
                     }
                 } else if method == "POST" && path == "/api/jump/test" {
-                    emit("jump.tested", &new_id("jump"), json!({
+                    let corr = new_id("jump");
+                    emit("jump.tested", &corr, json!({
                         "jump_ip": body["jump"]["ip"], "ok": code == 200,
                         "message": resp["message"], "error": resp["error"]}));
+                    emit(if code == 200 { "jump.test.completed" } else { "jump.test.failed" }, &corr,
+                        json!({"jump_ip": body["jump"]["ip"], "error": resp["error"]}));
+                } else if method == "POST" && path.starts_with("/api/scan/") && path.ends_with("/cancel") {
+                    let job_id = path.trim_start_matches("/api/scan/").trim_end_matches("/cancel").to_string();
+                    emit(if code == 200 { "discovery.cancel.requested" } else { "discovery.cancel.failed" },
+                        &job_id, json!({"job_id": job_id, "status": code, "error": resp["error"]}));
                 } else if method == "GET" && path.starts_with("/api/scan/") && code == 200 {
                     let status = resp["status"].as_str().unwrap_or("").to_string();
                     let job_id = path.trim_start_matches("/api/scan/").to_string();
@@ -464,6 +531,10 @@ fn handle(mut stream: TcpStream, store: Store) {
                             emit("discovery.completed", &job_id, json!({
                                 "job_id": job_id, "total": resp["total"],
                                 "done": resp["done"], "found": found}));
+                        } else if status == "cancelled" {
+                            emit("discovery.cancelled", &job_id, json!({
+                                "job_id": job_id, "status": status,
+                                "total": resp["total"], "done": resp["done"], "found": found}));
                         } else {
                             emit("discovery.failed", &job_id, json!({
                                 "job_id": job_id, "status": status,
@@ -479,8 +550,13 @@ fn handle(mut stream: TcpStream, store: Store) {
                     emit("discovery.failed", &new_id("scan"),
                         json!({"mode": body["mode"], "targets": body["targets"], "error": e}));
                 } else if method == "POST" && path == "/api/jump/test" {
-                    emit("jump.tested", &new_id("jump"), json!({
+                    let corr = new_id("jump");
+                    emit("jump.tested", &corr, json!({
                         "jump_ip": body["jump"]["ip"], "ok": false, "error": e}));
+                    emit("jump.test.failed", &corr, json!({"jump_ip": body["jump"]["ip"], "error": e}));
+                } else if method == "POST" && path.ends_with("/cancel") {
+                    let job_id = path.trim_start_matches("/api/scan/").trim_end_matches("/cancel").to_string();
+                    emit("discovery.cancel.failed", &job_id, json!({"job_id": job_id, "error": e}));
                 }
                 respond_json(&mut stream, 502, &json!({"error": e}))
             }
@@ -536,6 +612,15 @@ mod tests {
         let after = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
         assert!(after.starts_with(&before) && after.len() > before.len());
         assert_eq!(read_events_in(&dir).len(), 4);
+    }
+    #[test]
+    fn event_enrichment_and_device_changed_fields() {
+        let d = enrich_event("admin", json!({"ip": "10.0.0.1"}));
+        assert_eq!(d["actor"], "admin"); assert_eq!(d["target"], "10.0.0.1");
+        let before = json!({"ip":"10.0.0.1","hostname":"a","ssh":true,"imported_at":1});
+        let after = json!({"ip":"10.0.0.1","hostname":"b","ssh":true,"imported_at":2});
+        assert_eq!(changed_fields(Some(&before), &after), vec!["hostname".to_string()]);
+        assert!(changed_fields(Some(&after), &after).is_empty());
     }
     #[test]
     fn iso_utc_known_dates() {

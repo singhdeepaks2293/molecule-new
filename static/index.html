@@ -686,7 +686,7 @@ async function loadLogs(){try{const d=await(await fetch('/api/events?limit=500')
 $('logFilters').onclick=e=>{const b=e.target.closest('[data-cat]');if(!b)return;logCat=b.dataset.cat;
  [...$('logFilters').querySelectorAll('[data-cat]')].forEach(c=>c.setAttribute('aria-pressed',c===b));loadLogs()};
 $('logsRefresh').onclick=loadLogs;
-$('logsDownload').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lastLogs,null,2)],{type:'application/json'}));a.download='molecule-logs.json';a.click()};
+$('logsDownload').onclick=async()=>{try{await api('/api/logs/exported',{count:lastLogs.length,category:logCat||'all'})}catch(e){}const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lastLogs,null,2)],{type:'application/json'}));a.download='molecule-logs.json';a.click()};
 boot();
 </script>
 </body>
