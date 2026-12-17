@@ -79,5 +79,9 @@ probes leave from the node/host IP, so device subnets are reachable.
 Collector :8084 hostNetwork (commands/TextFSM variants/resolver/raw/
 observed/first-import/drift/parser-fixes), ForgeSoT API-only :8085,
 netsot sidecar :8086. Frontend proxies all three with role checks;
-browser never talks to them directly. Existing Devices/Discovery/
+browser never talks to them directly. ForgeSoT shares the Molecule
+user/login (no second login): proxy maps Molecule role → read/write/
+delete/admin, forwards X-Molecule-User/Role headers, audits actor in
+Logs; service token server-side only (ForgeSoT has no trusted-user
+header yet, its changelog shows the service user). Existing Devices/Discovery/
 Vault/Identity/Logs unchanged; new nav pages only.

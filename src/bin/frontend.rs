@@ -10,6 +10,12 @@ use std::time::Duration;
 const INDEX: &str = include_str!("../../static/index.html");
 thread_local! { static ACTOR: std::cell::RefCell<String> = std::cell::RefCell::new(String::new()); }
 fn actor() -> String { ACTOR.with(|a| a.borrow().clone()) }
+thread_local! { static ROLE: std::cell::RefCell<String> = std::cell::RefCell::new(String::new()); }
+fn role() -> String { ROLE.with(|a| a.borrow().clone()) }
+/// Header-safe identity value (no CR/LF injection into proxied request).
+fn hdr_val(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(128).collect()
+}
 type Store = Arc<Mutex<StoreInner>>;
 #[derive(Default)]
 struct StoreInner { terminal_jobs: HashSet<String> }
@@ -349,6 +355,7 @@ fn handle(mut stream: TcpStream, store: Store) {
             Some(user) => {
                 let role = user["role"].as_str().unwrap_or("viewer").to_string();
                 ACTOR.with(|a| *a.borrow_mut() = user["username"].as_str().unwrap_or("").to_string());
+                ROLE.with(|a| *a.borrow_mut() = role.clone());
                 if let Some(perm) = required_perm(&method, &path) {
                     if !molecule_new::can(&role, perm) {
                         emit("auth.permission.denied", &new_id("perm"),
@@ -435,16 +442,58 @@ fn handle(mut stream: TcpStream, store: Store) {
         };
     }
     if path.starts_with("/api/forgesot/") {
-        // Whole ForgeSoT via API: /api/forgesot/<x> -> FORGESOT_URL/api/v1/<x>
-        let url = std::env::var("FORGESOT_URL").unwrap_or_else(|_| "http://127.0.0.1:8085".into());
-        let rest = path.trim_start_matches("/api/forgesot/");
-        let target = format!("/api/v1/{rest}{}", if query.is_empty() { String::new() } else { format!("?{query}") });
+        // Whole ForgeSoT via API, SAME Molecule user/login — no second
+        // login. Session already validated above; role mapped here.
+        // ForgeSoT only supports token/session auth (no trusted-user
+        // header), so: service token held server-side only (never sent
+        // to browser), Molecule user/role forwarded as headers for
+        // ForgeSoT-side logging/future support, and the real actor is
+        // audited in Molecule Logs (ForgeSoT changelog shows the
+        // service-token user — honest limit, see README).
+        let rest = path.trim_start_matches("/api/forgesot/").to_string();
+        let corr = new_id("forgesot");
+        if rest == "auth/me" && method == "GET" {
+            let perms: Vec<&str> = ["forgesot.read", "forgesot.write",
+                "forgesot.delete", "forgesot.admin"].iter()
+                .filter(|p| molecule_new::can(&role(), p)).cloned().collect();
+            return respond_json(&mut stream, 200, &json!({"user": {
+                "username": actor(), "role": role(),
+                "via": "molecule-session", "permissions": perms}}));
+        }
+        let Some(perm) = molecule_new::forgesot_perm(&role(), &method, &rest) else {
+            emit("auth.permission.denied", &corr, json!({
+                "username": actor(), "role": role(), "permission": "forgesot",
+                "method": method, "path": path}));
+            return respond_json(&mut stream, 403, &json!({"error":
+                format!("role {} cannot {method} ForgeSoT {rest} (same Molecule login; no separate ForgeSoT login)", role())}));
+        };
         let token = std::env::var("FORGESOT_TOKEN").unwrap_or_default();
-        let extra = if token.is_empty() { String::new() }
-            else { format!("Authorization: Token {token}\r\n") };
+        if token.is_empty() {
+            return respond_json(&mut stream, 503, &json!({"error":
+                "ForgeSoT service token not configured on frontend (FORGESOT_TOKEN); Molecule login is fine, server-side token missing"}));
+        }
+        let url = std::env::var("FORGESOT_URL").unwrap_or_else(|_| "http://127.0.0.1:8085".into());
+        let target = format!("/api/v1/{rest}{}", if query.is_empty() { String::new() } else { format!("?{query}") });
+        let extra = format!(
+            "Authorization: Token {token}\r\nX-Molecule-User: {}\r\nX-Molecule-Role: {}\r\nX-Molecule-Permission: {perm}\r\nX-Request-Id: {corr}\r\n",
+            hdr_val(&actor()), hdr_val(&role()));
         return match proxy_hdr(&url, "forgesot", &method, &target, body_bytes, &extra) {
-            Ok((code, b)) => respond(&mut stream, code, "application/json", &b),
-            Err(e) => respond_json(&mut stream, 502, &json!({"error": e})),
+            Ok((code, b)) => {
+                // Audit actor for every write (and failed reads); no body/token.
+                if method != "GET" || code >= 400 {
+                    emit(if method == "GET" { "forgesot.read.failed" } else { "forgesot.write" },
+                        &corr, json!({"username": actor(), "role": role(),
+                            "permission": perm, "method": method,
+                            "entity": rest.split('/').next().unwrap_or(""),
+                            "path": path, "status": code}));
+                }
+                respond(&mut stream, code, "application/json", &b)
+            }
+            Err(e) => {
+                emit("forgesot.unreachable", &corr, json!({
+                    "username": actor(), "role": role(), "method": method, "path": path}));
+                respond_json(&mut stream, 502, &json!({"error": e}))
+            }
         };
     }
     if path.starts_with("/api/netsot/") {

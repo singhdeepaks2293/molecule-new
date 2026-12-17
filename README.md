@@ -239,11 +239,27 @@ adds **ForgeSoT** and **External SoT · netsot**. No Route-flow/demo pages.
 ### ForgeSoT + netsot integration slice
 - ForgeSoT API-only internal service :8085 (`FORGESOT_URL`), Molecule
   GUI entity browser via `/api/forgesot/*` → `/api/v1/*` proxy.
+  **Same Molecule user/login — no second ForgeSoT login.** The proxy
+  requires the Molecule session, maps the Molecule role
+  (Viewer/L1/Operations read; Operator/L2/L3/Provisioning write
+  intended state; Admin/Operator/L3 delete; Admin only for
+  user/group/permission/api_token entities; ForgeSoT `auth/*` never
+  proxied, `auth/me` answered from the Molecule session), forwards
+  `X-Molecule-User`/`X-Molecule-Role`/`X-Molecule-Permission`/
+  `X-Request-Id`, and audits the real actor in Molecule Logs
+  (`forgesot.write`, denied = `auth.permission.denied`).
+  Honest limit: ForgeSoT itself only supports token/session auth (no
+  trusted-user header yet), so a **service token is held server-side**
+  (`FORGESOT_TOKEN` on frontend, never sent to the browser) and
+  ForgeSoT's own changelog shows that service-token user; the real
+  Molecule actor is in Molecule Logs. Role enforcement is in the
+  Molecule proxy, so keep ForgeSoT internal-only (ClusterIP/no
+  published port) — direct ForgeSoT access would bypass Molecule roles.
   Image built from singhdeepaks2293/forgesot as `molecule-forgesot:current`.
   First run: `forgesot init --db /data/forgesot.db` with
   `FORGESOT_ADMIN_USER/PASSWORD` env, create token
   (`forgesot token create …`), set `FORGESOT_TOKEN` on frontend.
-  Without token, schema/browse return ForgeSoT 401 (honest, shown in GUI).
+  Without it, proxy returns 503 (Molecule login fine, token missing).
 - netsot sidecar :8086 (`NETSOT_URL`), GUI connect form (token / basic /
   API-key / OAuth2 / none — credential from Vault profile only),
   adapter list + compare plan via `/api/netsot/*`. Image built from

@@ -551,7 +551,7 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
     <section class="frame"><h2>Proposals / SoT / drift</h2><div id="fiList" class="note">Loading…</div></section>
    </section>
    <section id="viewForgesot" class="hidden">
-    <h1>ForgeSoT</h1><p class="sub">Whole ForgeSoT inside Source of Truth via its API (API-only internal service; Molecule is the GUI).</p>
+    <h1>ForgeSoT</h1><p class="sub">Whole ForgeSoT inside Source of Truth via its API (API-only internal service; Molecule is the GUI). Same Molecule user/login and role — no second ForgeSoT login.</p>
     <section class="frame"><div class="row"><button type="button" class="btn" id="fsLoad">Load entities</button>
       <select id="fsEntity" style="max-width:320px"></select>
       <button type="button" class="btn primary" id="fsBrowse">Browse</button>
@@ -988,7 +988,7 @@ $('fsLoad').onclick=async()=>{try{const r=await fetch('/api/forgesot/schema');co
  $('fsEntity').innerHTML=names.map(n=>`<option>${esc(n)}</option>`).join('');
  $('fsOut').textContent=names.length+' ForgeSoT entities:\n'+names.join(', ')}
  catch(e){$('fsMsg').className='status bad';$('fsMsg').textContent=e.message;
-  $('fsOut').textContent='ForgeSoT API unreachable — start forgesot service (see README) and set FORGESOT_URL/FORGESOT_TOKEN.'}};
+  $('fsOut').textContent='ForgeSoT API unreachable or service token not configured server-side (see README). Your Molecule login/role is what ForgeSoT uses — no separate login.'}};
 $('fsBrowse').onclick=async()=>{try{const r=await fetch('/api/forgesot/'+encodeURIComponent($('fsEntity').value)+'?limit=20');
  const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);$('fsOut').textContent=jstr(d)}
  catch(e){$('fsOut').textContent=e.message}};
