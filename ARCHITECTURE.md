@@ -1,27 +1,69 @@
 # Molecule architecture
 
+Repo name is `molecule-new`; everything inside is named Molecule.
+Rust, three lightweight containers, three tabs only:
+**Devices + Discovery + Vault**.
+
 ```mermaid
 flowchart LR
-  User --> Frontend[Frontend container Rust :8080]
-  Frontend -->|Devices + Discovery + Vault tabs| UI[UI]
-  Frontend -->|proxy scan| Discovery[Discovery container Rust hostNetwork]
-  Discovery -->|Direct ICMP/SSH/SNMPv3| Devices[Devices]
-  Discovery -->|Jump host SSH| Jump[Jump host] --> Devices
-  Frontend --> Store[(devices.json + events.jsonl PVC)]
-  Store -->|events API after_seq| Studio[Automation Studio later]
-  Discovery -->|60s lease profile ID| Vault[Vault container Rust :8082 AES-256-GCM]
-  Frontend -->|profile CRUD masked| Vault
+  User --> Frontend["Frontend container (Rust) :8080<br/>Devices + Discovery + Vault tabs"]
+  Frontend -->|"proxy scan, profile IDs only"| Discovery["Discovery container (Rust) :8081<br/>hostNetwork, prober"]
+  Frontend -->|"profile CRUD, masked only"| Vault["Vault container (Rust) :8082<br/>AES-256-GCM + Argon2id, seal/unseal"]
+  Discovery -->|"60s lease, X-Vault-Token"| Vault
+  Discovery -->|"Direct: ICMP / SSH tcp22 / SNMP v2c+v3 udp161"| Devices["Devices<br/>Router / Switch / Server"]
+  Discovery -->|"Jump host SSH"| Jump["Jump host"] --> Devices
+  Frontend --> Store[("frontend PVC<br/>devices.json + events.jsonl")]
+  Vault --> VaultStore[("vault PVC<br/>vault.json, encrypted")]
+  Store -->|"GET /api/events?after_seq="| Studio["Automation Studio (later)"]
 ```
 
+## Containers
+
+| Container | Port | Network | Job | Storage |
+|---|---|---|---|---|
+| frontend | 8080, k8s NodePort 30880 | normal | UI (Devices/Discovery/Vault), Devices store, system events, scan proxy | PVC `frontend-data` (`devices.json`, `events.jsonl`) |
+| discovery | 8081 | hostNetwork / `network_mode: host` | ICMP + SSH (tcp22) + SNMP v2c/v3 (udp161) probing, Direct or jump host | none, stateless |
+| vault | 8082, ClusterIP only | normal | encrypted credential profiles, seal/unseal, 60s leases to Discovery | PVC `vault-data` (`vault.json`) |
+
+Discovery must run on a node labelled `molecule/discovery=true`
+(label first in prod, or the pod stays Pending). hostNetwork means
+probes leave from the node/host IP, so device subnets are reachable.
+
+## Flow
+
+1. Vault tab: Initialize with master passphrase, add credential
+   profiles (SSH password/key, SNMPv3, SNMPv2c, enable, API token).
+   Secrets are AES-256-GCM encrypted at rest, key from Argon2id;
+   the UI only ever shows them masked.
+2. Discovery tab: pick SNMP/SSH/jump profiles (no password fields),
+   enter multiple subnets + single IPs (comma/line), Direct or jump
+   host, Start. Browser sends profile IDs only.
+3. Discovery redeems a 60-second lease from Vault
+   (`X-Vault-Token`, service-to-service; browser lease blocked 403),
+   probes every address, and classifies device type
+   **Router / Switch / Server** from SNMP `sysDescr` + `sysObjectID`
+   + `sysServices` with confidence + evidence (`Unknown` without SNMP).
+4. ICMP never decides existence — ping-off devices still show via
+   SSH/SNMP. Filters: All/Alive/SSH/ICMP/SNMP/No reply + type.
+5. Import selected → Devices tab (dedupe by IP, type + profile saved).
+6. Every step appends a system event (JSONL, `seq` + `correlation_id`,
+   no secrets) for later Automation Studio via
+   `GET /api/events?after_seq=`.
+
 ## Created
-- Rust frontend + discovery containers, Docker Compose + Kubernetes manifests
-- Devices + Discovery + Vault tabs only, Import to Devices (type + credential profile)
-- Multiple subnet/IP comma targets, Direct/Jump host
+
+- Rust frontend + discovery + vault containers, Docker Compose +
+  Kubernetes manifests (`k8s/molecule-new.yaml`)
+- Devices + Discovery + Vault tabs only, Import to Devices
+- Multiple subnet/IP comma targets with dedupe + `found_in`, Direct/Jump
 - ICMP/SSH/SNMPv2c/v3 reachability, ping-off still alive
-- System events JSONL outbox, correlation ID, /api/events
-- Vault: encrypted SSH/key/SNMPv3/v2c/enable/token profiles, seal/unseal,
-  60s lease discovery->vault, browser never sees secrets
-- Device type Router/Switch/Server from SNMP sysDescr/sysObjectID/sysServices
-- Tests 20/20, localhost vault+scan+import E2E (UDP blocked in sandbox,
-  classification unit-tested)
-- Not verified: Docker/k8s build, real device/jump/SNMPv3 on prod
+- Vault: encrypted profiles, seal/unseal/init, 60s lease, browser
+  never sees secrets
+- Device type Router/Switch/Server from SNMP evidence
+- System events JSONL outbox, correlation ID, `/api/events`
+- Tests 20/20, localhost 3-service E2E, lab k3s rollout
+  (`192.168.1.18:30880`, health `vault:true`, awaiting Initialize),
+  prod discovery verified by user
+- Not yet verified: live SNMP type classification on real switch;
+  prod Vault rollout (3 images, label node first, change
+  `vault-internal` token placeholder before apply)
