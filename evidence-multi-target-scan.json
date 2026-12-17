@@ -1,0 +1,93 @@
+{
+  "note": "localhost multi-target smoke via frontend proxy; fake SSH banner, no real device",
+  "fake_ssh": "127.0.0.2:22 SSH-2.0-TestDevice",
+  "request": {
+    "mode": "direct",
+    "timeout_ms": 500,
+    "probes": {
+      "icmp": true,
+      "ssh": true,
+      "snmp": false
+    },
+    "targets": "127.0.0.0/30,127.0.0.2,127.0.0.3"
+  },
+  "job": {
+    "cancel": false,
+    "devices": [
+      {
+        "errors": {
+          "icmp": "no reply",
+          "ssh": "Connection refused (os error 111)"
+        },
+        "found_in": "127.0.0.0/30",
+        "found_in_sources": [
+          "127.0.0.0/30"
+        ],
+        "hostname": "",
+        "icmp": false,
+        "icmp_ms": null,
+        "ip": "127.0.0.1",
+        "snmp": null,
+        "snmp_sysdescr": "",
+        "snmp_version": "",
+        "ssh": false,
+        "ssh_banner": "",
+        "via": "direct"
+      },
+      {
+        "errors": {
+          "icmp": "no reply",
+          "ssh": ""
+        },
+        "found_in": "127.0.0.0/30, 127.0.0.2",
+        "found_in_sources": [
+          "127.0.0.0/30",
+          "127.0.0.2"
+        ],
+        "hostname": "",
+        "icmp": false,
+        "icmp_ms": null,
+        "ip": "127.0.0.2",
+        "snmp": null,
+        "snmp_sysdescr": "",
+        "snmp_version": "",
+        "ssh": true,
+        "ssh_banner": "SSH-2.0-TestDevice",
+        "via": "direct"
+      },
+      {
+        "errors": {
+          "icmp": "no reply",
+          "ssh": "Connection refused (os error 111)"
+        },
+        "found_in": "127.0.0.3",
+        "found_in_sources": [
+          "127.0.0.3"
+        ],
+        "hostname": "",
+        "icmp": false,
+        "icmp_ms": null,
+        "ip": "127.0.0.3",
+        "snmp": null,
+        "snmp_sysdescr": "",
+        "snmp_version": "",
+        "ssh": false,
+        "ssh_banner": "",
+        "via": "direct"
+      }
+    ],
+    "done": 3,
+    "error": "",
+    "job_id": "18f214ccfe3c171c",
+    "status": "done",
+    "total": 3
+  },
+  "array_form_total": 2,
+  "cidr_compat_total": 1,
+  "invalid_400": {
+    "error": "Invalid target 'bogus': not a valid IPv4 address or CIDR"
+  },
+  "cap_400": {
+    "error": "Maximum 4096 addresses per scan (deduplicated); reduce the targets"
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "cancel": false,
+  "devices": [
+    {
+      "errors": {
+        "icmp": "no reply",
+        "snmp": "snmpget not installed (SNMPv3 needs net-snmp, included in Docker image)",
+        "ssh": "Connection refused (os error 111)"
+      },
+      "found_in": "127.0.0.0/30",
+      "hostname": "",
+      "icmp": false,
+      "icmp_ms": null,
+      "ip": "127.0.0.1",
+      "snmp": false,
+      "snmp_sysdescr": "",
+      "snmp_version": "v3",
+      "ssh": false,
+      "ssh_banner": "",
+      "via": "direct"
+    },
+    {
+      "errors": {
+        "icmp": "no reply",
+        "snmp": "snmpget not installed (SNMPv3 needs net-snmp, included in Docker image)",
+        "ssh": ""
+      },
+      "found_in": "127.0.0.0/30",
+      "hostname": "",
+      "icmp": false,
+      "icmp_ms": null,
+      "ip": "127.0.0.2",
+      "snmp": false,
+      "snmp_sysdescr": "",
+      "snmp_version": "v3",
+      "ssh": true,
+      "ssh_banner": "SSH-2.0-TestDevice",
+      "via": "direct"
+    }
+  ],
+  "done": 2,
+  "error": "",
+  "job_id": "18f2149815561c3c",
+  "status": "done",
+  "total": 2
+}

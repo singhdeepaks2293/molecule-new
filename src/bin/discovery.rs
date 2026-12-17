@@ -1,0 +1,808 @@
+// Molecule New — Discovery only. Rust, std threads + serde_json.
+// Direct probes run from this host (Docker network_mode: host);
+// Jump mode SSHes to the jump host and probes from there.
+// ICMP never decides existence; SSH/SNMP reported separately.
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+
+#[derive(Clone, Serialize, Default)]
+struct Device {
+    ip: String,
+    hostname: String,
+    icmp: Option<bool>,
+    ssh: Option<bool>,
+    snmp: Option<bool>,
+    icmp_ms: Option<f64>,
+    ssh_banner: String,
+    snmp_sysdescr: String,
+    snmp_version: String,
+    via: String,
+    found_in: String,
+    found_in_sources: Vec<String>,
+    errors: HashMap<String, String>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct Probes {
+    #[serde(default)]
+    icmp: bool,
+    #[serde(default)]
+    ssh: bool,
+    #[serde(default)]
+    snmp: bool,
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct Jump {
+    #[serde(default)]
+    ip: String,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    user: String,
+    #[serde(default)]
+    auth: String,
+    #[serde(default)]
+    secret: String,
+}
+
+#[derive(Deserialize, Clone)]
+struct Snmp {
+    #[serde(default = "default_snmp_version")]
+    version: String,
+    #[serde(default)]
+    community: String,
+    #[serde(default)]
+    user: String,
+    #[serde(default = "default_snmp_level")]
+    level: String,
+    #[serde(default = "default_auth_proto")]
+    auth_proto: String,
+    #[serde(default)]
+    auth_pass: String,
+    #[serde(default = "default_priv_proto")]
+    priv_proto: String,
+    #[serde(default)]
+    priv_pass: String,
+}
+impl Default for Snmp {
+    fn default() -> Self { Snmp { version: default_snmp_version(), community: String::new(),
+        user: String::new(), level: default_snmp_level(), auth_proto: default_auth_proto(),
+        auth_pass: String::new(), priv_proto: default_priv_proto(), priv_pass: String::new() } }
+}
+fn default_snmp_version() -> String { "v2c".into() }
+fn default_snmp_level() -> String { "authPriv".into() }
+fn default_auth_proto() -> String { "SHA".into() }
+fn default_priv_proto() -> String { "AES".into() }
+
+#[derive(Deserialize, Clone, Default)]
+#[serde(untagged)]
+enum TargetsInput {
+    #[default]
+    None,
+    Text(String),
+    List(Vec<String>),
+}
+impl TargetsInput {
+    fn tokens(&self) -> Vec<String> {
+        match self {
+            TargetsInput::None => Vec::new(),
+            TargetsInput::Text(t) => split_targets(t),
+            TargetsInput::List(v) => v.iter().flat_map(|t| split_targets(t)).collect(),
+        }
+    }
+}
+fn split_targets(input: &str) -> Vec<String> {
+    input.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .filter(|t| !t.is_empty()).map(|t| t.to_string()).collect()
+}
+
+#[derive(Deserialize, Clone, Default)]
+struct Payload {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    cidr: String,
+    #[serde(default)]
+    targets: TargetsInput,
+    #[serde(default = "default_community")]
+    community: String,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+    #[serde(default)]
+    probes: Probes,
+    #[serde(default)]
+    snmp: Snmp,
+    #[serde(default)]
+    jump: Jump,
+}
+fn default_community() -> String { "public".into() }
+fn default_timeout() -> u64 { 1000 }
+
+#[derive(Serialize)]
+struct JobView {
+    job_id: String,
+    status: String,
+    total: usize,
+    done: usize,
+    devices: Vec<Device>,
+    error: String,
+    cancel: bool,
+}
+
+struct Job {
+    status: Mutex<String>,
+    total: usize,
+    done: AtomicUsize,
+    devices: Mutex<Vec<Device>>,
+    error: Mutex<String>,
+    cancel: AtomicBool,
+}
+type Jobs = Arc<Mutex<HashMap<String, Arc<Job>>>>;
+
+fn targets(cidr: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let cidr = cidr.trim();
+    let (ip_s, prefix) = match cidr.split_once('/') {
+        Some((i, p)) => (i, p.parse::<u32>().map_err(|_| "bad prefix length".to_string())?),
+        None => (cidr, 32),
+    };
+    let ip: Ipv4Addr = ip_s.parse().map_err(|_| "not a valid IPv4 address or CIDR".to_string())?;
+    if prefix > 32 { return Err("prefix length must be 22-32".into()); }
+    if prefix < 22 { return Err("subnet larger than maximum /22".into()); }
+    let mask: u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    let net = u32::from(ip) & mask;
+    let count = 1u32 << (32 - prefix);
+    let (start, end) = if prefix < 31 { (net + 1, net + count - 1) } else { (net, net + count) };
+    Ok((start..end).map(Ipv4Addr::from).collect())
+}
+
+pub const MAX_ADDRESSES: usize = 4096;
+pub const MAX_TARGETS: usize = 512;
+
+// Deduped addresses in first-seen order, each with every target token
+// (subnet and/or single IP) it was found in.
+fn parse_target_tokens(tokens: &[String]) -> Result<Vec<(Ipv4Addr, Vec<String>)>, String> {
+    if tokens.len() > MAX_TARGETS {
+        return Err(format!("Maximum {MAX_TARGETS} targets per scan (got {})", tokens.len()));
+    }
+    let mut index: HashMap<Ipv4Addr, usize> = HashMap::new();
+    let mut out: Vec<(Ipv4Addr, Vec<String>)> = Vec::new();
+    for tok in tokens {
+        let ips = targets(tok).map_err(|e| format!("Invalid target '{tok}': {e}"))?;
+        for ip in ips {
+            match index.get(&ip) {
+                Some(&i) => {
+                    if !out[i].1.contains(tok) { out[i].1.push(tok.clone()); }
+                }
+                None => {
+                    if out.len() >= MAX_ADDRESSES {
+                        return Err(format!(
+                            "Maximum {MAX_ADDRESSES} addresses per scan (deduplicated); reduce the targets"));
+                    }
+                    index.insert(ip, out.len());
+                    out.push((ip, vec![tok.clone()]));
+                }
+            }
+        }
+    }
+    if out.is_empty() { return Err("Enter at least one subnet or IP".into()); }
+    Ok(out)
+}
+#[cfg(test)]
+fn parse_targets(input: &str) -> Result<Vec<(Ipv4Addr, Vec<String>)>, String> {
+    parse_target_tokens(&split_targets(input))
+}
+// targets (string or array) plus back-compatible cidr; exact duplicate
+// tokens sent in both fields are collapsed so sources stay clean.
+fn payload_targets(payload: &Payload) -> Result<Vec<(Ipv4Addr, Vec<String>)>, String> {
+    let mut tokens = payload.targets.tokens();
+    for tok in split_targets(&payload.cidr) {
+        if !tokens.contains(&tok) { tokens.push(tok); }
+    }
+    parse_target_tokens(&tokens)
+}
+fn icmp(ip: Ipv4Addr, t: Duration) -> (bool, Option<f64>, String) {
+    let secs = format!("{}", (t.as_secs_f64()).ceil().max(1.0) as u64);
+    match Command::new("ping").args(["-c", "1", "-W", &secs, &ip.to_string()])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).output() {
+        Ok(o) => {
+            let out = String::from_utf8_lossy(&o.stdout);
+            let ms = out.split("time=").nth(1).or_else(|| out.split("time<").nth(1))
+                .and_then(|s| s.split_whitespace().next())
+                .and_then(|s| s.parse::<f64>().ok());
+            if o.status.success() { (true, ms, String::new()) } else { (false, ms, "no reply".into()) }
+        }
+        Err(e) => (false, None, e.to_string()),
+    }
+}
+
+fn ssh_probe(ip: Ipv4Addr, t: Duration) -> (bool, String, String) {
+    match TcpStream::connect_timeout(&(ip, 22).into(), t) {
+        Ok(mut s) => {
+            let _ = s.set_read_timeout(Some(t));
+            let mut buf = [0u8; 255];
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => (true, String::from_utf8_lossy(&buf[..n]).trim().to_string(), String::new()),
+                _ => (true, String::new(), String::new()), // port open, no banner yet
+            }
+        }
+        Err(e) => (false, String::new(), e.to_string()),
+    }
+}
+
+fn ber_len(n: usize) -> Vec<u8> { if n < 128 { vec![n as u8] } else { vec![129, n as u8] } }
+fn tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag]; v.extend(ber_len(val.len())); v.extend_from_slice(val); v
+}
+fn oid_tlv(s: &str) -> Vec<u8> {
+    let p: Vec<u32> = s.split('.').map(|x| x.parse().unwrap_or(0)).collect();
+    let mut out = vec![(p[0] * 40 + p[1]) as u8];
+    for &x in &p[2..] {
+        let mut enc = vec![(x & 127) as u8];
+        let mut x = x >> 7;
+        while x > 0 { enc.insert(0, (128 | (x & 127)) as u8); x >>= 7; }
+        out.extend(enc);
+    }
+    tlv(6, &out)
+}
+
+fn snmp_probe(ip: Ipv4Addr, t: Duration, community: &str) -> (bool, String, String, String) {
+    let mut varbinds = Vec::new();
+    for o in ["1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"] {
+        let mut vb = oid_tlv(o); vb.extend(tlv(5, b""));
+        varbinds.extend(tlv(48, &vb));
+    }
+    let mut pdu_inner = tlv(2, b"\x01"); pdu_inner.extend(tlv(2, b"\x00"));
+    pdu_inner.extend(tlv(2, b"\x00")); pdu_inner.extend(tlv(48, &varbinds));
+    let mut msg_inner = tlv(2, b"\x01");
+    msg_inner.extend(tlv(4, community.as_bytes()));
+    msg_inner.extend(tlv(160, &pdu_inner));
+    let msg = tlv(48, &msg_inner);
+    let res = (|| -> Result<Vec<u8>, std::io::Error> {
+        let s = UdpSocket::bind("0.0.0.0:0")?;
+        s.set_read_timeout(Some(t))?;
+        s.send_to(&msg, (ip, 161))?;
+        let mut buf = [0u8; 8192];
+        let (n, _) = s.recv_from(&mut buf)?;
+        Ok(buf[..n].to_vec())
+    })();
+    match res {
+        Ok(data) => {
+            // printable strings >=4, excluding community (same heuristic as before)
+            let mut vals: Vec<String> = Vec::new();
+            let mut cur: Vec<u8> = Vec::new();
+            for &b in data.iter().chain(std::iter::once(&0)) {
+                if (0x20..=0x7e).contains(&b) { cur.push(b); } else {
+                    if cur.len() >= 4 {
+                        let s = String::from_utf8_lossy(&cur).to_string();
+                        if s != community { vals.push(s); }
+                    }
+                    cur.clear();
+                }
+            }
+            (true,
+             vals.first().cloned().unwrap_or_else(|| "SNMP reply".into()),
+             vals.get(1).cloned().unwrap_or_default(),
+             String::new())
+        }
+        Err(e) => (false, String::new(), String::new(), e.to_string()),
+    }
+}
+
+fn validate_snmp(snmp: &Snmp) -> Result<(), String> {
+    if snmp.version == "v2c" { return Ok(()); }
+    if snmp.version != "v3" { return Err("SNMP version must be v2c or v3".into()); }
+    if snmp.user.trim().is_empty() { return Err("SNMPv3 username required".into()); }
+    if !["noAuthNoPriv", "authNoPriv", "authPriv"].contains(&snmp.level.as_str()) {
+        return Err("SNMPv3 security level invalid".into());
+    }
+    let bad = |v: &str| v.chars().any(|c| c.is_whitespace() || c == '#');
+    if snmp.level != "noAuthNoPriv" {
+        if !["MD5", "SHA", "SHA224", "SHA256", "SHA384", "SHA512"].contains(&snmp.auth_proto.as_str()) {
+            return Err("SNMPv3 auth protocol invalid".into());
+        }
+        if snmp.auth_pass.len() < 8 { return Err("SNMPv3 auth passphrase must be at least 8 characters".into()); }
+        if bad(&snmp.auth_pass) { return Err("SNMPv3 auth passphrase must not contain spaces or #".into()); }
+    }
+    if snmp.level == "authPriv" {
+        if !["DES", "AES", "AES192", "AES256"].contains(&snmp.priv_proto.as_str()) {
+            return Err("SNMPv3 priv protocol invalid".into());
+        }
+        if snmp.priv_pass.len() < 8 { return Err("SNMPv3 priv passphrase must be at least 8 characters".into()); }
+        if bad(&snmp.priv_pass) { return Err("SNMPv3 priv passphrase must not contain spaces or #".into()); }
+    }
+    Ok(())
+}
+
+// net-snmp config text; written to a 0600 temp file so passphrases
+// never appear in argv (ps) and are deleted after the probe.
+fn snmp_v3_config(snmp: &Snmp) -> String {
+    let mut c = format!("defVersion 3\ndefSecurityName {}\ndefSecurityLevel {}\n",
+        snmp.user.trim(), snmp.level);
+    if snmp.level != "noAuthNoPriv" {
+        c += &format!("defAuthType {}\ndefAuthPassphrase {}\n", snmp.auth_proto, snmp.auth_pass);
+    }
+    if snmp.level == "authPriv" {
+        c += &format!("defPrivType {}\ndefPrivPassphrase {}\n", snmp.priv_proto, snmp.priv_pass);
+    }
+    c
+}
+
+static SNMP_TMP: AtomicUsize = AtomicUsize::new(0);
+
+fn snmp_v3_probe(ip: Ipv4Addr, t: Duration, snmp: &Snmp) -> (bool, String, String, String) {
+    let n = SNMP_TMP.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("molnew-snmp-{}-{n}", std::process::id()));
+    let cleanup = |dir: &std::path::Path| { let _ = std::fs::remove_dir_all(dir); };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return (false, String::new(), String::new(), "cannot create temp dir for SNMPv3 config".into());
+    }
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt;
+      let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)); }
+    let conf = dir.join("snmp.conf");
+    if std::fs::write(&conf, snmp_v3_config(snmp)).is_err() {
+        cleanup(&dir);
+        return (false, String::new(), String::new(), "cannot write SNMPv3 config".into());
+    }
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt;
+      let _ = std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o600)); }
+    let secs = format!("{:.1}", t.as_secs_f64().max(0.1));
+    let out = Command::new("snmpget")
+        .env("SNMPCONFPATH", &dir)
+        .env("SNMP_PERSISTENT_DIR", &dir)
+        .args(["-t", &secs, "-r", "0", "-Ovq", &ip.to_string(),
+               "1.3.6.1.2.1.1.1.0", "1.3.6.1.2.1.1.5.0"])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+    cleanup(&dir);
+    match out {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            (false, String::new(), String::new(),
+             "snmpget not installed (SNMPv3 needs net-snmp, included in Docker image)".into()),
+        Err(e) => (false, String::new(), String::new(), e.to_string()),
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let mut lines = text.lines().map(|l| l.trim().trim_matches('"').to_string());
+            let sys = lines.next().unwrap_or_default();
+            let host = lines.next().unwrap_or_default();
+            (true, if sys.is_empty() { "SNMP reply".into() } else { sys }, host, String::new())
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let first = err.lines().next().unwrap_or("SNMPv3 no reply").trim().to_string();
+            (false, String::new(), String::new(), first)
+        }
+    }
+}
+
+fn probe_direct(ip: Ipv4Addr, p: &Probes, t: Duration, community: &str, snmp: &Snmp) -> Device {
+    let mut d = Device { ip: ip.to_string(), via: "direct".into(), ..Default::default() };
+    if p.icmp { let (ok, ms, e) = icmp(ip, t); d.icmp = Some(ok); d.icmp_ms = ms; d.errors.insert("icmp".into(), e); }
+    if p.ssh { let (ok, b, e) = ssh_probe(ip, t); d.ssh = Some(ok); d.ssh_banner = b; d.errors.insert("ssh".into(), e); }
+    if p.snmp {
+        let (ok, sys, host, e) = if snmp.version == "v3" {
+            snmp_v3_probe(ip, t, snmp)
+        } else {
+            let c = if snmp.community.is_empty() { community } else { &snmp.community };
+            snmp_probe(ip, t, c)
+        };
+        d.snmp = Some(ok); d.snmp_sysdescr = sys; d.hostname = host;
+        d.snmp_version = snmp.version.clone();
+        d.errors.insert("snmp".into(), e);
+    }
+    d
+}
+
+fn ssh_cmd(jump: &Jump, remote: &str, timeout: Duration) -> Result<(bool, String, String), String> {
+    let ip = jump.ip.trim(); let user = jump.user.trim();
+    if ip.is_empty() || user.is_empty() { return Err("Jump host IP and username required".into()); }
+    ip.parse::<Ipv4Addr>().map_err(|_| "Bad jump host IP".to_string())?;
+    let mut args: Vec<String> = vec![
+        "-p".into(), jump.port.unwrap_or(22).to_string(),
+        "-o".into(), "StrictHostKeyChecking=accept-new".into(),
+        "-o".into(), "ConnectTimeout=8".into(),
+        "-o".into(), "BatchMode=no".into(),
+        format!("{user}@{ip}"), remote.into(),
+    ];
+    let mut key_path: Option<std::path::PathBuf> = None;
+    let mut cmd;
+    if jump.auth == "key" {
+        if jump.secret.is_empty() { return Err("Private key required".into()); }
+        let path = std::env::temp_dir().join(format!("molnew-key-{}", std::process::id()));
+        std::fs::write(&path, &jump.secret).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt;
+          let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
+        args.insert(0, path.to_string_lossy().into());
+        args.insert(0, "-i".into());
+        key_path = Some(path);
+        cmd = Command::new("ssh");
+    } else {
+        if jump.secret.is_empty() { return Err("Jump password required".into()); }
+        cmd = Command::new("sshpass");
+        cmd.arg("-e").arg("ssh").env("SSHPASS", &jump.secret);
+    }
+    let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > timeout { let _ = child.kill(); break; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if let Some(p) = key_path { let _ = std::fs::remove_file(p); }
+    Ok((out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string()))
+}
+
+// SNMP secrets arrive inside the script body (stdin), never argv;
+// on the jump they go into a 0700 temp config dir, removed after.
+const REMOTE: &str = r#"
+SNMPDIR=""
+if [ "$P_SNMP" = 1 ] && [ "$SNMP_VER" = v3 ]; then
+ SNMPDIR=$(mktemp -d) && chmod 700 "$SNMPDIR"
+ { printf 'defVersion 3\ndefSecurityName %s\ndefSecurityLevel %s\n' "$V3_USER" "$V3_LEVEL"
+   [ "$V3_LEVEL" != noAuthNoPriv ] && printf 'defAuthType %s\ndefAuthPassphrase %s\n' "$V3_AUTH_PROTO" "$V3_AUTH_PASS"
+   [ "$V3_LEVEL" = authPriv ] && printf 'defPrivType %s\ndefPrivPassphrase %s\n' "$V3_PRIV_PROTO" "$V3_PRIV_PASS"
+ } > "$SNMPDIR/snmp.conf" && chmod 600 "$SNMPDIR/snmp.conf"
+fi
+for ip in "$@"; do
+ icmp=no; ms=""; ssh=no; banner=""; snmp=no; sys=""; host=""; serr=""
+ if [ "$P_ICMP" = 1 ]; then out=$(ping -c1 -W"$TSEC" "$ip" 2>/dev/null) && icmp=yes; ms=$(printf %s "$out"|sed -n 's/.*time[=<]\([0-9.]*\).*/\1/p'); fi
+ if [ "$P_SSH" = 1 ]; then banner=$(timeout "$TSEC" bash -c "exec 3<>/dev/tcp/$ip/22; head -c 200 <&3" 2>/dev/null|tr -d '\r\n\t'); [ -n "$banner" ] && ssh=yes; fi
+ if [ "$P_SNMP" = 1 ]; then
+  if command -v snmpget >/dev/null; then
+   if [ "$SNMP_VER" = v3 ]; then
+    out=$(SNMPCONFPATH="$SNMPDIR" SNMP_PERSISTENT_DIR="$SNMPDIR" snmpget -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.5.0 2>/tmp/molnew-snmp-err.$$)
+   else
+    out=$(snmpget -v2c -c "$COMM" -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.5.0 2>/tmp/molnew-snmp-err.$$)
+   fi
+   if [ $? -eq 0 ]; then snmp=yes; sys=$(printf %s "$out"|sed -n 1p|tr -d '"\t'); host=$(printf %s "$out"|sed -n 2p|tr -d '"\t');
+   else serr=$(head -1 /tmp/molnew-snmp-err.$$ 2>/dev/null|tr -d '\t'); fi
+   rm -f /tmp/molnew-snmp-err.$$
+  else serr="snmpget not installed on jump host"; fi
+ fi
+ printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ip" "$icmp" "$ms" "$ssh" "$banner" "$snmp" "$sys" "$host" "$serr"
+done
+[ -n "$SNMPDIR" ] && rm -rf "$SNMPDIR"
+"#;
+
+fn shell_quote(v: &str) -> String { format!("'{}'", v.replace('\'', "'\\''")) }
+
+fn probe_jump(ips: &[Ipv4Addr], payload: &Payload, job: &Arc<Job>) -> Result<(), String> {
+    let tsec = ((payload.timeout_ms as f64) / 1000.0).round().max(1.0) as u64;
+    let sn = &payload.snmp;
+    let comm = if sn.community.is_empty() { &payload.community } else { &sn.community };
+    let env = format!("P_ICMP={} P_SSH={} P_SNMP={} TSEC={} COMM={} SNMP_VER={} V3_USER={} V3_LEVEL={} V3_AUTH_PROTO={} V3_AUTH_PASS={} V3_PRIV_PROTO={} V3_PRIV_PASS={}",
+        payload.probes.icmp as u8, payload.probes.ssh as u8, payload.probes.snmp as u8, tsec,
+        shell_quote(comm), shell_quote(&sn.version), shell_quote(sn.user.trim()),
+        shell_quote(&sn.level), shell_quote(&sn.auth_proto), shell_quote(&sn.auth_pass),
+        shell_quote(&sn.priv_proto), shell_quote(&sn.priv_pass));
+    for chunk in ips.chunks(32) {
+        if job.cancel.load(Ordering::SeqCst) { break; }
+        let list: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+        let remote = format!("bash -s -- {} <<'EOS'\n{}\n{}\nEOS", list.join(" "), env, REMOTE);
+        let timeout = Duration::from_secs((60).max(chunk.len() as u64 * (tsec * 3 + 2)));
+        let (ok, stdout, stderr) = ssh_cmd(&payload.jump, &remote, timeout)?;
+        if !ok && stdout.is_empty() {
+            let tail: String = stderr.chars().rev().take(500).collect::<String>().chars().rev().collect();
+            return Err(format!("Jump SSH failed: {}", if tail.trim().is_empty() { "unknown".into() } else { tail }));
+        }
+        for line in stdout.lines() {
+            let mut f: Vec<&str> = line.split('\t').collect();
+            f.resize(9, "");
+            let mut d = Device { ip: f[0].into(), via: format!("jump {}", payload.jump.ip), ..Default::default() };
+            if payload.probes.icmp { d.icmp = Some(f[1] == "yes"); }
+            d.icmp_ms = f[2].parse().ok();
+            if payload.probes.ssh { d.ssh = Some(f[3] == "yes"); }
+            d.ssh_banner = f[4].into();
+            if payload.probes.snmp { d.snmp = Some(f[5] == "yes"); }
+            d.snmp_sysdescr = f[6].into();
+            d.hostname = f[7].into();
+            d.snmp_version = payload.snmp.version.clone();
+            d.errors.insert("snmp".into(), f[8].into());
+            job.devices.lock().unwrap().push(d);
+            job.done.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    Ok(())
+}
+
+fn run_job(job: Arc<Job>, payload: Payload, targets_list: Vec<(Ipv4Addr, Vec<String>)>) {
+    let ips: Vec<Ipv4Addr> = targets_list.iter().map(|t| t.0).collect();
+    let found: HashMap<String, Vec<String>> = targets_list.iter().map(|t| (t.0.to_string(), t.1.clone())).collect();
+    let result = if payload.mode == "jump" {
+        probe_jump(&ips, &payload, &job)
+    } else {
+        let t = Duration::from_millis(payload.timeout_ms.max(1));
+        // 64-way concurrency via chunked scoped threads
+        for chunk in ips.chunks(64) {
+            if job.cancel.load(Ordering::SeqCst) { break; }
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk.iter().map(|&ip| {
+                    let p = &payload.probes; let c = &payload.community; let sn = &payload.snmp;
+                    s.spawn(move || probe_direct(ip, p, t, c, sn))
+                }).collect();
+                for h in handles {
+                    if let Ok(d) = h.join() {
+                        job.devices.lock().unwrap().push(d);
+                        job.done.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+        Ok(())
+    };
+    for d in job.devices.lock().unwrap().iter_mut() {
+        d.found_in_sources = found.get(&d.ip).cloned().unwrap_or_default();
+        d.found_in = d.found_in_sources.join(", ");
+    }
+    job.devices.lock().unwrap().sort_by_key(|d| d.ip.parse::<Ipv4Addr>().unwrap_or(Ipv4Addr::UNSPECIFIED));
+    match result {
+        Ok(()) => *job.status.lock().unwrap() =
+            if job.cancel.load(Ordering::SeqCst) { "cancelled".into() } else { "done".into() },
+        Err(e) => { *job.error.lock().unwrap() = e; *job.status.lock().unwrap() = "error".into(); }
+    }
+}
+
+fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
+    let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Error" };
+    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+fn respond_json(stream: &mut TcpStream, code: u16, v: &Value) {
+    respond(stream, code, "application/json", v.to_string().as_bytes());
+}
+
+fn handle(mut stream: TcpStream, jobs: Jobs) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    // read headers, then body per Content-Length
+    let mut header_end = None;
+    while header_end.is_none() {
+        match stream.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => { buf.extend_from_slice(&tmp[..n]);
+                header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4); }
+            Err(_) => return,
+        }
+        if buf.len() > 1_000_000 { return; }
+    }
+    let header_end = header_end.unwrap();
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut parts = head.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+    let content_len: usize = head.lines()
+        .find(|l| l.to_lowercase().starts_with("content-length:"))
+        .and_then(|l| l.split(':').nth(1)).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    while buf.len() - header_end < content_len {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    let body: Value = serde_json::from_slice(&buf[header_end..]).unwrap_or_else(|_| json!({}));
+
+    if method == "GET" {
+        if path == "/health" { return respond_json(&mut stream, 200, &json!({"ok": true})); }
+        if let Some(id) = path.strip_prefix("/api/scan/") {
+            let job = jobs.lock().unwrap().get(id).cloned();
+            return match job {
+                Some(j) => {
+                    let view = JobView {
+                        job_id: id.into(), status: j.status.lock().unwrap().clone(),
+                        total: j.total, done: j.done.load(Ordering::SeqCst),
+                        devices: j.devices.lock().unwrap().clone(),
+                        error: j.error.lock().unwrap().clone(),
+                        cancel: j.cancel.load(Ordering::SeqCst),
+                    };
+                    respond_json(&mut stream, 200, &serde_json::to_value(view).unwrap())
+                }
+                None => respond_json(&mut stream, 404, &json!({"error": "not found"})),
+            };
+        }
+        return respond_json(&mut stream, 200, &json!({"service":"discovery","ok":true}));
+    }
+    if method == "POST" {
+        let result: Result<Value, String> = (|| {
+            if path == "/api/jump/test" {
+                let payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                let (ok, stdout, stderr) = ssh_cmd(&payload.jump,
+                    "echo molecule-new-jump-ok; command -v ping; command -v snmpget || echo no-snmpget",
+                    Duration::from_secs(20))?;
+                if !ok { return Err(format!("Jump SSH failed: {}", stderr.trim())); }
+                let msg = if stdout.contains("no-snmpget") {
+                    "Jump host reachable. WARNING: snmpget missing on jump, SNMP will error."
+                } else { "Jump host reachable. snmpget available." };
+                return Ok(json!({"ok": true, "message": msg}));
+            }
+            if path == "/api/scan" {
+                let payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+                let ips = payload_targets(&payload)?;
+                if !payload.probes.icmp && !payload.probes.ssh && !payload.probes.snmp {
+                    return Err("Select at least one probe".into());
+                }
+                if payload.probes.snmp { validate_snmp(&payload.snmp)?; }
+                let jid = format!("{:x}", std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+                let job = Arc::new(Job {
+                    status: Mutex::new("running".into()), total: ips.len(),
+                    done: AtomicUsize::new(0), devices: Mutex::new(Vec::new()),
+                    error: Mutex::new(String::new()), cancel: AtomicBool::new(false),
+                });
+                jobs.lock().unwrap().insert(jid.clone(), job.clone());
+                let total = ips.len();
+                std::thread::spawn(move || run_job(job, payload, ips));
+                return Ok(json!({"job_id": jid, "total": total}));
+            }
+            if path.starts_with("/api/scan/") && path.ends_with("/cancel") {
+                let id = path.split('/').nth(3).unwrap_or("");
+                if let Some(j) = jobs.lock().unwrap().get(id) { j.cancel.store(true, Ordering::SeqCst); }
+                return Ok(json!({"ok": true}));
+            }
+            Err("not found".into())
+        })();
+        return match result {
+            Ok(v) => respond_json(&mut stream, 200, &v),
+            Err(e) => {
+                let code = if e == "not found" { 404 } else { 400 };
+                respond_json(&mut stream, code, &json!({"error": e}))
+            }
+        };
+    }
+    respond_json(&mut stream, 404, &json!({"error": "not found"}));
+}
+
+fn main() {
+    let jobs: Jobs = Arc::new(Mutex::new(HashMap::new()));
+    let port: u16 = std::env::var("PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8081);
+    let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind discovery");
+    println!("molecule-new discovery on 0.0.0.0:{port}");
+    for stream in listener.incoming() {
+        if let Ok(s) = stream {
+            let jobs = jobs.clone();
+            std::thread::spawn(move || handle(s, jobs));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn targets_cidr() {
+        assert_eq!(targets("10.20.4.20").unwrap().len(), 1);
+        assert_eq!(targets("10.20.4.0/24").unwrap().len(), 254);
+        assert_eq!(targets("10.20.4.0/30").unwrap().len(), 2);
+        assert_eq!(targets("10.20.4.0/31").unwrap().len(), 2);
+        assert!(targets("10.0.0.0/21").is_err());
+        assert!(targets("bad").is_err());
+    }
+    #[test]
+    fn multi_targets_mixed_subnet_and_ip() {
+        // comma / semicolon / space / newline separated, subnets + single IPs
+        let v = parse_targets("10.0.0.0/30, 10.10.10.0/30;192.168.1.4\n20.0.0.1 192.168.1.4").unwrap();
+        assert_eq!(v.len(), 6);
+        assert_eq!(v[4].0.to_string(), "192.168.1.4");
+        assert_eq!(v[4].1, vec!["192.168.1.4".to_string()]); // exact dup collapsed
+        assert!(parse_targets("").is_err());
+        assert!(parse_targets("  , ; ").is_err());
+    }
+    #[test]
+    fn multi_targets_dedupe_overlap_sources() {
+        // 10.0.0.1 and .2 are in the /30 and also listed singly: found once,
+        // both sources recorded.
+        let v = parse_targets("10.0.0.0/30, 10.0.0.1, 10.0.0.0/30").unwrap();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].1, vec!["10.0.0.0/30".to_string(), "10.0.0.1".to_string()]);
+        assert_eq!(v[1].1, vec!["10.0.0.0/30".to_string()]);
+    }
+    #[test]
+    fn multi_targets_invalid_names_target() {
+        let e = parse_targets("10.0.0.0/24, bogus, 192.168.1.4").unwrap_err();
+        assert!(e.contains("bogus"), "{e}");
+        let e = parse_targets("10.0.0.0/21").unwrap_err();
+        assert!(e.contains("10.0.0.0/21") && e.contains("/22"), "{e}");
+        let e = parse_targets("999.1.1.1").unwrap_err();
+        assert!(e.contains("999.1.1.1"), "{e}");
+    }
+    #[test]
+    fn multi_targets_cap() {
+        // five distinct /22s = 5110 deduped addresses > 4096 cap
+        let e = parse_targets("10.0.0.0/22,10.0.4.0/22,10.0.8.0/22,10.0.12.0/22,10.0.16.0/22")
+            .unwrap_err();
+        assert!(e.contains("4096"), "{e}");
+        // four /22s fit under the cap
+        assert_eq!(parse_targets("10.0.0.0/22,10.0.4.0/22,10.0.8.0/22,10.0.12.0/22")
+            .unwrap().len(), 4088);
+    }
+    #[test]
+    fn payload_targets_string_array_and_cidr_compat() {
+        let p: Payload = serde_json::from_value(json!({"targets": "10.0.0.0/30, 192.168.1.4"})).unwrap();
+        assert_eq!(payload_targets(&p).unwrap().len(), 3);
+        let p: Payload = serde_json::from_value(json!({"targets": ["10.0.0.0/30", "192.168.1.4, 20.0.0.1"]})).unwrap();
+        assert_eq!(payload_targets(&p).unwrap().len(), 4);
+        // old single-CIDR clients keep working
+        let p: Payload = serde_json::from_value(json!({"cidr": "10.20.4.0/24"})).unwrap();
+        assert_eq!(payload_targets(&p).unwrap().len(), 254);
+        // same value in both fields (old UI) is not double-counted
+        let p: Payload = serde_json::from_value(json!({"targets": "10.0.0.1", "cidr": "10.0.0.1"})).unwrap();
+        let v = payload_targets(&p).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].1.len(), 1);
+    }
+    #[test]
+    fn snmp_packet_shape() {
+        // unreachable localhost port: error path, no panic
+        let (ok, ..) = snmp_probe(Ipv4Addr::LOCALHOST, Duration::from_millis(200), "public");
+        assert!(!ok);
+    }
+    fn v3(level: &str) -> Snmp {
+        Snmp { version: "v3".into(), user: "netops".into(), level: level.into(),
+            auth_proto: "SHA256".into(), auth_pass: "authpass123".into(),
+            priv_proto: "AES".into(), priv_pass: "privpass123".into(), ..Default::default() }
+    }
+    #[test]
+    fn snmp_v3_validation() {
+        assert!(validate_snmp(&Snmp::default()).is_ok()); // v2c
+        assert!(validate_snmp(&v3("noAuthNoPriv")).is_ok());
+        assert!(validate_snmp(&v3("authNoPriv")).is_ok());
+        assert!(validate_snmp(&v3("authPriv")).is_ok());
+        let mut s = v3("authPriv"); s.user = "".into();
+        assert!(validate_snmp(&s).unwrap_err().contains("username"));
+        let mut s = v3("authPriv"); s.auth_pass = "short".into();
+        assert!(validate_snmp(&s).is_err());
+        let mut s = v3("authPriv"); s.priv_pass = "has space123".into();
+        assert!(validate_snmp(&s).is_err());
+        let mut s = v3("authPriv"); s.auth_proto = "SHA999".into();
+        assert!(validate_snmp(&s).is_err());
+        let s = v3("bogus");
+        assert!(validate_snmp(&s).is_err());
+    }
+    #[test]
+    fn snmp_v3_config_levels() {
+        let c = snmp_v3_config(&v3("authPriv"));
+        assert!(c.contains("defVersion 3") && c.contains("defSecurityName netops"));
+        assert!(c.contains("defAuthType SHA256") && c.contains("defPrivType AES"));
+        let c = snmp_v3_config(&v3("noAuthNoPriv"));
+        assert!(!c.contains("Passphrase"));
+        let c = snmp_v3_config(&v3("authNoPriv"));
+        assert!(c.contains("defAuthPassphrase") && !c.contains("defPriv"));
+    }
+    #[test]
+    fn snmp_v3_unreachable_honest_error() {
+        let (ok, _, _, e) = snmp_v3_probe(Ipv4Addr::LOCALHOST, Duration::from_millis(300), &v3("authPriv"));
+        assert!(!ok);
+        assert!(!e.is_empty());
+        assert!(!e.contains("authpass123") && !e.contains("privpass123"));
+    }
+    #[test]
+    fn shell_quote_escapes() {
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote("plain"), "'plain'");
+    }
+    #[test]
+    fn ssh_closed_port() {
+        let (ok, ..) = ssh_probe(Ipv4Addr::new(127, 0, 0, 2), Duration::from_millis(300));
+        assert!(!ok);
+    }
+}

@@ -1,0 +1,13 @@
+FROM rust:1-slim AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY static ./static
+RUN cargo build --release --bin discovery
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping openssh-client sshpass snmp && rm -rf /var/lib/apt/lists/* && useradd -r -u 10001 app
+COPY --from=build /src/target/release/discovery /usr/local/bin/discovery
+USER app
+ENV PORT=8081
+EXPOSE 8081
+CMD ["discovery"]

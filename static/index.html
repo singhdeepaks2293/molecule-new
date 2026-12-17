@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:,">
+<title>Molecule New</title>
+<style>
+:root{
+  --bg:#eff0f1; --surface:#fcfcfc; --muted-bg:#e3e5e7; --border:#c4c9cd;
+  --text:#232627; --muted:#5b6064; --accent:#1a6ea8; --highlight:#3daee9;
+  --highlight-soft:#dcf0fb; --ok:#1e7c45; --ok-bg:#e3f4ea;
+  --warn:#9a4c00; --warn-bg:#fdeedd; --bad:#b8323f; --bad-bg:#fbe7e9;
+  --grey-bg:#eceff1; --shadow:0 1px 2px rgba(35,38,39,.08),0 0 0 1px rgba(35,38,39,.04);
+  --sans:"Noto Sans","Noto Sans UI",Cantarell,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"Hack","Noto Sans Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#2a2e32; --surface:#1b1e20; --muted-bg:#31363b; --border:#4d5359;
+    --text:#fcfcfc; --muted:#a4abb2; --accent:#4fb3f0; --highlight:#3daee9;
+    --highlight-soft:#1c3a4c; --ok:#4cc77f; --ok-bg:#163222;
+    --warn:#f6a34b; --warn-bg:#3a2711; --bad:#f07580; --bad-bg:#3d1a1e;
+    --grey-bg:#31363b; --shadow:0 1px 3px rgba(0,0,0,.45),0 0 0 1px rgba(0,0,0,.25);
+  }
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14px;line-height:1.5;
+  padding-bottom:max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px))}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--highlight);outline-offset:1px}
+.mono{font-family:var(--mono);font-size:13px}
+
+/* layout: quiet sidebar + one view, like VireoNet */
+.app{display:grid;grid-template-columns:168px 1fr;min-height:100vh}
+nav{border-right:1px solid var(--border);padding:14px 8px;background:var(--bg)}
+nav .brand{font-weight:600;padding:2px 10px 12px;font-size:14px}
+nav .brand span{color:var(--muted);font-weight:400}
+nav a{display:block;padding:7px 10px;border-radius:3px;color:var(--text);text-decoration:none;min-height:36px}
+nav a:hover{background:var(--muted-bg)}
+nav a.active{background:var(--highlight-soft);font-weight:600}
+main{padding:18px 20px 40px;max-width:1060px;width:100%;margin:0 auto;min-width:0}
+h1{font-size:20px;font-weight:600;margin:0}
+.sub{color:var(--muted);margin:2px 0 16px}
+.frame{background:var(--surface);border-radius:6px;box-shadow:var(--shadow);padding:16px;margin-bottom:14px}
+.frame h2{font-size:14px;font-weight:600;margin:0 0 12px}
+.frame h2 .step{color:var(--muted);font-weight:400}
+
+/* mode choice */
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mode{border:1px solid var(--border);border-radius:6px;padding:12px;text-align:left;background:var(--surface);min-height:36px;width:100%}
+.mode:hover{border-color:var(--highlight)}
+.mode[aria-checked="true"]{border-color:var(--highlight);background:var(--highlight-soft);box-shadow:inset 0 0 0 1px var(--highlight)}
+.mode b{display:block;font-size:14px}
+.mode span{color:var(--muted);font-size:13px}
+.path{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px;color:var(--muted);font-size:13px}
+.node{border:1px solid var(--border);border-radius:3px;padding:3px 9px;background:var(--surface);color:var(--text);font-family:var(--mono);font-size:12.5px}
+.arrow{color:var(--muted)}
+
+/* forms */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-top:14px}
+label{display:block;font-size:13px;font-weight:600;margin-bottom:4px}
+label small{font-weight:400;color:var(--muted)}
+input[type=text],input[type=number],input[type=password],select,textarea{
+  width:100%;background:var(--surface);border:1px solid var(--border);border-radius:3px;
+  padding:7px 9px;min-height:36px}
+input:hover,select:hover,textarea:hover{border-color:var(--highlight)}
+input:focus,select:focus,textarea:focus{border-color:var(--highlight);box-shadow:0 0 0 2px var(--highlight-soft);outline:none}
+input.invalid{border-color:var(--bad)}
+.err{color:var(--bad);font-size:13px;margin-top:4px;display:none}
+.err.show{display:block}
+.hidden{display:none!important}
+.note{color:var(--muted);font-size:13px;margin-top:10px}
+.note b{color:var(--text);font-weight:600}
+.tchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.tchip{border:1px solid var(--border);background:var(--grey-bg);border-radius:999px;padding:2px 10px;font-family:var(--mono);font-size:12.5px}
+.tchip.bad{background:var(--bad-bg);color:var(--bad);border-color:var(--bad)}
+.tchip.dup{background:var(--warn-bg);color:var(--warn);border-color:var(--warn)}
+.linkbtn{border:0;background:none;color:var(--accent);padding:2px 0;font-weight:600;min-height:36px}
+
+/* probes */
+.probes{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.probe{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:3px;
+  padding:8px 12px;min-height:40px;cursor:pointer;font-weight:600;font-size:13px;margin:0}
+.probe small{font-weight:400;color:var(--muted)}
+.probe input{width:17px;height:17px;accent-color:var(--highlight);margin:0}
+.probe:has(input:checked){border-color:var(--highlight);background:var(--highlight-soft)}
+
+/* buttons */
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}
+.btn{border:1px solid var(--border);background:var(--surface);border-radius:3px;padding:7px 16px;min-height:38px;font-weight:600}
+.btn:hover{border-color:var(--highlight)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+@media (prefers-color-scheme:dark){.btn.primary{color:#0d1b24}}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.status{color:var(--muted);font-size:13px}
+.status.ok{color:var(--ok)} .status.bad{color:var(--bad)}
+
+/* progress + log */
+.bar{height:6px;background:var(--muted-bg);border-radius:3px;overflow:hidden;margin-top:14px;display:none}
+.bar.show{display:block}
+.bar i{display:block;height:100%;width:0;background:var(--highlight);transition:width .25s}
+.log{display:none;margin-top:12px;background:var(--bg);border:1px solid var(--border);border-radius:3px;
+  padding:10px 12px;font-family:var(--mono);font-size:12.5px;line-height:1.7;max-height:150px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.log.show{display:block}
+.log .dim{color:var(--muted)} .log .g{color:var(--ok)} .log .r{color:var(--bad)}
+
+/* summary */
+.summary{display:flex;gap:0;flex-wrap:wrap;border:1px solid var(--border);border-radius:6px;overflow:hidden;margin-bottom:14px;background:var(--surface);box-shadow:var(--shadow)}
+.summary div{flex:1 1 120px;padding:10px 14px;border-right:1px solid var(--border)}
+.summary div:last-child{border-right:0}
+.summary b{display:block;font-size:20px;font-weight:600;line-height:1.2}
+.summary span{color:var(--muted);font-size:12.5px}
+
+/* filters */
+.filters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.chip{border:1px solid var(--border);background:var(--surface);border-radius:999px;padding:5px 13px;min-height:36px;font-size:13px}
+.chip[aria-pressed="true"]{background:var(--highlight-soft);border-color:var(--highlight);font-weight:600}
+
+/* table */
+.tablewrap{background:var(--surface);border-radius:6px;box-shadow:var(--shadow);overflow:hidden}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid var(--border);text-align:left;padding:8px 10px;vertical-align:middle}
+thead th{background:var(--muted-bg);font-size:12.5px;font-weight:600;color:var(--muted);white-space:nowrap}
+tbody tr.dev{cursor:pointer}
+tbody tr.dev:hover{background:var(--highlight-soft)}
+tbody tr:last-child td{border-bottom:0}
+td.sel{width:38px}
+td.sel input{width:17px;height:17px;accent-color:var(--highlight);margin:0;vertical-align:middle}
+.host{font-weight:600}
+.host small{display:block;font-weight:400;color:var(--muted);font-size:12.5px}
+.pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:2px 10px;font-size:12.5px;font-weight:600;white-space:nowrap}
+.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.pill.ok{background:var(--ok-bg);color:var(--ok)}
+.pill.no{background:var(--grey-bg);color:var(--muted)}
+.pill.no::before{background:transparent;border:1.5px solid currentColor;width:5px;height:5px}
+.pill.wait{background:var(--warn-bg);color:var(--warn)}
+.pill.skip{background:transparent;color:var(--muted);font-weight:400}
+.pill.skip::before{display:none}
+.verdict{font-size:13px;font-weight:600;white-space:nowrap}
+.verdict.ready{color:var(--ok)} .verdict.partial{color:var(--warn)} .verdict.dead{color:var(--muted);font-weight:400}
+.detail td{background:var(--bg);font-size:13px;padding:12px 14px}
+.detail dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px 22px;margin:0}
+.detail dt{color:var(--muted);font-size:12px;font-weight:600}
+.detail dd{margin:0;font-family:var(--mono);font-size:12.5px;word-break:break-word}
+.empty{padding:34px 18px;text-align:center;color:var(--muted)}
+.empty b{display:block;color:var(--text);font-size:15px;margin-bottom:4px}
+
+/* import bar + done */
+.importbar{display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin-top:14px}
+.importbar .grow{flex:1 1 200px}
+.done{border:1px solid var(--ok);background:var(--ok-bg);border-radius:6px;padding:14px 16px;margin-top:14px;display:none}
+.done.show{display:block}
+.done b{color:var(--ok)}
+.done ul{margin:6px 0 0;padding-left:18px}
+.foot{color:var(--muted);font-size:12.5px;margin-top:16px}
+
+@media (max-width:720px){
+  .app{grid-template-columns:1fr}
+  nav{display:flex;flex-wrap:wrap;gap:2px;border-right:0;border-bottom:1px solid var(--border);padding:10px}
+  nav .brand{width:100%;padding-bottom:6px}
+  nav a{padding:7px 9px}
+  main{padding:14px 12px 36px}
+  .modes{grid-template-columns:1fr}
+  /* table -> stacked rows, no sideways scroll */
+  thead{display:none}
+  table,tbody,tr,td{display:block;width:100%}
+  tbody tr.dev{padding:10px 12px;border-bottom:1px solid var(--border);position:relative}
+  tbody tr.dev td{border:0;padding:2px 0 2px 34px}
+  tbody tr.dev td.sel{position:absolute;left:10px;top:12px;width:auto;padding:0}
+  td[data-l]::before{content:attr(data-l);display:inline-block;width:58px;color:var(--muted);font-size:12px;font-weight:600}
+  .detail td{padding:12px}
+  .summary div{flex-basis:44%}
+}
+@media (prefers-reduced-motion:reduce){.bar i{transition:none}}
+</style>
+</head>
+<body>
+<div class="app">
+  <nav aria-label="molecule-new">
+    <div class="brand">molecule-new</div>
+    <a href="#" id="navDevices">Devices</a>
+    <a href="#" id="navDiscovery" class="active" aria-current="page">Discovery</a>
+  </nav>
+
+  <main>
+   <section id="viewDevices" class="hidden">
+    <h1>Devices</h1>
+    <p class="sub">Imported devices. Import from Discovery to add more.</p>
+    <div class="tablewrap"><div class="empty" id="devEmpty"><b>No devices yet</b>Run Discovery and import selected devices.</div>
+    <table id="devTbl" class="hidden"><thead><tr><th>Device</th><th>ICMP</th><th>SSH</th><th>SNMP</th><th>Found in</th><th>Via</th><th></th></tr></thead><tbody id="devBody"></tbody></table></div>
+   </section>
+   <section id="viewDiscovery">
+    <h1>Discovery</h1>
+    <p class="sub">Find devices on a subnet. Ping is often disabled, so every device is checked on ICMP, SSH and SNMP separately — no reply to ping does not mean the device is down.</p>
+
+    <!-- 1 · how -->
+    <section class="frame" aria-labelledby="h-how">
+      <h2 id="h-how"><span class="step">1 ·</span> How to reach the subnet</h2>
+      <div class="modes" role="radiogroup" aria-label="Discovery path">
+        <button type="button" class="mode" id="modeDirect" role="radio" aria-checked="true">
+          <b>Direct</b>
+          <span>Molecule probes devices itself, from the Docker host.</span>
+        </button>
+        <button type="button" class="mode" id="modeJump" role="radio" aria-checked="false">
+          <b>Via jump host</b>
+          <span>Molecule SSHes to a jump host first; probes run from there.</span>
+        </button>
+      </div>
+
+      <div class="path" aria-label="Probe path">
+        <span class="node">molecule-new</span>
+        <span class="arrow" id="pathJump" hidden>→ <span class="node" id="pathJumpIp">jump host</span> →</span>
+        <span class="arrow" id="pathDirect">→</span>
+        <span class="node" id="pathTarget">10.20.4.0/24</span>
+      </div>
+
+      <div id="jumpFields" class="hidden">
+        <div class="grid">
+          <div>
+            <label for="jumpIp">Jump host IP</label>
+            <input type="text" id="jumpIp" class="mono" placeholder="10.20.2.4" inputmode="decimal" autocomplete="off">
+            <div class="err" id="jumpIpErr">Enter a valid IPv4 address, e.g. 10.20.2.4</div>
+          </div>
+          <div>
+            <label for="jumpPort">SSH port</label>
+            <input type="number" id="jumpPort" value="22" min="1" max="65535">
+          </div>
+          <div>
+            <label for="jumpUser">Username</label>
+            <input type="text" id="jumpUser" placeholder="netdevopsroot" autocomplete="off">
+          </div>
+          <div>
+            <label for="jumpAuth">Credential</label>
+            <select id="jumpAuth"><option value="password">Password</option><option value="key">Private key</option></select>
+          </div>
+        </div>
+        <div class="grid"><div><label for="jumpSecret">Password / private key</label><input type="password" id="jumpSecret" autocomplete="off" placeholder="never stored"></div></div>
+        <div class="row">
+          <button type="button" class="btn" id="testJump">Test jump host</button>
+          <span class="status" id="jumpStatus" role="status"></span>
+        </div>
+        <p class="note">Use a jump host when Molecule cannot reach the subnet directly — for example when Docker egress to the device network is blocked, but a host on that network can reach it.</p>
+      </div>
+    </section>
+
+    <!-- 2 · what -->
+    <section class="frame" aria-labelledby="h-what">
+      <h2 id="h-what"><span class="step">2 ·</span> What to scan</h2>
+      <div class="grid" style="margin-top:0">
+        <div>
+          <label for="targets">Subnets / single IPs <small>(comma, semicolon, space or line separated — mix freely)</small></label>
+          <textarea id="targets" class="mono" rows="3" autocomplete="off" spellcheck="false" placeholder="10.0.0.0/24, 10.10.10.0/24,192.168.1.4,20.0.0.1">10.20.4.0/24</textarea>
+          <div class="note" id="parsed" style="margin-top:4px" role="status"></div>
+          <div class="tchips" id="targetChips"></div>
+          <div class="note">Max 4096 addresses per scan (duplicates merged, each subnet max /22).
+            <button type="button" class="linkbtn" id="tryExample">Try example</button>
+            <span class="mono">10.0.0.0/24, 10.10.10.0/24,192.168.1.4,20.0.0.1</span></div>
+        </div>
+        <div>
+          <label for="snmpVersion">SNMP version</label>
+          <select id="snmpVersion"><option value="v2c">v2c</option><option value="v3">v3</option></select>
+        </div>
+        <div id="communityField">
+          <label for="community">SNMP community <small>(v2c)</small></label>
+          <input type="text" id="community" class="mono" value="public" autocomplete="off">
+        </div>
+        <div>
+          <label for="timeout">Timeout per probe</label>
+          <select id="timeout">
+            <option value="500">0.5 s — fast, LAN</option>
+            <option value="1000" selected>1 s — normal</option>
+            <option value="3000">3 s — slow / WAN</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="snmpV3" class="hidden">
+        <div class="grid">
+          <div><label for="v3User">SNMPv3 username</label><input type="text" id="v3User" class="mono" autocomplete="off" placeholder="netops"></div>
+          <div><label for="v3Level">Security level</label>
+            <select id="v3Level"><option value="noAuthNoPriv">noAuthNoPriv</option><option value="authNoPriv">authNoPriv</option><option value="authPriv" selected>authPriv</option></select></div>
+          <div id="v3AuthProtoField"><label for="v3AuthProto">Auth protocol</label>
+            <select id="v3AuthProto"><option>MD5</option><option selected>SHA</option><option>SHA224</option><option>SHA256</option><option>SHA384</option><option>SHA512</option></select></div>
+          <div id="v3AuthPassField"><label for="v3AuthPass">Auth passphrase</label><input type="password" id="v3AuthPass" autocomplete="off" placeholder="never stored, min 8"></div>
+          <div id="v3PrivProtoField"><label for="v3PrivProto">Priv protocol</label>
+            <select id="v3PrivProto"><option>DES</option><option selected>AES</option><option>AES192</option><option>AES256</option></select></div>
+          <div id="v3PrivPassField"><label for="v3PrivPass">Priv passphrase</label><input type="password" id="v3PrivPass" autocomplete="off" placeholder="never stored, min 8"></div>
+        </div>
+        <p class="note">SNMPv3 runs via <span class="mono">snmpget</span> (included in Docker image; jump host needs it installed). Passphrases are sent per scan, never stored.</p>
+      </div>
+
+      <div class="probes" role="group" aria-label="Probes to run on every device">
+        <label class="probe"><input type="checkbox" id="pIcmp" checked> ICMP <small>ping</small></label>
+        <label class="probe"><input type="checkbox" id="pSsh" checked> SSH <small>tcp/22</small></label>
+        <label class="probe"><input type="checkbox" id="pSnmp" checked> SNMP <small>udp/161</small></label>
+      </div>
+      <p class="note"><b>ICMP is never used to decide if a device exists.</b> All three probes run on every address; a device with ping disabled still shows up as SSH / SNMP reachable.</p>
+
+      <div class="row">
+        <button type="button" class="btn primary" id="scanBtn">Start discovery</button>
+        <button type="button" class="btn hidden" id="cancelBtn">Cancel</button>
+        <span class="status" id="scanStatus" role="status"></span>
+      </div>
+      <div class="bar" id="bar" role="progressbar" aria-label="Scan progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="barFill"></i></div>
+      <div class="log" id="log" aria-live="polite"></div>
+      <p class="note" style="margin-top:12px"><b>System events</b> <span class="mono">GET /api/events</span> — append-only, for later automation.</p>
+      <div class="log show" id="events" aria-live="polite">No events yet.</div>
+    </section>
+
+    <!-- 3 · results -->
+    <section aria-labelledby="h-res">
+      <h2 id="h-res" style="font-size:14px;margin:0 0 12px"><span style="color:var(--muted)">3 ·</span> Devices found</h2>
+
+      <div class="summary hidden" id="summary">
+        <div><b id="sFound">0</b><span>devices found</span></div>
+        <div><b id="sSsh">0</b><span>SSH reachable</span></div>
+        <div><b id="sSnmp">0</b><span>SNMP reachable</span></div>
+        <div><b id="sPingOff">0</b><span>ping off, still alive</span></div>
+      </div>
+
+      <div class="filters hidden" id="filters" role="group" aria-label="Filter devices">
+        <button type="button" class="chip" data-f="all" aria-pressed="true">All</button>
+        <button type="button" class="chip" data-f="ready" aria-pressed="false">Ready to import (SSH)</button>
+        <button type="button" class="chip" data-f="pingoff" aria-pressed="false">Ping off, still alive</button>
+        <button type="button" class="chip" data-f="dead" aria-pressed="false">No response</button>
+      </div>
+
+      <div class="tablewrap">
+        <div class="empty" id="empty">
+          <b>No scan yet</b>
+          Choose Direct or Via jump host, then Start discovery.<br>
+          Each device will show ICMP, SSH and SNMP reachability separately.
+        </div>
+        <table id="tbl" class="hidden">
+          <thead><tr>
+            <th><span class="sr" style="position:absolute;left:-9999px">Select</span></th>
+            <th>Device</th><th>Found in</th><th>ICMP</th><th>SSH</th><th>SNMP</th><th>Verdict</th>
+          </tr></thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+
+      <div class="importbar hidden" id="importBar">
+        <div class="grow">
+          <label for="cred">Device credential <small>(for imported devices)</small></label>
+          <select id="cred"><option>None — add later</option></select>
+        </div>
+        <button type="button" class="btn" id="selectReady">Select all SSH-reachable</button>
+        <button type="button" class="btn primary" id="importBtn" disabled>Import selected (0)</button>
+      </div>
+      <div class="done" id="done" role="status"></div>
+      <p class="foot">Real probes from this container (Direct) or from the jump host. Import saves selected devices into Devices.</p>
+    </section>
+   </section>
+  </main>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);let mode='direct',devices=[],filter='all',expanded=null,job=null,poll=null;
+function setMode(m){mode=m;$('modeDirect').setAttribute('aria-checked',m==='direct');$('modeJump').setAttribute('aria-checked',m==='jump');$('jumpFields').classList.toggle('hidden',m!=='jump');$('pathJump').hidden=m!=='jump';$('pathDirect').hidden=m==='jump'}
+$('modeDirect').onclick=()=>setMode('direct');$('modeJump').onclick=()=>setMode('jump');
+$('jumpIp').oninput=e=>$('pathJumpIp').textContent=e.target.value||'jump host';
+const MAX_ADDR=4096;
+function targetAddrs(tok){const m=tok.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)(?:\/(\d+))?$/);if(!m)return null;
+ const oct=m.slice(1,5).map(Number);if(oct.some(o=>o>255))return null;
+ const prefix=m[5]===undefined?32:+m[5];if(prefix<22||prefix>32)return null;
+ const ip=((oct[0]<<24)>>>0)+(oct[1]<<16)+(oct[2]<<8)+oct[3];
+ const mask=prefix===0?0:(0xffffffff<<(32-prefix))>>>0,net=(ip&mask)>>>0,count=2**(32-prefix);
+ const[start,end]=prefix<31?[net+1,net+count-1]:[net,net+count];
+ const out=[];for(let a=start;a<end;a++)out.push(a>>>0);return out}
+function esc(x){return x.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function parsedTargets(){const t=$('targets').value.split(/[,;\s]+/).filter(Boolean);
+ const seenTok=new Set(),seenAddr=new Set();let sub=0,single=0,invalid=0,dup=0,over=false,chips='';
+ for(const tok of t){const addrs=targetAddrs(tok);
+  if(!addrs){invalid++;chips+=`<span class="tchip bad" title="Invalid target">${esc(tok)} ✕ invalid</span>`;continue}
+  tok.includes('/')?sub++:single++;
+  const fresh=addrs.filter(a=>!seenAddr.has(a));
+  const isDup=seenTok.has(tok)||fresh.length===0;seenTok.add(tok);
+  if(isDup)dup++;
+  for(const a of addrs){if(seenAddr.size>=MAX_ADDR&&!seenAddr.has(a)){over=true;break}seenAddr.add(a)}
+  chips+=`<span class="tchip${isDup?' dup':''}" title="${addrs.length} address(es)${isDup?', already covered':''}">${esc(tok)}${isDup?' · duplicate':''}</span>`}
+ $('targetChips').innerHTML=chips;
+ $('parsed').textContent=t.length?`${t.length} target(s) · ${sub} subnet(s) + ${single} single IP(s) · ${seenAddr.size}${over?'+':''} address(es) after dedupe`
+   +(invalid?` · ${invalid} invalid`:'')+(dup?` · ${dup} duplicate`:'')
+   +(over?` · over the ${MAX_ADDR} cap — reduce targets`:''):'Enter at least one subnet or IP';
+ $('parsed').style.color=(invalid||over)?'var(--bad)':'';
+ $('pathTarget').textContent=t[0]||'subnet';if(t.length>1)$('pathTarget').textContent=t[0]+' +'+(t.length-1);
+ return{invalid,over}}
+$('targets').oninput=parsedTargets;parsedTargets();
+$('tryExample').onclick=()=>{$('targets').value='10.0.0.0/24, 10.10.10.0/24,192.168.1.4,20.0.0.1';parsedTargets();$('targets').focus()};
+function payload(){return{mode,targets:$('targets').value.trim(),community:$('community').value,snmp:{version:$('snmpVersion').value,community:$('community').value,user:$('v3User').value.trim(),level:$('v3Level').value,auth_proto:$('v3AuthProto').value,auth_pass:$('v3AuthPass').value,priv_proto:$('v3PrivProto').value,priv_pass:$('v3PrivPass').value},timeout_ms:+$('timeout').value,probes:{icmp:$('pIcmp').checked,ssh:$('pSsh').checked,snmp:$('pSnmp').checked},jump:{ip:$('jumpIp').value.trim(),port:+$('jumpPort').value||22,user:$('jumpUser').value.trim(),auth:$('jumpAuth').value,secret:$('jumpSecret').value}}}
+function syncSnmp(){const v3=$('snmpVersion').value==='v3',lvl=$('v3Level').value;$('snmpV3').classList.toggle('hidden',!v3);$('communityField').classList.toggle('hidden',v3);const auth=v3&&lvl!=='noAuthNoPriv',priv=v3&&lvl==='authPriv';$('v3AuthProtoField').classList.toggle('hidden',!auth);$('v3AuthPassField').classList.toggle('hidden',!auth);$('v3PrivProtoField').classList.toggle('hidden',!priv);$('v3PrivPassField').classList.toggle('hidden',!priv)}
+$('snmpVersion').onchange=syncSnmp;$('v3Level').onchange=syncSnmp;syncSnmp();
+async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d}
+function log(t){const e=$('log');e.classList.add('show');e.textContent+=t+'\n';e.scrollTop=e.scrollHeight}
+$('testJump').onclick=async()=>{const st=$('jumpStatus');st.className='status';st.textContent='Connecting…';try{const d=await api('/api/jump/test',payload());st.className='status ok';st.textContent='✓ '+d.message}catch(e){st.className='status bad';st.textContent=e.message}loadEvents()};
+function pill(v,on){if(!on)return'<span class="pill skip">Not checked</span>';if(v===null||v===undefined)return'<span class="pill wait">Checking…</span>';return v?'<span class="pill ok">Reachable</span>':'<span class="pill no">No reply</span>'}
+function verdict(d){if(d.ssh)return'<span class="verdict ready">Ready to import</span>';if(d.icmp||d.snmp)return'<span class="verdict partial">Alive, no SSH</span>';return'<span class="verdict dead">No response</span>'}
+function render(){const on={icmp:$('pIcmp').checked,ssh:$('pSsh').checked,snmp:$('pSnmp').checked};let h='';
+ devices.forEach((d,i)=>{if(filter==='ready'&&!d.ssh)return;if(filter==='pingoff'&&!(!d.icmp&&(d.ssh||d.snmp)))return;if(filter==='dead'&&(d.icmp||d.ssh||d.snmp))return;
+ h+=`<tr class="dev" data-i="${i}"><td class="sel"><input type="checkbox" data-sel="${i}" ${d.selected?'checked':''} ${d.ssh?'':'disabled'}></td><td><span class="host mono">${d.ip}</span><span class="host"><small>${d.hostname||''}</small></span></td><td data-l="Found in" class="mono">${d.found_in||''}</td><td data-l="ICMP">${pill(d.icmp,on.icmp)}</td><td data-l="SSH">${pill(d.ssh,on.ssh)}</td><td data-l="SNMP">${pill(d.snmp,on.snmp)}</td><td data-l="Verdict">${verdict(d)}</td></tr>`;
+ if(expanded===i)h+=`<tr class="detail"><td colspan="7"><dl><div><dt>ICMP</dt><dd>${d.icmp_ms!=null?d.icmp_ms+' ms':(d.errors?.icmp||'no reply')}</dd></div><div><dt>SSH banner</dt><dd>${d.ssh_banner||d.errors?.ssh||'—'}</dd></div><div><dt>SNMP ${d.snmp_version||''} sysDescr</dt><dd>${d.snmp_sysdescr||d.errors?.snmp||'—'}</dd></div><div><dt>Found in</dt><dd>${(d.found_in_sources||[]).join(', ')||d.found_in||'—'}</dd></div><div><dt>Probed via</dt><dd>${d.via}</dd></div></dl></td></tr>`});
+ $('tbody').innerHTML=h||'<tr><td colspan="7"><div class="empty">No devices match.</div></td></tr>';
+ $('sFound').textContent=devices.filter(d=>d.icmp||d.ssh||d.snmp).length;$('sSsh').textContent=devices.filter(d=>d.ssh).length;$('sSnmp').textContent=devices.filter(d=>d.snmp).length;$('sPingOff').textContent=devices.filter(d=>!d.icmp&&(d.ssh||d.snmp)).length;
+ const n=devices.filter(d=>d.selected).length;$('importBtn').disabled=!n;$('importBtn').textContent=`Import selected (${n})`}
+$('tbody').onclick=e=>{const cb=e.target.closest('[data-sel]');if(cb){devices[+cb.dataset.sel].selected=cb.checked;render();return}const tr=e.target.closest('tr.dev');if(tr){const i=+tr.dataset.i;expanded=expanded===i?null:i;render()}};
+$('filters').onclick=e=>{const b=e.target.closest('[data-f]');if(!b)return;filter=b.dataset.f;[...$('filters').children].forEach(c=>c.setAttribute('aria-pressed',c===b));render()};
+$('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList.add('hidden');$('tbl').classList.remove('hidden');$('summary').classList.remove('hidden');$('filters').classList.remove('hidden');$('importBar').classList.remove('hidden');$('done').classList.remove('show');$('log').textContent='';$('bar').classList.add('show');$('scanBtn').disabled=true;$('cancelBtn').classList.remove('hidden');
+ const d=await api('/api/scan',payload());job=d.job_id;log('discovery '+$('targets').value.replace(/\s+/g,' ')+' '+mode+' total '+d.total);
+ poll=setInterval(async()=>{const r=await fetch('/api/scan/'+job);const s=await r.json();devices=s.devices.map((x,i)=>({...x,selected:devices[i]?.selected}));const pct=s.total?Math.round(s.done/s.total*100):100;$('barFill').style.width=pct+'%';$('scanStatus').textContent=`Scanning ${s.done}/${s.total}…`;render();
+  if(s.status!=='running'){clearInterval(poll);$('scanBtn').disabled=false;$('cancelBtn').classList.add('hidden');$('scanStatus').className='status '+(s.status==='done'?'ok':'bad');$('scanStatus').textContent=s.error||`Done — ${devices.filter(x=>x.icmp||x.ssh||x.snmp).length} device(s) found.`;log($('scanStatus').textContent);loadEvents()}},500);
+ }catch(e){$('scanBtn').disabled=false;$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
+$('cancelBtn').onclick=async()=>{if(job)await api('/api/scan/'+job+'/cancel',{})};
+$('selectReady').onclick=()=>{devices.forEach(d=>d.selected=!!d.ssh);render()};
+$('importBtn').onclick=async()=>{try{const sel=devices.filter(d=>d.selected);const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents()}catch(e){alert(e.message)}};
+function show(v){$('viewDevices').classList.toggle('hidden',v!=='devices');$('viewDiscovery').classList.toggle('hidden',v!=='discovery');$('navDevices').classList.toggle('active',v==='devices');$('navDiscovery').classList.toggle('active',v==='discovery');if(v==='devices')loadDevices();else loadEvents()}
+$('navDevices').onclick=e=>{e.preventDefault();show('devices')};$('navDiscovery').onclick=e=>{e.preventDefault();show('discovery')};
+async function loadDevices(){try{const r=await fetch('/api/devices');const d=await r.json();const devs=d.devices||[];$('devEmpty').classList.toggle('hidden',devs.length>0);$('devTbl').classList.toggle('hidden',!devs.length);
+$('devBody').innerHTML=devs.map(x=>`<tr class="dev"><td><span class="host mono">${x.ip}</span><span class="host"><small>${x.hostname||''}</small></span></td><td data-l="ICMP">${pill(x.icmp,true)}</td><td data-l="SSH">${pill(x.ssh,true)}</td><td data-l="SNMP">${pill(x.snmp,true)}</td><td data-l="Found in" class="mono">${x.found_in||''}</td><td data-l="Via">${x.via||''}</td><td><button class="btn" data-del="${x.ip}">Remove</button></td></tr>`).join('')}catch(e){}}
+$('devBody').onclick=async e=>{const b=e.target.closest('[data-del]');if(b){await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});loadDevices()}};
+
+async function loadEvents(){try{const r=await fetch('/api/events?limit=20');const d=await r.json();
+ $('events').textContent=(d.events||[]).slice().reverse().map(e=>`#${e.seq} ${e.ts} ${e.type}`+(e.data&&e.data.ip?' '+e.data.ip:'')+(e.data&&e.data.found!=null?' found='+e.data.found:'')+(e.data&&e.data.error?' — '+e.data.error:'')).join('\n')||'No events yet.'}catch(e){}}
+loadDevices();loadEvents();
+</script>
+</body>
+</html>

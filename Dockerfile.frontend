@@ -1,0 +1,13 @@
+FROM rust:1-slim AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY static ./static
+RUN cargo build --release --bin frontend
+FROM debian:bookworm-slim
+RUN useradd -r -u 10001 app && mkdir -p /data && chown app /data
+COPY --from=build /src/target/release/frontend /usr/local/bin/frontend
+USER app
+ENV PORT=8080 DATA_DIR=/data
+EXPOSE 8080
+CMD ["frontend"]
