@@ -136,7 +136,7 @@ pub fn default_state()->Value{
  let grp=|id:&str,name:&str,vendor:&str,tag:&str,cmds:&[&str]|json!({"id":id,"name":name,"vendor":vendor,"os_tag":tag,
    "enabled":true,"priority":100,"model":"*","min_version":"","max_version":"",
    "version_regex":"","hardware_regex":"",
-   "commands":cmds.iter().map(|c|json!({"command":c,"parser_id":""})).collect::<Vec<_>>()});
+   "commands":cmds.iter().map(|c|json!({"command":c,"parser_id":"","device_tab":"","field_map":{}})).collect::<Vec<_>>()});
  let mut catalyst=grp("catalyst-9300","Catalyst 9300, IOS-XE 17","Cisco","ios-xe",&["show cdp neighbors","show ip interface brief"]);
  catalyst["priority"]=json!(10);catalyst["model"]=json!("C9300*");
  catalyst["min_version"]=json!("17.0");catalyst["max_version"]=json!("17.99");
@@ -294,7 +294,11 @@ pub fn normalize_state(state:&mut Value){
    if !g["commands"].is_array(){g["commands"]=json!([])}
    if let Some(cmds)=g["commands"].as_array_mut(){
     for m in cmds{if !m.is_object(){*m=json!({})}
-     ensure_str(m,"command","");ensure_str(m,"parser_id","")}}
+     ensure_str(m,"command","");ensure_str(m,"parser_id","");
+     ensure_str(m,"device_tab","");
+     if !m["field_map"].is_object(){m["field_map"]=json!({})}
+     if let Some(fm)=m["field_map"].as_object_mut(){
+      for (_,v) in fm.iter_mut(){if !v.is_string(){*v=json!("")}}}} }
    if !g["sensitive_commands_acknowledged"].is_boolean(){
     g["sensitive_commands_acknowledged"]=json!(false)}}}
  if let Some(parsers)=state["parsers"].as_array_mut(){
@@ -316,6 +320,26 @@ pub fn normalize_state(state:&mut Value){
     let id=row["id"].as_str().unwrap_or("").to_string();
     if seen.insert(id){kept.push(row)}}
    kept.reverse();*rows=kept}}
+ // Legacy mapped parsers (saved before field linking existed, e.g. the
+ // lab e2e-test-lab-eos show version parser) get the POC suggested tab +
+ // field linking, so existing state validates and collects into tabs
+ // without forcing the user to re-save the group first.
+ {
+  let parsers=state["parsers"].as_array().cloned().unwrap_or_default();
+  if let Some(groups)=state["groups"].as_array_mut(){
+   for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
+    for m in cmds{
+     let pid=m["parser_id"].as_str().unwrap_or("").to_string();
+     if pid.is_empty(){continue}
+     if let Some(parser)=parsers.iter().find(|x|x["id"].as_str()==Some(pid.as_str())){
+      if m["device_tab"].as_str().unwrap_or("").is_empty(){
+       m["device_tab"]=json!(default_device_tab(parser["command"].as_str().unwrap_or("")))}
+      let tab=m["device_tab"].as_str().unwrap_or("").to_string();
+      // Only a missing/empty field_map is legacy. An explicit map with
+      // every field set to don't-store must reach validation and fail.
+      let has_map=m["field_map"].as_object().map(|o|!o.is_empty()).unwrap_or(false);
+      if !has_map&&device_tab_columns(&tab).is_some(){
+       m["field_map"]=suggest_field_map(parser,&tab)}}}}}}}
  // Repair seeded Linux rule: hardware was hostname from uname -a.
  if let Some(rules)=state["identify"].as_array_mut(){
   for r in rules{
@@ -363,6 +387,193 @@ pub fn is_sensitive_command(c:&str)->bool{
   "show tech","request support information"].contains(&c.as_str())
   ||c.starts_with("show running-config ")||c.starts_with("show configuration ")
   ||c.starts_with("display current-configuration ")}
+
+// ---- Parser field -> device tab linking -------------------------------
+// Chain: Device Group command -> TextFSM parser -> device tab -> column.
+// Targets are the observed device tabs only. There is deliberately NO
+// SoT record target: a parser never fills intended state. Comparison
+// columns (Neighbours "In SoT?", ARP "IPAM", Routes "In SoT?") are not
+// targets either. Exact catalog/columns from the approved POC.
+pub const DEVICE_TABS:&[(&str,&[(&str,&str)])]=&[
+ ("Overview",&[("platform","Platform (observed)"),("model","Model (observed)"),
+   ("serial","Serial (observed)"),("mgmt_ip","Mgmt IP (observed)"),
+   ("vlans","VLANs (observed)"),("status","Status (observed)")]),
+ ("Neighbours",&[("local_interface","Local interface"),("protocol","Protocol"),
+   ("remote_device","Remote device"),("remote_port","Remote port")]),
+ ("ARP",&[("ip","IP"),("mac","MAC"),("interface","Interface")]),
+ ("Routes",&[("prefix","Prefix"),("protocol","Protocol"),("next_hop","Next hop"),
+   ("interface","Interface"),("admin_distance","Admin distance"),
+   ("metric","Metric"),("age","Age")]),
+ ("Config",&[("hostname","Hostname"),("vlan_id","VLAN ID"),
+   ("vlan_name","VLAN name"),("allowed_vlans","Allowed VLANs")]),
+ ("Firewall",&[("rule","Rule"),("name","Name"),("from_to","From → To"),
+   ("action","Action"),("state","State")]),
+];
+pub fn device_tab_columns(tab:&str)->Option<&'static [(&'static str,&'static str)]>{
+ DEVICE_TABS.iter().find(|(t,_)|*t==tab).map(|(_,c)|*c)}
+/// TextFSM Value names in template order.
+pub fn parser_fields(template:&str)->Vec<String>{
+ let mut out=vec![];
+ for line in template.lines(){
+  let t=line.trim();
+  if let Some(rest)=t.strip_prefix("Value "){
+   if let Some(open)=rest.find('('){
+    if let Some(name)=rest[..open].trim().split_whitespace().last(){
+     if !out.iter().any(|x:&String|x==name){out.push(name.to_string())}}}}}
+ out}
+pub fn default_device_tab(command:&str)->&'static str{
+ let c=command.to_lowercase();
+ if c.contains("arp"){"ARP"}
+ else if c.contains("route"){"Routes"}
+ else if c.contains("running-config")||c.contains("startup-config"){"Config"}
+ else if c.contains("access-list")||c.contains("firewall")||c.contains("policy"){"Firewall"}
+ else if c.contains("neighbor")||c.contains("cdp")||c.contains("lldp"){"Neighbours"}
+ else{"Overview"}}
+fn suggested_column(tab:&str,field:&str)->Option<&'static str>{
+ Some(match (tab,field){
+  ("Overview","IP_ADDRESS")=>"mgmt_ip",
+  ("Overview","STATUS"|"STATE")=>"status",
+  ("Overview","MODEL")=>"model",
+  ("Overview","SERIAL")=>"serial",
+  ("Overview","PLATFORM"|"VERSION")=>"platform",
+  ("Overview","VLANS")=>"vlans",
+  ("Neighbours","LOCAL_INTERFACE"|"INTERFACE")=>"local_interface",
+  ("Neighbours","NEIGHBOR"|"SYSTEM_NAME"|"REMOTE_DEVICE"|"DEVICE_ID")=>"remote_device",
+  ("Neighbours","NEIGHBOR_PORT"|"REMOTE_PORT"|"PORT_ID")=>"remote_port",
+  ("Neighbours","PROTOCOL")=>"protocol",
+  ("ARP","IP_ADDRESS"|"IP")=>"ip",
+  ("ARP","MAC_ADDRESS"|"MAC"|"HARDWARE_ADDR")=>"mac",
+  ("ARP","INTERFACE")=>"interface",
+  ("Routes","PREFIX"|"NETWORK")=>"prefix",
+  ("Routes","PROTOCOL_CODE"|"PROTOCOL")=>"protocol",
+  ("Routes","NEXT_HOP")=>"next_hop",
+  ("Routes","INTERFACE")=>"interface",
+  ("Routes","ADMIN_DISTANCE")=>"admin_distance",
+  ("Routes","METRIC")=>"metric",
+  ("Routes","AGE")=>"age",
+  ("Config","HOSTNAME")=>"hostname",
+  ("Config","VLAN_ID")=>"vlan_id",
+  ("Config","VLAN_NAME")=>"vlan_name",
+  ("Config","ALLOWED_VLANS")=>"allowed_vlans",
+  ("Firewall","SEQ"|"RULE")=>"rule",
+  ("Firewall","ACL_NAME"|"NAME")=>"name",
+  ("Firewall","SOURCE"|"DESTINATION")=>"from_to",
+  ("Firewall","ACTION")=>"action",
+  ("Firewall","STATE")=>"state",
+  _=>return None})}
+/// POC field suggestions: parser field -> "Tab.column" ("" = don't store).
+pub fn suggest_field_map(parser:&Value,tab:&str)->Value{
+ let mut out=serde_json::Map::new();
+ for f in parser_fields(parser["template"].as_str().unwrap_or("")){
+  out.insert(f.clone(),json!(suggested_column(tab,&f)
+    .map(|c|format!("{tab}.{c}")).unwrap_or_default()));}
+ Value::Object(out)}
+fn normalize_tab_value(tab:&str,key:&str,v:&str)->String{
+ let v=v.trim();
+ if v.is_empty(){return String::new()}
+ if tab=="ARP"&&key=="mac"{
+  let hex:Vec<char>=v.chars().filter(|c|c.is_ascii_hexdigit()).collect();
+  if v.len()==14&&hex.len()==12&&v.chars().filter(|c|*c=='.').count()==2{
+   return hex.chunks(2).map(|c|c.iter().collect::<String>())
+     .collect::<Vec<_>>().join(":").to_lowercase()}}
+ if tab=="Routes"&&key=="protocol"{
+  return match v{"S*"|"S"=>"static","C"=>"connected","L"=>"local",
+    "O"=>"ospf","B"=>"bgp","D"=>"eigrp","R"=>"rip","i"=>"isis",
+    other=>return other.to_lowercase()}.to_string()}
+ if tab=="Firewall"&&key=="action"&&v=="permit"{return "accept".into()}
+ if tab=="Overview"&&key=="mgmt_ip"{
+  if let Some((ip,_))=v.rsplit_once('/'){return ip.to_string()}}
+ v.to_string()}
+/// Reshape parsed records into device-tab columns+rows via field_map.
+/// Auto columns (POC): Neighbours protocol from CDP/LLDP command,
+/// Firewall state=enabled when unmapped.
+pub fn transform_records(records:&[Value],tab:&str,field_map:&Value,command:&str)
+  ->(Vec<Value>,Vec<Value>){
+ let Some(catalog)=device_tab_columns(tab)else{return (vec![],vec![])};
+ let fm=field_map.as_object().cloned().unwrap_or_default();
+ let linked:Vec<&str>=fm.values().filter_map(|v|v.as_str()).collect();
+ let mut cols:Vec<(&str,String)>=catalog.iter()
+  .filter(|(k,_)|linked.iter().any(|t|*t==format!("{tab}.{k}")))
+  .map(|(k,l)|(*k,l.to_string())).collect();
+ let cmd=command.to_lowercase();
+ let auto_protocol=tab=="Neighbours"&&!cols.iter().any(|(k,_)|*k=="protocol")
+   &&(cmd.contains("cdp")||cmd.contains("lldp"));
+ if auto_protocol{
+  cols.push(("protocol",format!("Protocol (auto: {})",
+    if cmd.contains("cdp"){"CDP"}else{"LLDP"})))}
+ let auto_state=tab=="Firewall"&&!cols.iter().any(|(k,_)|*k=="state");
+ if auto_state{cols.push(("state","State (auto)".into()))}
+ cols.sort_by_key(|(k,_)|catalog.iter().position(|(ck,_)|ck==k).unwrap_or(usize::MAX));
+ let rows=records.iter().map(|rec|{
+  json!(cols.iter().map(|(k,_)|{
+   if *k=="protocol"&&auto_protocol{
+     return json!(if cmd.contains("cdp"){"CDP"}else{"LLDP"})}
+   if *k=="state"&&auto_state{return json!("enabled")}
+   let mut src_fields:Vec<(&String,&Value)>=fm.iter()
+     .filter(|(_,t)|t.as_str()==Some(&format!("{tab}.{k}"))).collect();
+   // Firewall From -> To: SOURCE before DESTINATION regardless of map order.
+   src_fields.sort_by_key(|(f,_)|match f.as_str(){"SOURCE"=>0,"DESTINATION"=>1,_=>2});
+   let vals:Vec<String>=src_fields.into_iter()
+     .filter_map(|(f,_)|match &rec[f]{
+       Value::Array(a)=>Some(a.iter().filter_map(|x|x.as_str())
+         .collect::<Vec<_>>().join(", ")),
+       Value::String(s)=>Some(s.clone()),
+       Value::Null=>None,
+       other=>Some(other.to_string())})
+     .map(|v|normalize_tab_value(tab,k,&v))
+     .filter(|v|!v.is_empty()).collect();
+   json!(if vals.is_empty(){"—".to_string()}
+     else{vals.join(if *k=="from_to"{" → "}else{", "})})
+  }).collect::<Vec<_>>())}).collect();
+ (cols.iter().map(|(k,l)|json!([k,l])).collect(),rows)}
+/// Build stored device_tabs from a matched group + its snapshots.
+/// Multiple commands filling one tab merge rows; columns stay in catalog
+/// order; every contributing source chain is kept for the device page.
+pub fn build_device_tabs(group:&Value,snapshots:&[Value])->Value{
+ let mut tabs=serde_json::Map::new();
+ for m in group["commands"].as_array().cloned().unwrap_or_default(){
+  let tab=m["device_tab"].as_str().unwrap_or("");
+  if device_tab_columns(tab).is_none(){continue}
+  let Some(snap)=snapshots.iter().find(|s|
+    s["command"].as_str()==m["command"].as_str()
+    &&s["parser_id"].as_str()==m["parser_id"].as_str())else{continue};
+  let records=snap["parsed"].as_array().cloned().unwrap_or_default();
+  let (columns,rows)=transform_records(&records,tab,&m["field_map"],
+    m["command"].as_str().unwrap_or(""));
+  if columns.is_empty(){continue}
+  let source=json!({"group":group["name"],"group_id":group["id"],
+    "command":m["command"],"parser":snap["parser_name"],
+    "parser_id":m["parser_id"],"field_map":m["field_map"]});
+  let entry=tabs.entry(tab.to_string()).or_insert_with(||
+    json!({"columns":[],"rows":[],"sources":[]}));
+  // Merge columns in catalog order, remapping existing rows.
+  let catalog=device_tab_columns(tab).unwrap();
+  let old_cols:Vec<String>=entry["columns"].as_array().cloned().unwrap_or_default()
+    .iter().filter_map(|c|c[0].as_str().map(str::to_string)).collect();
+  let new_cols:Vec<(String,String)>=columns.iter()
+    .filter_map(|c|Some((c[0].as_str()?.to_string(),c[1].as_str()?.to_string())))
+    .collect();
+  let merged:Vec<(String,String)>=catalog.iter()
+    .filter(|(k,_)|old_cols.iter().any(|x|x==k)||new_cols.iter().any(|(x,_)|x==k))
+    .map(|(k,l)|{
+      let label=new_cols.iter().find(|(x,_)|x==k).map(|(_,l)|l.clone())
+        .or_else(||entry["columns"].as_array().cloned().unwrap_or_default().iter()
+          .find(|c|c[0].as_str()==Some(k))
+          .and_then(|c|c[1].as_str().map(str::to_string)))
+        .unwrap_or_else(||l.to_string());
+      (k.to_string(),label)}).collect();
+  let remap=|row:&Value,from:&[String]|->Value{
+   json!(merged.iter().map(|(k,_)|from.iter().position(|x|x==k)
+     .and_then(|i|row.get(i).cloned()).unwrap_or(json!("—")))
+     .collect::<Vec<_>>())};
+  let mut all_rows:Vec<Value>=entry["rows"].as_array().cloned().unwrap_or_default()
+    .iter().map(|r|remap(r,&old_cols)).collect();
+  let from:Vec<String>=new_cols.iter().map(|(k,_)|k.clone()).collect();
+  all_rows.extend(rows.iter().map(|r|remap(r,&from)));
+  entry["columns"]=json!(merged.iter().map(|(k,l)|json!([k,l])).collect::<Vec<_>>());
+  entry["rows"]=json!(all_rows);
+  if let Some(src)=entry["sources"].as_array_mut(){src.push(source)}}
+ Value::Object(tabs)}
 pub fn validate_state(state:&Value)->Result<(),String>{
  for (label,key) in [("Identify rule","identify"),("Device Group","groups"),("parser","parsers")]{
   let mut seen=HashSet::new();
@@ -395,6 +606,37 @@ pub fn validate_state(state:&Value)->Result<(),String>{
      if !p["group_ids"].as_array().cloned().unwrap_or_default().iter().any(|x|x.as_str()==g["id"].as_str()){
        return Err("parser is not saved to selected group".into())}
      let _=&parser_ids;
+     // Field linking (POC): mapped parser must fill a device tab, at
+     // least one field linked, targets valid columns of that tab, one
+     // field per column (only Firewall From -> To takes SOURCE+DESTINATION).
+     // SoT record is never a target.
+     let tab=m["device_tab"].as_str().unwrap_or("");
+     let Some(catalog)=device_tab_columns(tab) else{
+       return Err(format!("parser {} is mapped to \"{c}\" but no device tab is linked — pick which tab it fills (Overview / Neighbours / ARP / Routes / Config / Firewall), or set No parser. SoT record cannot be picked: a parser never fills it.",
+         p["name"].as_str().unwrap_or(pid)))};
+     let fields=parser_fields(p["template"].as_str().unwrap_or(""));
+     let fm=m["field_map"].as_object().cloned().unwrap_or_default();
+     let mut seen_targets=HashSet::new();let mut linked=0;
+     for (field,target) in &fm{
+      let target=target.as_str().unwrap_or("");
+      if target.is_empty(){continue}
+      if !fields.iter().any(|f|f==field){
+       return Err(format!("field_map field {field} is not a field of parser {}",
+         p["name"].as_str().unwrap_or(pid)))}
+      let Some(col)=target.strip_prefix(&format!("{tab}.")) else{
+       return Err(format!("field {field} links to {target}, which is not a {tab} column"))};
+      if !catalog.iter().any(|(k,_)|*k==col){
+       return Err(format!("field {field} links to {target}, which is not a {tab} column"))}
+      if target!="Firewall.from_to"&&!seen_targets.insert(target.to_string()){
+       return Err(format!("two parser fields of \"{c}\" link to the same column {target} — one column takes one field (only Firewall From → To takes SOURCE + DESTINATION)"))}
+      linked+=1}
+     if linked==0{
+       return Err(format!("all parser fields for \"{c}\" are set to don't store — link at least one field to a {tab} column, otherwise nothing lands on the device page"))}
+   } else {
+     // Raw-only command fills no tab; stale linking must not linger.
+     let tab=m["device_tab"].as_str().unwrap_or("");
+     if !tab.is_empty()&&device_tab_columns(tab).is_none(){
+       return Err(format!("unknown device tab: {tab}"))}
    }}}
  Ok(())}
 
@@ -563,6 +805,72 @@ mod tests{
   s["groups"][2]["commands"][0]["parser_id"]=json!("p1");
   assert!(validate_state(&s).is_err());}
 
+
+ #[test]fn field_mapping_transforms_into_device_tabs(){
+  // Neighbours: auto protocol from LLDP command, catalog column order.
+  let recs=vec![json!({"INTERFACE":"Gi1/0/1","NEIGHBOR":"fw-1","PORT_ID":"port1"})];
+  let fm=json!({"INTERFACE":"Neighbours.local_interface","NEIGHBOR":"Neighbours.remote_device","PORT_ID":"Neighbours.remote_port"});
+  let (cols,rows)=transform_records(&recs,"Neighbours",&fm,"show lldp neighbors");
+  assert_eq!(cols,vec![json!(["local_interface","Local interface"]),
+    json!(["protocol","Protocol (auto: LLDP)"]),
+    json!(["remote_device","Remote device"]),json!(["remote_port","Remote port"])]);
+  assert_eq!(rows,vec![json!(["Gi1/0/1","LLDP","fw-1","port1"])]);
+  // ARP MAC normalize, Routes protocol normalize, Firewall from_to+action.
+  let (_,rows)=transform_records(&[json!({"IP_ADDRESS":"10.0.0.1","MAC_ADDRESS":"0009.0faa.1001","INTERFACE":"Vlan1"})],
+    "ARP",&json!({"IP_ADDRESS":"ARP.ip","MAC_ADDRESS":"ARP.mac","INTERFACE":"ARP.interface"}),"show ip arp");
+  assert_eq!(rows,vec![json!(["10.0.0.1","00:09:0f:aa:10:01","Vlan1"])]);
+  let (_,rows)=transform_records(&[json!({"PREFIX":"0.0.0.0/0","PROTOCOL_CODE":"S*","NEXT_HOP":"10.0.0.1","ADMIN_DISTANCE":"1","METRIC":"0"})],
+    "Routes",&json!({"PREFIX":"Routes.prefix","PROTOCOL_CODE":"Routes.protocol","NEXT_HOP":"Routes.next_hop","ADMIN_DISTANCE":"Routes.admin_distance","METRIC":"Routes.metric"}),"show ip route");
+  assert_eq!(rows[0][1],"static");assert_eq!(rows[0][3],"1");assert_eq!(rows[0][4],"0");
+  let (cols,rows)=transform_records(&[json!({"SEQ":"1","ACL_NAME":"lan-to-wan","SOURCE":"lan","DESTINATION":"wan","ACTION":"permit"})],
+    "Firewall",&json!({"SEQ":"Firewall.rule","ACL_NAME":"Firewall.name","SOURCE":"Firewall.from_to","DESTINATION":"Firewall.from_to","ACTION":"Firewall.action"}),"show ip access-lists");
+  assert_eq!(cols.last().unwrap(),&json!(["state","State (auto)"]));
+  assert_eq!(rows,vec![json!(["1","lan-to-wan","lan → wan","accept","enabled"])]);
+  // build_device_tabs merges sources, keeps source chain, no SoT tab.
+  let group=json!({"id":"g1","name":"Catalyst","commands":[
+    {"command":"show lldp neighbors","parser_id":"p1","device_tab":"Neighbours","field_map":fm},
+    {"command":"show ip arp","parser_id":"p2","device_tab":"ARP",
+     "field_map":{"IP_ADDRESS":"ARP.ip","MAC_ADDRESS":"ARP.mac"}}]});
+  let snaps=vec![
+    json!({"command":"show lldp neighbors","parser_id":"p1","parser_name":"lldp_p","parsed":recs}),
+    json!({"command":"show ip arp","parser_id":"p2","parser_name":"arp_p",
+      "parsed":[json!({"IP_ADDRESS":"10.0.0.1","MAC_ADDRESS":"0009.0faa.1001"})]})];
+  let tabs=build_device_tabs(&group,&snaps);
+  assert_eq!(tabs["Neighbours"]["rows"][0][2],"fw-1");
+  assert_eq!(tabs["Neighbours"]["sources"][0]["parser"],"lldp_p");
+  assert_eq!(tabs["ARP"]["rows"][0][1],"00:09:0f:aa:10:01");
+  assert!(tabs.get("SoT record").is_none());}
+ #[test]fn field_mapping_validation_and_legacy_autolink(){
+  let mut s=default_state();
+  s["parsers"]=json!([{"id":"p1","name":"cisco_show_lldp_neighbors_v1_x_admin",
+    "command":"show lldp neighbors","group_ids":["all-ios-xe"],
+    "template":"Value NEIGHBOR (\\S+)\nValue PORT_ID (\\S+)\n\nStart\n  ^${NEIGHBOR} ${PORT_ID} -> Record"}]);
+  let g=s["groups"].as_array_mut().unwrap().iter_mut()
+    .find(|g|g["id"]=="all-ios-xe").unwrap();
+  g["commands"]=json!([{"command":"show lldp neighbors","parser_id":"p1"}]);
+  // Legacy state (no device_tab/field_map) auto-links on normalize.
+  normalize_state(&mut s);
+  let m=&s["groups"].as_array().unwrap().iter()
+    .find(|g|g["id"]=="all-ios-xe").unwrap()["commands"][0];
+  assert_eq!(m["device_tab"],"Neighbours");
+  assert_eq!(m["field_map"]["NEIGHBOR"],"Neighbours.remote_device");
+  assert!(validate_state(&s).is_ok());
+  // No tab / SoT target / all don't-store / duplicate column rejected.
+  let set_map=|s:&mut Value,tab:&str,fm:Value|{
+   let g=s["groups"].as_array_mut().unwrap().iter_mut()
+     .find(|g|g["id"]=="all-ios-xe").unwrap();
+   g["commands"][0]["device_tab"]=json!(tab);g["commands"][0]["field_map"]=fm};
+  let mut bad=s.clone();set_map(&mut bad,"",json!({"NEIGHBOR":"Neighbours.remote_device"}));
+  assert!(validate_state(&bad).unwrap_err().contains("no device tab is linked"));
+  let mut bad=s.clone();set_map(&mut bad,"SoT record",json!({"NEIGHBOR":"SoT record.remote_device"}));
+  assert!(validate_state(&bad).unwrap_err().contains("SoT record cannot be picked"));
+  let mut bad=s.clone();set_map(&mut bad,"Neighbours",json!({"NEIGHBOR":"","PORT_ID":""}));
+  assert!(validate_state(&bad).unwrap_err().contains("don't store"));
+  let mut bad=s.clone();set_map(&mut bad,"Neighbours",
+    json!({"NEIGHBOR":"Neighbours.remote_device","PORT_ID":"Neighbours.remote_device"}));
+  assert!(validate_state(&bad).unwrap_err().contains("same column"));
+  let mut bad=s.clone();set_map(&mut bad,"ARP",json!({"NEIGHBOR":"Neighbours.remote_device"}));
+  assert!(validate_state(&bad).unwrap_err().contains("not a ARP column"));}
  #[test]fn catalyst9300_wins_over_generic_iosxe(){
   let s=default_state();
   let id=json!({"vendor":"Cisco","os":"IOS XE","os_tag":"ios-xe","version":"17.9.4","hardware":"C9300-48P"});

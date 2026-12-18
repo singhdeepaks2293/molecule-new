@@ -72,7 +72,8 @@ let server = {
   groups: [{ id: 'g1', name: 'Saved Group', vendor: null, os_tag: null, commands: null }],
   parsers: [{ id: 'p1', name: 'cisco_show_lldp_neighbors_v1_e2e_admin',
               vendor: 'Cisco', command: 'show lldp neighbors', custom_tag: 'e2e',
-              username: 'admin', version: 1, group_ids: ['g1'], template: null }],
+              username: 'admin', version: 1, group_ids: ['g1'], records: [{ NEIGHBOR: 'switch2' }],
+              template: 'Value NEIGHBOR (\\S+)\n\nStart\n  ^neighbor ${NEIGHBOR}$$ -> Record' }],
   unidentified: null, username: 'admin',
 };
 let groupPosts = 0;
@@ -186,7 +187,7 @@ code += `
   // Group Edit dropdown contains that group's parser, not only Raw only
   editGroup(collector.groups.find(g => g.id === 'g1'));
   assert.ok($('groupEdit').innerHTML.includes('— No parser (raw output only) —'));
-  assert.ok($('groupEdit').innerHTML.includes('Command ↔ Parser mapping (one-to-one)'));
+  assert.ok($('groupEdit').innerHTML.includes('Command → Parser → Device tab (one-to-one)'));
   assert.ok($('groupEdit').innerHTML.includes('Priority (lowest first)'));
   assert.ok($('groupEdit').innerHTML.includes('Save group + mapping'));
   assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v1_e2e_admin/,
@@ -223,7 +224,8 @@ code += `
   $('gName').value = 'Unsaved Return'; $('gTag').value = 'ios-xe';
   $('gModel').value = 'C9300*'; $('gMin').value = '17.0'; $('gMax').value = '';
   $('gPriority').value = '10';
-  editingGroup.commands[0] = { command: 'show unsaved command', parser_id: 'p1' };
+  editingGroup.commands[0] = { command: 'show unsaved command', parser_id: 'p1',
+    device_tab: 'Neighbours', field_map: { NEIGHBOR: 'Neighbours.remote_device' } };
   $('gAddCmd').onclick();
   assert.match($('groupEdit').innerHTML, /Command 2/, 'blank added command row is shown');
   const fetchesBeforeReturn = stateFetches;
@@ -247,6 +249,16 @@ code += `
     'unsaved parser selection preserved on tab return');
   assert.match($('groupEdit').innerHTML, /value="p1" selected/, 'selected parser still selected');
   assert.match($('groupEdit').innerHTML, /Command 2/, 'blank command row preserved on tab return');
+  assert.equal(editingGroup.commands[0].device_tab, 'Neighbours', 'tab linking preserved on tab return');
+  assert.equal(editingGroup.commands[0].field_map.NEIGHBOR, 'Neighbours.remote_device',
+    'field linking preserved on tab return');
+  assert.ok($('groupEdit').innerHTML.includes('Fills device tab'), 'POC tab picker in Edit');
+  assert.ok($('groupEdit').innerHTML.includes('data-gfield="0:NEIGHBOR"'), 'parser field dropdown');
+  assert.ok($('groupEdit').innerHTML.includes("don't store"), 'dont-store option');
+  assert.ok(!$('groupEdit').innerHTML.includes('value="SoT'), 'SoT record is never a tab option');
+  assert.match($('groupEdit').innerHTML, /Preview — what lands on the device Neighbours tab/,
+    'live linking preview');
+  assert.match($('groupEdit').innerHTML, /switch2/, 'preview row from parser sample');
 
   // New group: save twice -> one group, stable id (update, not duplicate)
   $('newGroup').onclick();
@@ -296,9 +308,32 @@ code += `
   assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v2_e2e_admin/,
     'exact seq: saved parser in dropdown on tab return');
 
+  const evt = map => ({ target: { closest: sel => map[sel] || null } });
+  // Field linking: pick parser in Edit -> tab + field suggestions ->
+  // preview -> one Save persists command/parser/tab/field_map together.
+  const exactParser = server.parsers.filter(x => x.group_ids?.includes(exactId)).at(-1);
+  $('groupEdit').onchange(evt({ '[data-gparser]': { dataset: { gparser: '0' }, value: exactParser.id } }));
+  assert.equal(editingGroup.commands[0].parser_id, exactParser.id, 'parser picked in Edit');
+  assert.equal(editingGroup.commands[0].device_tab, 'Neighbours', 'LLDP parser defaults to Neighbours tab');
+  assert.equal(editingGroup.commands[0].field_map.NEIGHBOR, 'Neighbours.remote_device',
+    'NEIGHBOR suggested to Remote device column');
+  assert.match($('groupEdit').innerHTML, /Fills device tab/, 'linkbox after parser pick');
+  // All don't-store is rejected client-side before any save.
+  editingGroup.commands[0].field_map = { NEIGHBOR: '' };
+  const postsBeforeBadLink = groupPosts;
+  await $('gf').onsubmit({ preventDefault() {} });
+  assert.match($('gMsg').textContent, /don't store/, 'all dont-store rejected in GUI');
+  assert.equal(groupPosts, postsBeforeBadLink, 'bad linking not saved');
+  editingGroup.commands[0].field_map = { NEIGHBOR: 'Neighbours.remote_device' };
+  await $('gf').onsubmit({ preventDefault() {} });
+  const savedExact = server.groups.find(g => g.id === exactId);
+  assert.equal(savedExact.commands[0].device_tab, 'Neighbours', 'device_tab persisted on save');
+  assert.equal(savedExact.commands[0].field_map.NEIGHBOR, 'Neighbours.remote_device',
+    'field_map persisted on save');
+  assert.match($('groupList').innerHTML, /Neighbours tab/, 'group list shows filled tab');
+
   // In-page confirm + bulk delete: tick groups/parsers, Cancel deletes
   // nothing, Delete removes only ticked items (keep the lab-tested ones).
-  const evt = map => ({ target: { closest: sel => map[sel] || null } });
   server.groups.push(
     { id: 'bulk-keep', name: 'Lab Tested Keep', os_tag: 'eos', commands: [] },
     { id: 'bulk-drop1', name: 'Bulk Drop 1', os_tag: 'eos', commands: [] },
@@ -379,28 +414,81 @@ code += `
   await flush(); $('confirmOk').onclick(); await pending; await flush();
   assert.equal(collector.identify.length, rulesBefore - 1, 'identify rule deleted via modal');
 
-  // Devices auto-refresh: a running collection must move to done by itself
-  // (live bug: row/detail stayed 'running' >15s after backend finished).
+  // Devices exact POC replica (real data, no SoT) + auto-refresh: a
+  // running collection must move to done by itself (live bug: row/detail
+  // stayed 'running' >15s after backend finished).
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   devicePollMs = 5;
+  const tabSrc = (command, parser, field_map) => [{ group: 'e2e-test-lab-eos',
+    command, parser, field_map }];
   deviceServer = [{ ip: '172.24.23.6', hostname: 'switch1', collection_status: 'running',
-    group_name: 'e2e-test-lab-eos',
+    group_name: 'e2e-test-lab-eos', last_collected_at: 1760000000,
+    credential_profile_name: 'lab-router-ssh',
     identity: { vendor: 'Drones', os: 'EOS', version: '0.1.0', os_tag: 'eos', hardware: 'DRN-7050X' },
-    snapshots: [] }];
-  openDevice = '172.24.23.6';
+    snapshots: [{ command: 'show running-config', parser_name: 'cfg_p', device_tab: 'Config',
+      raw: 'hostname switch1', parsed: [{ HOSTNAME: 'switch1' }], size_bytes: 16,
+      sha256: 'abcdef0123456789abcdef', collected_at: 1760000000, redacted: true }],
+    device_tabs: {
+      Overview: { columns: [['platform', 'Platform (observed)']], rows: [['0.1.0']],
+        sources: tabSrc('show version', 'arista_show_version_v1_lab_eos_admin', { VERSION: 'Overview.platform' }) },
+      Neighbours: { columns: [['local_interface', 'Local interface'], ['protocol', 'Protocol (auto: LLDP)'],
+          ['remote_device', 'Remote device'], ['remote_port', 'Remote port']],
+        rows: [['Gi1/0/1', 'LLDP', 'fw-1', 'port1']],
+        sources: tabSrc('show lldp neighbors', 'lldp_p', { NEIGHBOR: 'Neighbours.remote_device' }) },
+      ARP: { columns: [['ip', 'IP'], ['mac', 'MAC'], ['interface', 'Interface']],
+        rows: [['10.0.0.1', '00:09:0f:aa:10:01', 'Vlan1']],
+        sources: tabSrc('show ip arp', 'arp_p', { IP_ADDRESS: 'ARP.ip' }) },
+      Routes: { columns: [['prefix', 'Prefix'], ['protocol', 'Protocol'], ['next_hop', 'Next hop']],
+        rows: [['0.0.0.0/0', 'static', '10.0.0.1']],
+        sources: tabSrc('show ip route', 'route_p', { PREFIX: 'Routes.prefix' }) },
+      Config: { columns: [['hostname', 'Hostname']], rows: [['switch1']],
+        sources: tabSrc('show running-config', 'cfg_p', { HOSTNAME: 'Config.hostname' }) },
+      Firewall: { columns: [['rule', 'Rule'], ['name', 'Name'], ['from_to', 'From → To'],
+          ['action', 'Action'], ['state', 'State (auto)']],
+        rows: [['1', 'lan-to-wan', 'lan → wan', 'accept', 'enabled']],
+        sources: tabSrc('show ip access-lists', 'acl_p', { SOURCE: 'Firewall.from_to' }) },
+    } }];
+  openDevice = null;
   await loadDevices();
-  assert.match($('devBody').innerHTML, /running/, 'device row shows running');
+  assert.ok($('devList').innerHTML.includes('soth1'), 'POC Devices heading');
+  assert.match($('devList').innerHTML, /device tabs filled/, 'POC summary boxes');
+  assert.match($('devList').innerHTML, /switch1/, 'device row hostname');
+  assert.match($('devList').innerHTML, /running/, 'device row shows running');
+  assert.ok(!$('devList').innerHTML.includes('Intended'), 'no intended/SoT column');
+  assert.ok(!$('devList').innerHTML.includes('Drift'), 'no drift column');
+  assert.ok(!$('devList').innerHTML.includes('SoT record'), 'no SoT record in list');
+  // Click device -> detail with POC tabs, no SoT/History tab.
+  await $('devList').onclick(evt({ '[data-devview]': { dataset: { devview: '172.24.23.6' } } }));
+  assert.equal($('devList').innerHTML, '', 'detail replaces list like POC');
+  for (const t of ['Overview', 'Neighbours', 'ARP', 'Routes', 'Config', 'Firewall'])
+    assert.ok($('devDetail').innerHTML.includes('data-devtab="' + t + '"'), t + ' tab exists');
+  assert.ok(!$('devDetail').innerHTML.includes('data-devtab="SoT'), 'no SoT record tab');
+  assert.ok(!$('devDetail').innerHTML.includes('data-devtab="History"'), 'no History tab');
+  assert.ok($('devDetail').innerHTML.includes('Overview <small'), 'Overview observed frame');
+  assert.match($('devDetail').innerHTML, /Filled Overview fields/, 'filled Overview rows');
+  assert.match($('devDetail').innerHTML, /arista_show_version_v1_lab_eos_admin/,
+    'Overview source chain parser');
   assert.match($('devDetail').innerHTML, /Collection: running/, 'device detail shows running');
+  for (const [tab, needle] of [['Neighbours', 'fw-1'], ['ARP', '00:09:0f:aa:10:01'],
+      ['Routes', '0.0.0.0/0'], ['Config', 'hostname switch1'], ['Firewall', 'lan → wan']]) {
+    await $('devDetail').onclick(evt({ '[data-devtab]': { dataset: { devtab: tab } } }));
+    assert.ok($('devDetail').innerHTML.includes(needle), tab + ' tab rows render');
+    assert.match($('devDetail').innerHTML, /Filled by:/, tab + ' source chain');
+  }
+  await $('devDetail').onclick(evt({ '[data-devtab]': { dataset: { devtab: 'Overview' } } }));
   const fetchesWhileRunning = deviceFetches;
   deviceServer[0].collection_status = 'done';
   await sleep(50);
   assert.ok(deviceFetches > fetchesWhileRunning, 'devices poll while running');
-  assert.match($('devBody').innerHTML, /done/, 'device row auto-refreshes to done');
-  assert.ok(!$('devBody').innerHTML.includes('running'), 'stale running gone from row');
   assert.match($('devDetail').innerHTML, /Collection: done/, 'device detail auto-refreshes to done');
+  assert.ok(!$('devDetail').innerHTML.includes('Collection: running'), 'stale running gone');
   const fetchesAfterDone = deviceFetches;
   await sleep(40);
   assert.equal(deviceFetches, fetchesAfterDone, 'devices poll stops when done');
+  // Back to list.
+  await $('devDetail').onclick(evt({ '[data-devback]': { dataset: { devback: '1' } } }));
+  assert.match($('devList').innerHTML, /switch1/, 'back returns to Devices list');
+  assert.match($('devList').innerHTML, /done/, 'list shows done');
 
   // A failed poll fetch retries instead of leaving the row stale.
   deviceServer[0].collection_status = 'running';
@@ -408,22 +496,22 @@ code += `
   deviceFetchFailures = 1;
   setTimeout(() => { deviceServer[0].collection_status = 'done'; }, 25);
   await sleep(80);
-  assert.match($('devBody').innerHTML, /done/, 'poll retries after fetch error');
+  assert.match($('devList').innerHTML, /done/, 'poll retries after fetch error');
 
   // Re-run: poll is forced even if the first fetch still sees the old
   // status (collection thread has not flipped it to running yet).
   collectNextStatus = 'done';
-  await $('devBody').onclick(evt({ '[data-collect]': { dataset: { collect: '172.24.23.6' } } }));
+  await $('devList').onclick(evt({ '[data-collect]': { dataset: { collect: '172.24.23.6' } } }));
   assert.equal(collectCalls, 1, 're-run collect called');
   deviceServer[0].collection_status = 'running';
   await sleep(20);
-  assert.match($('devBody').innerHTML, /running/, 're-run running picked up by forced poll');
+  assert.match($('devList').innerHTML, /running/, 're-run running picked up by forced poll');
   deviceServer[0].collection_status = 'done';
   await sleep(50);
-  assert.match($('devBody').innerHTML, /done/, 're-run auto-refreshes to done');
-  assert.ok(!$('devBody').innerHTML.includes('running'), 're-run stale running gone');
+  assert.match($('devList').innerHTML, /done/, 're-run auto-refreshes to done');
+  assert.ok(!$('devList').innerHTML.includes('running'), 're-run stale running gone');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices auto-refresh');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

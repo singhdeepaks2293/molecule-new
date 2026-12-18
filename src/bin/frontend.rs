@@ -328,6 +328,11 @@ fn load_collector()->Value{
  molecule_new::collector::normalize_state(&mut st);st}
 fn save_collector(v:&Value)->Result<(),String>{
  let _g=COLLECTOR_LOCK.lock().unwrap();
+ // Normalize first: legacy mapped parsers without device_tab/field_map
+ // get the suggested linking instead of failing validation.
+ let mut normalized=v.clone();
+ molecule_new::collector::normalize_state(&mut normalized);
+ let v=&normalized;
  molecule_new::collector::validate_state(v)?;
  if molecule_new::database_url().is_some(){
   let mut c=molecule_new::db()?;
@@ -371,7 +376,7 @@ fn delete_parsers(st:&mut Value,ids:&[String])->Vec<String>{
  if let Some(groups)=st["groups"].as_array_mut(){
   for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
    for m in cmds{if ids.iter().any(|id|m["parser_id"].as_str()==Some(id)){
-    m["parser_id"]=json!("")}}}}}
+    m["parser_id"]=json!("");m["device_tab"]=json!("");m["field_map"]=json!({})}}}}}
  deleted}
 fn run_commands(dev:&Value,commands:&[String])->Result<Vec<Value>,String>{
  let body=json!({"ip":dev["ip"],"profile_id":dev["credential_profile_id"],
@@ -411,6 +416,15 @@ fn sanitize_device(mut d:Value,raw_ok:bool)->Value{
    let raw=molecule_new::collector::redact_secrets(sn["raw"].as_str().unwrap_or(""));
    if raw_ok{sn["raw"]=json!(raw);sn["parsed"]=redact_value(&sn["parsed"].clone())}
    else{sn["raw"]=json!("");sn["parsed"]=json!([]);sn["raw_hidden"]=json!(true)}}}
+ // Device-tab rows are parsed data: same role gate as parsed records.
+ // Columns + source chain stay visible as metadata; rows do not.
+ if let Some(tabs)=d["device_tabs"].as_object_mut(){
+  for (_,tab) in tabs.iter_mut(){
+   if raw_ok{
+    tab["rows"]=redact_value(&tab["rows"].clone());
+    if let Some(src)=tab["sources"].as_array_mut(){
+     for x in src{*x=redact_value(&x.clone())}}}
+   else{tab["rows"]=json!([]);tab["raw_hidden"]=json!(true)}}}
  if let Some(outs)=d["identify_outputs"].as_array_mut(){
   for o in outs{
    let raw=molecule_new::collector::redact_secrets(o["raw"].as_str().unwrap_or(""));
@@ -506,18 +520,26 @@ fn collect_device(ip:String,actor_name:String){
      Ok(r)=>(redact_value(&json!(r)),String::new()),Err(e)=>(json!([]),e)},None=>(json!([]),String::new())};
   if o["ok"].as_bool()!=Some(true)||!perr.is_empty(){partial=true}
   snapshots.push(json!({"id":new_id("snap"),"command":m["command"],"parser_id":pid,
+   "device_tab":m["device_tab"],"field_map":m["field_map"],
    "parser_name":parser.map(|p|p["name"].clone()).unwrap_or(json!("")),
    "ok":o["ok"],"raw":raw,"redacted":raw!=raw_original,"parsed":parsed,"parse_error":perr,"error":o["error"],
    "size_bytes":raw.len(),"sha256":molecule_new::sha256_hex(&raw),
    "collected_at":molecule_new::now_secs()}));}
  let status=if partial{"partial"}else{"done"};
+ // Field linking: parsed records land in device tabs (Overview /
+ // Neighbours / ARP / Routes / Config / Firewall; no SoT target).
+ let device_tabs=molecule_new::collector::build_device_tabs(&group,&snapshots);
+ let filled_tabs:Vec<String>=device_tabs.as_object()
+   .map(|o|o.keys().cloned().collect()).unwrap_or_default();
+ let collected_at=molecule_new::now_secs();
  update_device(&ip,|d|{d["collection_status"]=json!(status);d["identity_status"]=json!("identified");
+  d["device_tabs"]=device_tabs.clone();d["last_collected_at"]=json!(collected_at);
   d["identity"]=identity.clone();d["vendor"]=identity["vendor"].clone();d["os"]=identity["os"].clone();
   d["os_version"]=identity["version"].clone();d["hardware"]=identity["hardware"].clone();
   d["group_id"]=group["id"].clone();d["group_name"]=group["name"].clone();
   d["identify_missing"]=json!([]);d["group_rejections"]=json!([]);d["snapshots"]=json!(snapshots)});
  emit("collection.completed",&corr,json!({"ip":ip,"group_id":group["id"],"status":status,
-  "commands":cmds.len()}));
+  "commands":cmds.len(),"device_tabs":filled_tabs}));
 }
 fn spawn_collect(ip:String){
  // One in-flight collection per device: duplicate spawns would multiply
@@ -718,7 +740,10 @@ fn handle(mut stream: TcpStream, store: Store) {
             let mut groups=st["groups"].as_array().cloned().unwrap_or_default();
             if let Some(x)=groups.iter_mut().find(|x|x["id"]==g["id"]){*x=g.clone()}else{groups.push(g.clone())}
             st["groups"]=json!(groups);
-            return match save_collector(&st){Ok(())=>{emit("device_group.saved",&new_id("group"),json!({"group_id":g["id"],"name":g["name"]}));
+            return match save_collector(&st){Ok(())=>{emit("device_group.saved",&new_id("group"),json!({"group_id":g["id"],"name":g["name"],
+              "command_parser_mapping":g["commands"].as_array().cloned().unwrap_or_default().iter().map(|m|json!({
+                "command":m["command"],"parser_id":m["parser_id"],
+                "device_tab":m["device_tab"],"field_map":m["field_map"]})).collect::<Vec<_>>() }));
               respond_json(&mut stream,200,&json!({"ok":true,"group":g}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
@@ -999,7 +1024,7 @@ mod tests {
     fn bulk_delete_groups_parsers_cleans_references() {
         let mut st = json!({
           "groups":[
-            {"id":"g1","name":"keep","commands":[{"command":"show version","parser_id":"p1"}]},
+            {"id":"g1","name":"keep","commands":[{"command":"show version","parser_id":"p1","device_tab":"Overview","field_map":{"VERSION":"Overview.platform"}}]},
             {"id":"g2","name":"drop","commands":[{"command":"show version","parser_id":"p2"}]}],
           "parsers":[
             {"id":"p1","name":"keep-parser","group_ids":["g1","g2"]},
@@ -1012,6 +1037,8 @@ mod tests {
         assert_eq!(st["parsers"][0]["group_ids"], json!(["g1"]));
         assert_eq!(delete_parsers(&mut st, &["p1".into()]), vec!["p1"]);
         assert_eq!(st["groups"][0]["commands"][0]["parser_id"], "");
+        assert_eq!(st["groups"][0]["commands"][0]["device_tab"], "");
+        assert_eq!(st["groups"][0]["commands"][0]["field_map"], json!({}));
         assert_eq!(st["parsers"].as_array().unwrap().len(), 1);
     }
     #[test]
@@ -1023,16 +1050,22 @@ mod tests {
     fn raw_hidden_for_viewer_and_redacted_for_operator() {
         let d = json!({"ip":"10.0.0.1","snapshots":[{"command":"show running-config",
             "raw":"hostname sw1\nsnmp-server community public RO","parsed":[{"x":"password hunter2"}]}],
-            "identify_outputs":[{"command":"show version","raw":"enable secret 5 $1$xyz"}]});
+            "identify_outputs":[{"command":"show version","raw":"enable secret 5 $1$xyz"}],
+            "device_tabs":{"Neighbours":{"columns":[["remote_device","Remote device"]],
+              "rows":[["fw-1"]],"sources":[{"parser":"lldp_p"}]}}});
         let viewer = sanitize_device(d.clone(), false);
         assert_eq!(viewer["snapshots"][0]["raw"], "");
         assert_eq!(viewer["snapshots"][0]["parsed"], json!([]));
         assert_eq!(viewer["identify_outputs"][0]["raw"], "");
+        assert_eq!(viewer["device_tabs"]["Neighbours"]["rows"], json!([]));
+        assert_eq!(viewer["device_tabs"]["Neighbours"]["raw_hidden"], true);
+        assert_eq!(viewer["device_tabs"]["Neighbours"]["columns"][0][0], "remote_device");
         let oper = sanitize_device(d, true);
         let raw = oper["snapshots"][0]["raw"].as_str().unwrap();
         assert!(raw.contains("hostname sw1") && !raw.contains("public"));
         assert!(!oper["identify_outputs"][0]["raw"].as_str().unwrap().contains("$1$xyz"));
         assert!(!oper["snapshots"][0]["parsed"].to_string().contains("hunter2"));
+        assert_eq!(oper["device_tabs"]["Neighbours"]["rows"], json!([["fw-1"]]));
     }
 
 }

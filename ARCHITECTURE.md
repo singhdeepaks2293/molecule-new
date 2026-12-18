@@ -97,12 +97,21 @@ Parsers appears in its dropdown without clicking Edit again
   re-runs into its group. No group commands run while stuck.
   Authentication failure stops collection immediately (one password
   prompt) to avoid device lockouts.
-- **Device Groups** (`2 · Device Groups — Edit shows mapping`):
+- **Device Groups** (`2 · Device Groups — Edit: command → parser → device tab`):
   group fields Name / OS tag / Model / Minimum / Maximum / Priority
   (lowest first), enabled on/off, and the one-to-one
-  Command ↔ Parser mapping inside Edit — each command typed once,
-  dropdown lists only parsers saved to that group (other groups'
-  parsers are hidden and counted), one "Save group + mapping".
+  command → parser → device tab mapping inside Edit — each command
+  typed once, dropdown lists only parsers saved to that group (other
+  groups' parsers are hidden and counted), one "Save group + mapping".
+  Under a mapped parser: "Fills device tab" (Overview / Neighbours /
+  ARP / Routes / Config / Firewall — **no SoT record target**) plus a
+  per-parser-field dropdown to a tab column or "don't store", live
+  preview from the parser sample, suggested tab/fields pre-filled.
+  Stored on the group command as `device_tab` + `field_map`
+  (`{"NEIGHBOR":"Neighbours.remote_device"}`); validation rejects
+  no-tab/all-don't-store/wrong-column/duplicate-column (only Firewall
+  `from_to` takes SOURCE + DESTINATION). Legacy mappings auto-link
+  on normalize.
 - **OS-tag-authoritative matching**: the group form has no vendor
   field (vendor is derived from the OS tag), so vendor mismatch
   never rejects a group whose OS tag matches exactly; vendor only
@@ -118,7 +127,17 @@ Parsers appears in its dropdown without clicking Edit again
   through the jump host; device secret never in argv). Raw snapshots
   are secret-redacted before storage (size + SHA-256 of the redacted
   text) and role-gated (`collector.raw.view`); TextFSM-parsed
-  records show beside raw in Devices. Full-config commands are
+  records show beside raw in Devices. Collection also builds
+  `device_tabs` on the device (catalog-ordered columns, rows, source
+  chain group/command/parser/field_map; multiple commands filling
+  one tab merge rows) with POC normalization (ARP MAC colon form,
+  route protocol codes, permit→accept, CDP/LLDP protocol and
+  Firewall state auto-columns); `collection.completed` lists filled
+  tabs. **Devices UI is the exact ForgeSoT-POC replica with real
+  observed data**: summary boxes, click device → Overview /
+  Neighbours / ARP / Routes / Config / Firewall tabs, no intended/
+  SoT/Drift/History. Tab rows follow the raw role gate (Viewer/L1:
+  columns + source chain only). Full-config commands are
   blocked in Identify and need an explicit sensitive-config
   acknowledgement in a group. Commands are read-only validated
   (network CLI read verbs; Linux exact allowlist).
@@ -141,7 +160,8 @@ Parsers appears in its dropdown without clicking Edit again
   `POST /api/collector/parsers/delete`, `collector.write`, one state
   save, one `device_group.deleted`/`parser.deleted` event per item
   with `bulk:true`). Deleting groups removes those assignments from
-  parsers; deleting parsers clears mappings to raw-only.
+  parsers; deleting parsers clears mappings (incl. tab linking) to
+  raw-only.
 - Collector state persists in Postgres `collector_state`
   (`collector.json` file fallback), normalized on load so partial or
   legacy state cannot blank the GUI lists; new groups get a client

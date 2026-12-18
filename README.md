@@ -247,13 +247,37 @@ to create a regex, fix it, save, and the device re-runs into its group.
 Identified devices match a Device Group (OS tag, model glob,
 minimum/maximum version, priority — lowest first; legacy version/hardware
 regex still honoured) and run the group's commands; raw snapshots (SHA-256, size) and
-TextFSM-parsed records are shown in Devices. While any collection is
+TextFSM-parsed records are shown in Devices. **Devices is the exact
+ForgeSoT-POC replica layout with real observed data only** (summary
+boxes, click a device): tabs **Overview / Neighbours / ARP / Routes /
+Config / Firewall**. There is no intended/SoT state, no Drift column
+and no SoT record tab. Each tab is filled by field linking (below);
+Overview also keeps identity, Steps and raw/parsed Outputs, Config
+keeps the redacted backup snapshot (hash/size/time), and a stuck
+device keeps its raw Identify output + Fix-regex path. While any collection is
 running/queued the Devices list and open detail auto-refresh every
 second until it finishes (done/stuck/error), so a row never stays
 stuck on `running` after the backend completes.
 
-Device Groups Edit contains the one-to-one Command ↔ Parser mapping;
-the parser dropdown only lists parsers saved to that group; a parser
+Device Groups Edit contains the one-to-one
+**command → parser → device tab** mapping: under each mapped parser,
+"Fills device tab" picks Overview/Neighbours/ARP/Routes/Config/
+Firewall (**SoT record is not an option** — a parser never fills
+intended state) and every parser field gets a dropdown linking it to
+a column of that tab or "don't store", with a live preview from the
+parser's sample raw of what will land on the device page. Suggested
+tab/fields are pre-filled (e.g. `show lldp neighbors` → Neighbours,
+`NEIGHBOR` → Remote device; CDP/LLDP protocol and Firewall
+state=enabled auto-fill; ARP MAC, route protocol codes and
+permit→accept are normalized). One "Save group + mapping" saves
+group + command↔parser + field linking together; validation rejects
+no-tab, all-don't-store, wrong-tab columns and two fields on one
+column (only Firewall From → To takes SOURCE + DESTINATION).
+Collection stores `device_tabs` (columns/rows/source chain) on the
+device and `collection.completed` lists the filled tabs; tab rows
+are parsed data, so Viewer/L1 see columns/source only, rows hidden.
+Mappings saved before field linking existed auto-link with the
+suggested tab/fields on load. The parser dropdown only lists parsers saved to that group; a parser
 saved in TextFSM Parsers appears in the still-open Edit dropdown on
 return, no second Edit click. The frontend serves the UI and APIs with
 `Cache-Control: no-store` and stamps a content-hash `ui_version` into

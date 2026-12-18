@@ -255,6 +255,79 @@ try:
     check("command-parser mapping persisted",
           [g for g in st["groups"] if g["id"]=="grp-e2e-gui"][0]["commands"][0]["parser_id"]==pid,
           st["groups"])
+    check("legacy mapping auto-linked to Neighbours tab",
+          [g for g in st["groups"] if g["id"]=="grp-e2e-gui"][0]["commands"][0].get("device_tab")=="Neighbours"
+          and [g for g in st["groups"] if g["id"]=="grp-e2e-gui"][0]["commands"][0]
+              .get("field_map",{}).get("NEIGHBOR")=="Neighbours.remote_device",
+          st["groups"])
+    # field linking validation: SoT target, all don't-store, duplicate column
+    for label,tab,fm in [("SoT tab","SoT record",{"NEIGHBOR":"SoT record.remote_device"}),
+                         ("all dont-store","Neighbours",{"NEIGHBOR":""}),
+                         ("wrong tab column","ARP",{"NEIGHBOR":"Neighbours.remote_device"})]:
+        bad=json.loads(json.dumps(grp))
+        bad["commands"][0].update({"device_tab":tab,"field_map":fm})
+        c,v=req("POST",FE+"/api/collector/groups",bad)
+        assert c==400,(label,v)
+    check("field linking SoT/dont-store/wrong-column rejected", True)
+    # collection fills device tabs: map EOS show version -> Overview and
+    # show lldp neighbors -> Neighbours in all-eos, recollect 10.0.0.9
+    c,v=req("POST",FE+"/api/collector/parsers",
+      {"vendor":"Arista","command":"show version","custom_tag":"e2e-tabs",
+       "template":"Value VERSION (\\S+)\n\nStart\n  ^Software image version: ${VERSION}$$ -> Record",
+       "raw":"Software image version: 4.30.1F","group_ids":["all-eos"]})
+    assert c==200,v; ver_pid=v["parser"]["id"]
+    c,v=req("POST",FE+"/api/collector/parsers",
+      {"vendor":"Arista","command":"show lldp neighbors","custom_tag":"e2e-tabs",
+       "template":"Value NEIGHBOR (\\S+)\n\nStart\n  ^neighbor ${NEIGHBOR}$$ -> Record",
+       "raw":"neighbor switch2","group_ids":["all-eos"]})
+    assert c==200,v; lldp_pid=v["parser"]["id"]
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    eos=[g for g in st["groups"] if g["id"]=="all-eos"][0]
+    for m in eos["commands"]:
+        if m["command"]=="show version":
+            m.update({"parser_id":ver_pid,"device_tab":"Overview",
+                      "field_map":{"VERSION":"Overview.platform"}})
+    if not any(m["command"]=="show version" for m in eos["commands"]):
+        eos["commands"].append({"command":"show version","parser_id":ver_pid,
+            "device_tab":"Overview","field_map":{"VERSION":"Overview.platform"}})
+    for m in eos["commands"]:
+        if m["command"]=="show lldp neighbors":
+            m.update({"parser_id":lldp_pid,"device_tab":"Neighbours",
+                      "field_map":{"NEIGHBOR":"Neighbours.remote_device"}})
+    if not any(m["command"]=="show lldp neighbors" for m in eos["commands"]):
+        eos["commands"].append({"command":"show lldp neighbors","parser_id":lldp_pid,
+            "device_tab":"Neighbours","field_map":{"NEIGHBOR":"Neighbours.remote_device"}})
+    c,v=req("POST",FE+"/api/collector/groups",eos); assert c==200,v
+    c,st=req("GET",FE+"/api/collector/state")
+    saved=[g for g in st["groups"] if g["id"]=="all-eos"][0]
+    check("field linking persisted in group",
+          any(m.get("device_tab")=="Neighbours" for m in saved["commands"])
+          and any(m.get("field_map",{}).get("VERSION")=="Overview.platform"
+                  for m in saved["commands"]), saved)
+    c,v=req("POST",FE+"/api/devices/10.0.0.9/collect",{}); assert c==200,v
+    end=time.time()+30; dev=None
+    while time.time()<end:
+        dev=devices()["10.0.0.9"]
+        if dev.get("collection_status")=="done" and dev.get("device_tabs"): break
+        time.sleep(0.3)
+    tabs=dev.get("device_tabs",{})
+    check("collection fills Neighbours tab",
+          tabs.get("Neighbours",{}).get("rows")==[["LLDP","switch2"]], tabs)
+    check("collection fills Overview tab",
+          tabs.get("Overview",{}).get("rows")==[["4.30.1F"]], tabs)
+    check("device tab source chain stored",
+          tabs.get("Neighbours",{}).get("sources",[{}])[0].get("command")=="show lldp neighbors"
+          and "SoT record" not in tabs, tabs)
+    vd=devices("viewer-token")["10.0.0.9"]
+    check("viewer device tab rows hidden, columns kept",
+          vd.get("device_tabs",{}).get("Neighbours",{}).get("rows")==[]
+          and vd.get("device_tabs",{}).get("Neighbours",{}).get("raw_hidden") is True
+          and bool(vd.get("device_tabs",{}).get("Neighbours",{}).get("columns")), vd.get("device_tabs"))
+    c,v=req("GET",FE+"/api/events?limit=100"); assert c==200
+    check("collection.completed lists filled tabs",
+          any(e["type"]=="collection.completed"
+              and "Neighbours" in (e["data"].get("device_tabs") or [])
+              for e in v["events"]), v["events"][-10:])
     # bulk delete groups/parsers: one call, references cleaned, keeper stays
     for gid,name in [("grp-bulk-keep","Bulk Keep"),("grp-bulk-drop","Bulk Drop")]:
         c,v=req("POST",FE+"/api/collector/groups",
