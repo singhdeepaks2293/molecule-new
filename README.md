@@ -1,23 +1,25 @@
-# Molecule — Network (Devices/Discovery/Vault) + Identity + Logs
+# Molecule — Devices/Discovery/Unidentified/Vault/Device Groups/TextFSM Parsers + Identity + Logs
 
 Rust. Lightweight containers: frontend, discovery, vault, **iam**
 (login/MFA/roles) and **Postgres** (devices, events, users, sessions).
-UI: collapsible **Network** (Devices, Discovery, Vault), collapsible
-**Identity** (Users, Roles, Sessions, MFA) and **Logs**. Repo is
-`molecule-new`; everything inside is named Molecule.
+UI matches the Molecule SSH Collector POC exactly (layout, fields,
+colors, left sidebar): **Devices, Discovery, Unidentified Devices,
+Vault, Device Groups, TextFSM Parsers, Identity**
+(Users/Roles/Sessions/MFA) and **Logs**. Repo is `molecule-new`;
+everything inside is named Molecule.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  User --> Frontend["Frontend container (Rust) :8080<br/>Devices + Discovery + Vault tabs"]
-  Frontend -->|"proxy scan, profile IDs only"| Discovery["Discovery container (Rust) :8081<br/>hostNetwork, prober"]
+  User --> Frontend["Frontend container (Rust) :8080<br/>exact POC UI + collector APIs"]
+  Frontend -->|"proxy scan, profile IDs only"| Discovery["Discovery container (Rust) :8081<br/>hostNetwork, prober + SSH collector"]
   Frontend -->|"profile CRUD, masked only"| Vault["Vault container (Rust) :8082<br/>AES-256-GCM + Argon2id, seal/unseal"]
   Discovery -->|"60s lease, X-Vault-Token"| Vault
   Discovery -->|"Direct: ICMP / SSH tcp22 / SNMP v2c+v3 udp161"| Devices["Devices<br/>Router / Switch / Server"]
   Discovery -->|"Jump host SSH"| Jump["Jump host"] --> Devices
   Frontend --> IAM["IAM container (Rust) :8083<br/>login, TOTP MFA, lockout, sessions, 8 roles"]
-  Frontend --> Store[("Postgres :5432<br/>devices + events + users + sessions")]
+  Frontend --> Store[("Postgres :5432<br/>devices + events + users + sessions + collector_state")]
   IAM --> Store
   Vault --> VaultStore[("vault PVC<br/>vault.json, encrypted")]
   Store -->|"GET /api/events?after_seq="| Studio["Automation Studio (later)"]
@@ -27,11 +29,11 @@ Full detail: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 | Container | Port | Job | Storage |
 |---|---|---|---|
-| frontend | 8080 (k8s NodePort 30880) | UI, Devices store, events, scan proxy | PVC `frontend-data` |
-| discovery | 8081, hostNetwork | ICMP/SSH/SNMP probing, Direct or jump host | none (stateless) |
+| frontend | 8080 (k8s NodePort 30880) | exact POC UI, Devices/collector store, events, scan+collect proxy | Postgres (file fallback) |
+| discovery | 8081, hostNetwork | ICMP/SSH/SNMP probing + SSH collection, Direct or jump host | none (stateless) |
 | vault | 8082, ClusterIP only | encrypted credential profiles, seal/unseal, 60s leases | PVC `vault-data` |
 | iam | 8083, ClusterIP only | login, TOTP MFA, lockout, sessions, users/roles | Postgres |
-| postgres | 5432, ClusterIP only | devices, events, users, sessions | PVC `postgres-data` |
+| postgres | 5432, ClusterIP only | devices, events, users, sessions, collector_state | PVC `postgres-data` |
 
 ## Login / Identity
 
@@ -136,6 +138,10 @@ A scan's `correlation_id` is its `job_id`.
 | Identity | Delete user | `user.deleted`; failure `user.action.failed` (`action=user.delete`) |
 | Identity | Revoke session | `session.revoked`; failure `session.revoke.failed`; expiry `session.expired` |
 | Identity | Permission denied / login required | `auth.permission.denied` / `auth.login.required` |
+| Device Groups | Save Identify rules | `identify.updated` |
+| Device Groups | Save / delete group (single or bulk) | `device_group.saved` / `device_group.deleted` (bulk: one per item, `bulk:true`) |
+| TextFSM Parsers | Create / delete parser (single or bulk) | `parser.created` / `parser.deleted` (bulk: one per item, `bulk:true`) |
+| Collection | Import/recollect runs | `collection.started`, then `device.identified` / `device.unidentified` / `device.no_group` (with per-group rejection `reasons`), then `collection.completed` / `collection.failed` / `collection.skipped` |
 | Logs | Download logs | `logs.exported` (`count`, `category`) |
 
 Read-only views (Devices/Discovery results/Vault status+profiles/Users/Roles/Sessions/Logs refresh+filter)
@@ -210,21 +216,19 @@ PORT=8080 cargo run --bin frontend
 ## Scope / honesty
 
 Patterns referenced (own implementation, no code copied): NetXMS,
-Netdisco/Thola, Scanopy, Orb Agent. Not included by scope: LLDP/CDP,
-ARP/MAC, interfaces/VLAN, vendor/model/serial inventory, topology,
+Netdisco/Thola, Scanopy, Orb Agent. Not included by scope: topology,
 scheduled rediscovery. Automation Studio comes later and will consume
-the system-events API.
+the system-events API. Neighbours/ARP/routes/config collection runs
+only as Device Group commands the user configures (read-only,
+redacted, role-gated) — there is no built-in adapter catalogue yet.
 
-Verified: `cargo test` 23/23; localhost E2E with real Postgres
-(first-run Admin setup, MFA enroll+login, 8 roles, viewer 403 on
-import/scan, lockout after 5 + admin unlock, devices/events/users
-in Postgres, logout) — `evidence-iam-postgres.json`; earlier
-3-service E2E (vault init,
-profiles masked, lease blocked for browser, scan by profile ID,
-import, seal/unseal, secrets absent from events/devices/vault files);
-lab k3s rollout at `192.168.1.18:30880` (health `vault:true`, awaiting
-user Initialize); prod discovery works. Not yet verified: live SNMP
-device-type classification on the real switch.
+Verified: `cargo test` 55/55; localhost E2E with real Postgres
+(first-run Admin setup, MFA enroll+login, 8 roles, viewer 403,
+lockout/unlock, logout) — `evidence-iam-postgres.json`; collector
+fake-SSH + GUI-logic E2E (below); lab k3s rollout and lab-router
+collector test (below). Not yet verified: live SNMP device-type
+classification on a real switch, real-device (non-drone) direct +
+jump-host collection with packet capture, verbatim ntc-templates.
 
 ## SSH collector (Device Groups / Unidentified Devices / TextFSM Parsers)
 
@@ -236,7 +240,8 @@ Logs. Discovery/Vault/Identity/Logs functionality unchanged.
 After Discovery import, collection runs automatically: Discovery leases
 the device SSH credential from Vault and runs Identify rules in order
 (multiple commands per rule, combined raw output). Vendor/OS/version/
-hardware must all be filled by the rule regexes; otherwise the device
+hardware must all be filled by the rule regexes (Linux hardware
+optional, see below); otherwise the device
 stays stuck in Unidentified Devices with raw output shown — select text
 to create a regex, fix it, save, and the device re-runs into its group.
 Identified devices match a Device Group (OS tag, model glob,
@@ -305,9 +310,11 @@ Collector safety (bug-fix round):
   `cat /sys/class/dmi/id/product_serial` are rejected. Linux identify
   hardware comes from `Hardware Model:` (hostnamectl) or DMI
   `product_name` (last identify command), never the `uname -a`
-  hostname; the old seeded hostname regex is repaired on load. If
-  neither source answers, the device stays Unidentified (missing
-  hardware) instead of guessing.
+  hostname; the old seeded hostname regex is repaired on load.
+  Hardware is **optional for Linux** (containers, many ARM boards and
+  Raspberry Pis have no DMI file): if neither source answers the
+  device still identifies on vendor + OS + version with hardware
+  empty — it then only matches Linux groups with no hardware rule.
 - **Every** discovery endpoint except `GET /health` requires the shared
   internal token (`X-Internal-Token`, same `VAULT_INTERNAL_TOKEN` as
   Vault lease): scan, jump test, cancel, scan status and
@@ -372,7 +379,22 @@ update, in-page confirm Cancel/Delete, and bulk group/parser delete
 (keeper unticked stays) are covered. Collector state is normalized on load (missing/null
 fields cannot blank the lists) and new groups get a client id before
 first save so retries update instead of duplicating.
-**Real-device testing is still open**: no direct or jump-host
-collection against a real device yet, no packet capture, and
-ntc-templates files copied verbatim remain unverified beyond the
-sample fixtures above.
+**Lab-router test PASS (2026-12-18, lab k3s `192.168.1.18:30880`,
+exact POC UI, Vault initialized/unsealed)**: Discovery found
+containerlab switch1 `172.24.23.6` (ICMP/SSH/SNMP reachable) and
+switch3 `172.24.23.3` (ICMP/SNMP reachable, SSH no reply, not
+importable). With Vault SSH profile `lab-router-ssh`, collection
+identified switch1 as vendor `Drones`, OS `EOS`, version `0.1.0`,
+hardware `DRN-7050X` (EOS Identify regex fixed from raw output in
+Unidentified Devices), matched group `e2e-test-lab-eos` by OS tag
+despite stored vendor `Arista`, and collected `show version`.
+Bulk delete then removed 19 test groups + 7 test parsers in two
+calls, leaving only the lab group; parser
+`arista_show_version_v1_lab_eos_admin` was re-added for
+`show version`, mapped 1:1 in the group, and recollect parsed
+`VENDOR=Drones, VERSION=0.1.0` with raw retained (Logs:
+`parser.created`, `device_group.saved`, `collection.completed`).
+**Still open**: the lab device is a Drones EOS-flavour drone, not a
+real Arista/Cisco switch — real-device direct + jump-host
+collection, packet capture, switch3 SSH reachability, verbatim
+ntc-templates, and production rollout of the collector slice.

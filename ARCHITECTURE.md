@@ -2,19 +2,26 @@
 
 Repo name is `molecule-new`; everything inside is named Molecule.
 Rust, lightweight containers: frontend, discovery, vault, iam,
-Postgres. UI: collapsible **Network** (Devices/Discovery/Vault),
-collapsible **Identity** (Users/Roles/Sessions/MFA), **Logs**.
+Postgres.
+
+UI is the exact Molecule SSH Collector POC layout, fields and colors
+(left sidebar, light + dark). Left tabs, in order: **Devices,
+Discovery, Unidentified Devices, Vault, Device Groups, TextFSM
+Parsers, Identity** (Users/Roles/Sessions/MFA), **Logs**. Discovery,
+Vault, Identity and Logs keep their existing functionality; the
+collector adds Device Groups, Unidentified Devices and TextFSM
+Parsers, plus identity/group/collection detail in Devices.
 
 ```mermaid
 flowchart LR
-  User --> Frontend["Frontend container (Rust) :8080<br/>Devices + Discovery + Vault tabs"]
-  Frontend -->|"proxy scan, profile IDs only"| Discovery["Discovery container (Rust) :8081<br/>hostNetwork, prober"]
+  User --> Frontend["Frontend container (Rust) :8080<br/>exact POC UI: Devices/Discovery/Unidentified/<br/>Vault/Device Groups/TextFSM/Identity/Logs"]
+  Frontend -->|"proxy scan + collect, profile IDs only,<br/>X-Internal-Token"| Discovery["Discovery container (Rust) :8081<br/>hostNetwork, prober + SSH collector"]
   Frontend -->|"profile CRUD, masked only"| Vault["Vault container (Rust) :8082<br/>AES-256-GCM + Argon2id, seal/unseal"]
   Discovery -->|"60s lease, X-Vault-Token"| Vault
-  Discovery -->|"Direct: ICMP / SSH tcp22 / SNMP v2c+v3 udp161"| Devices["Devices<br/>Router / Switch / Server"]
-  Discovery -->|"Jump host SSH"| Jump["Jump host"] --> Devices
+  Discovery -->|"Direct: ICMP / SSH / SNMP v2c+v3"| Devices["Devices<br/>Router / Switch / Server"]
+  Discovery -->|"Jump host SSH (scan + nested collect)"| Jump["Jump host"] --> Devices
   Frontend --> IAM["IAM :8083 login/MFA/roles"]
-  Frontend --> Store[("Postgres devices+events+users+sessions")]
+  Frontend --> Store[("Postgres devices+events+users+sessions<br/>+ collector_state")]
   IAM --> Store
   Vault --> VaultStore[("vault PVC<br/>vault.json, encrypted")]
   Store -->|"GET /api/events?after_seq="| Studio["Automation Studio (later)"]
@@ -24,15 +31,33 @@ flowchart LR
 
 | Container | Port | Network | Job | Storage |
 |---|---|---|---|---|
-| frontend | 8080, k8s NodePort 30880 | normal | UI, session/role gate, scan/vault/iam proxy | Postgres (file fallback) |
-| discovery | 8081 | hostNetwork / `network_mode: host` | ICMP + SSH (tcp22) + SNMP v2c/v3 (udp161) probing, Direct or jump host | none, stateless |
+| frontend | 8080, k8s NodePort 30880 | normal | exact POC UI, session/role gate, scan/vault/iam/collector APIs, collector state + group matching + TextFSM parsing, events | Postgres (file fallback) |
+| discovery | 8081 | hostNetwork / `network_mode: host` | ICMP + SSH + SNMP v2c/v3 probing and SSH command collection (`/internal/collect`), Direct or jump host | none, stateless |
 | vault | 8082, ClusterIP only | normal | encrypted credential profiles, seal/unseal, 60s leases to Discovery | PVC `vault-data` (`vault.json`) |
 | iam | 8083, ClusterIP only | normal | login, TOTP MFA, lockout, sessions, 8 roles | Postgres |
-| postgres | 5432, ClusterIP only | normal | devices, events, users, sessions | PVC `postgres-data` |
+| postgres | 5432, ClusterIP only | normal | devices, events, users, sessions, collector_state | PVC `postgres-data` |
 
 Discovery must run on a node labelled `molecule/discovery=true`
 (label first in prod, or the pod stays Pending). hostNetwork means
-probes leave from the node/host IP, so device subnets are reachable.
+probes and SSH collection leave from the node/host IP, so device
+subnets are reachable. Every discovery endpoint except `GET /health`
+and Vault lease redemption require the shared `VAULT_INTERNAL_TOKEN`
+(fail-closed when unset/empty/placeholder; only explicit
+`MOLECULE_ALLOW_INSECURE_DEV=1` opens local dev).
+
+## Stale-tab guard
+
+The frontend serves the UI and every API response with
+`Cache-Control: no-store`, stamps a content-hash `ui_version` into
+the served page (shown in the sidebar) and reports the same value in
+`GET /health`. On every nav click the page re-checks `/health`
+(`cache:'no-store'`); if the versions differ it shows a
+"Molecule was updated — Reload" banner instead of silently running
+stale JS after a deploy. Collector state is also fetched
+`cache:'no-store'`, and returning to Device Groups refreshes a
+still-open group Edit form, so a parser just saved in TextFSM
+Parsers appears in its dropdown without clicking Edit again
+(unsaved edits are preserved).
 
 ## Flow
 
@@ -50,27 +75,114 @@ probes leave from the node/host IP, so device subnets are reachable.
    + `sysServices` with confidence + evidence (`Unknown` without SNMP).
 4. ICMP never decides existence — ping-off devices still show via
    SSH/SNMP. Filters: All/Alive/SSH/ICMP/SNMP/No reply + type.
-5. Import selected → Devices tab (dedupe by IP, type + profile saved).
-6. Every step appends a system event (JSONL, `seq` + `correlation_id`,
+5. Import selected → Devices tab (dedupe by IP, type + profile saved),
+   and SSH collection starts automatically.
+6. Every step appends a system event (`seq` + `correlation_id`,
    no secrets) for later Automation Studio via
-   `GET /api/events?after_seq=`.
+   `GET /api/events?after_seq=`. All events show in Logs.
 
-## Created
+## SSH collector
 
-- Rust frontend + discovery + vault containers, Docker Compose +
-  Kubernetes manifests (`k8s/molecule-new.yaml`)
-- Devices + Discovery + Vault tabs only, Import to Devices
-- Multiple subnet/IP comma targets with dedupe + `found_in`, Direct/Jump
-- ICMP/SSH/SNMPv2c/v3 reachability, ping-off still alive
-- Vault: encrypted profiles, seal/unseal/init, 60s lease, browser
-  never sees secrets
-- Device type Router/Switch/Server from SNMP evidence
-- System events JSONL outbox, correlation ID, `/api/events`
-- Tests 20/20, localhost 3-service E2E, lab k3s rollout
-  (`192.168.1.18:30880`, health `vault:true`, awaiting Initialize),
-  prod discovery verified by user
-- Not yet verified: live SNMP type classification on real switch;
-  prod Vault rollout (3 images, label node first, change
-  `vault-internal` token placeholder before apply)
+- **Identify first** (Device Groups → `1 · Identify`): rules run in
+  order, multiple commands per rule, combined raw output; regexes
+  must fill vendor + OS + version + hardware (Linux hardware is
+  optional — containers/ARM/Raspberry Pi may have no DMI; vendor, OS
+  and version still required, hardware never falls back to hostname).
+  If a rule matches but a required field is missing, the device is
+  stuck in **Unidentified Devices** with the raw output per command:
+  select text to create a regex, fix it, save, and the device
+  re-runs into its group. No group commands run while stuck.
+  Authentication failure stops collection immediately (one password
+  prompt) to avoid device lockouts.
+- **Device Groups** (`2 · Device Groups — Edit shows mapping`):
+  group fields Name / OS tag / Model / Minimum / Maximum / Priority
+  (lowest first), enabled on/off, and the one-to-one
+  Command ↔ Parser mapping inside Edit — each command typed once,
+  dropdown lists only parsers saved to that group (other groups'
+  parsers are hidden and counted), one "Save group + mapping".
+- **OS-tag-authoritative matching**: the group form has no vendor
+  field (vendor is derived from the OS tag), so vendor mismatch
+  never rejects a group whose OS tag matches exactly; vendor only
+  gates tag-less groups and otherwise is a specificity tie-breaker.
+  Specificity at equal priority: hardware regex > exact model >
+  glob model > version regex > bounded version range > OS tag >
+  vendor (Catalyst 9300 beats generic All IOS-XE; an exact-model
+  group beats `model *`). When nothing matches, `device.no_group`
+  carries the identity plus per-group rejection reasons
+  (disabled/model/version/os_tag/vendor/regex), also stored on the
+  device as `group_rejections` and cleared on successful collection.
+- **Collection**: group commands run over SSH (direct, or nested SSH
+  through the jump host; device secret never in argv). Raw snapshots
+  are secret-redacted before storage (size + SHA-256 of the redacted
+  text) and role-gated (`collector.raw.view`); TextFSM-parsed
+  records show beside raw in Devices. Full-config commands are
+  blocked in Identify and need an explicit sensitive-config
+  acknowledgement in a group. Commands are read-only validated
+  (network CLI read verbs; Linux exact allowlist).
+- **TextFSM Parsers**: vendor dropdown, command, custom tag, login
+  username (read-only), system-maintained version; saved as
+  `vendor_command_version_customtag_username`, with the exact name
+  shown only on the final Save button. Searchable Device Group
+  picker (first 30 matches shown, works past 100 groups, selected
+  chips persist). Live test must parse ≥1 record before saving.
+  Google TextFSM semantics (Continue, Next.Record, Clear/Clearall,
+  Error, state transitions, Required, Filldown/Fillup/List);
+  unknown action/state is an error, never a silent stop.
+- **Deletes**: no browser `confirm()`/`alert()` anywhere — one
+  in-page modal lists exactly what will be deleted (Cancel focused
+  first; Esc/outside-click cancels) for credential profiles, users,
+  devices, Identify rules, Device Groups and TextFSM parsers.
+  Device Groups and Saved TextFSM parsers also have tick-boxes with
+  Select all + Delete selected (bulk APIs
+  `POST /api/collector/groups/delete` /
+  `POST /api/collector/parsers/delete`, `collector.write`, one state
+  save, one `device_group.deleted`/`parser.deleted` event per item
+  with `bulk:true`). Deleting groups removes those assignments from
+  parsers; deleting parsers clears mappings to raw-only.
+- Collector state persists in Postgres `collector_state`
+  (`collector.json` file fallback), normalized on load so partial or
+  legacy state cannot blank the GUI lists; new groups get a client
+  id before first save so re-saves update instead of duplicating.
+  Events: `collection.started/completed/failed/skipped`,
+  `device.identified`, `device.unidentified`, `device.no_group`,
+  `identify.updated`, `device_group.saved/deleted`,
+  `parser.created/deleted`.
 
-- IAM container (login, TOTP MFA, lockout, sessions, 8 roles) + Postgres (devices/events/users/sessions); collapsible Network/Identity nav + Logs tab.
+## Lab test (2026-12-18, lab k3s `192.168.1.18:30880`)
+
+Verified end to end in the GUI against the containerlab
+`overeng-evpn` lab (172.24.23.0/24), exact POC UI deployed
+frontend-only, health `internal_auth:"token"`, Vault initialized and
+unsealed by the user:
+
+- Discovery found switch1 `172.24.23.6` (ICMP/SSH/SNMP reachable,
+  imported) and switch3 `172.24.23.3` (ICMP/SNMP reachable, SSH no
+  reply on TCP/22, not importable — still open).
+- SSH profile `lab-router-ssh` created in Vault from the lab config
+  (value never printed); collection identified the device as
+  vendor `Drones`, OS `EOS`, version `0.1.0`, hardware `DRN-7050X`
+  after fixing the EOS Identify regex from the raw output in
+  Unidentified Devices.
+- OS-tag matching fix proven live: the Drones EOS device matched
+  group `e2e-test-lab-eos` (os_tag `eos`, model `DRN-7050X`,
+  version range 0.0.0–9.9.9) despite the group's stored vendor
+  `Arista`; `collection.completed` with 1 command, no
+  `device.no_group` after the fix.
+- Bulk delete proven live: 19 test groups and 7 test parsers deleted
+  in two bulk calls (Select all, untick the lab keeper), leaving
+  only `e2e-test-lab-eos`; recollect still PASS.
+- Lab parser re-added and mapped 1:1:
+  `arista_show_version_v1_lab_eos_admin` for `show version`, saved
+  to `e2e-test-lab-eos` only; recollect parsed
+  `VENDOR=Drones, VERSION=0.1.0` with raw retained.
+- GUI E2E also covers Identify add/save, group create/list/Edit,
+  parser create/select-group/list, group-only parser dropdown,
+  mapping save, dropdown auto-refresh on tab return (after one page
+  reload onto the no-store UI), and Logs events for every step.
+
+Honest gaps: the lab device is a Drones EOS-flavour drone, not a
+real Arista/Cisco switch; real-device direct + jump-host collection
+and packet capture are still owed, switch3 SSH reachability is
+unresolved, ntc-templates files copied verbatim are unverified
+beyond sample fixtures, and production has not received the
+collector slice yet.
