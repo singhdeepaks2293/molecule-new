@@ -191,7 +191,10 @@ fn vault_url() -> String {
 }
 // Minimal HTTP client to a backend service (http://host:port/path)
 fn proxy(method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
-    proxy_to(&discovery_url(), "discovery", method, path, body)
+    // Every discovery endpoint except /health requires the shared token.
+    let token = molecule_new::internal_token().unwrap_or_default();
+    proxy_hdr(&discovery_url(), "discovery", method, path, body,
+        &format!("X-Internal-Token: {token}\r\n"))
 }
 fn proxy_to(url: &str, name: &str, method: &str, path: &str, body: &[u8])
     -> Result<(u16, Vec<u8>), String> { proxy_hdr(url, name, method, path, body, "") }
@@ -324,11 +327,7 @@ fn run_commands(dev:&Value,commands:&[String])->Result<Vec<Value>,String>{
  let body=json!({"ip":dev["ip"],"profile_id":dev["credential_profile_id"],
   "via":dev["via"],"jump_ip":dev["jump_ip"],"jump_port":dev["jump_port"],
   "jump_profile_id":dev["jump_profile_id"],"commands":commands}).to_string();
- // Same shared token Vault lease uses; discovery rejects unauthenticated
- // /internal/collect when a token is configured.
- let token=std::env::var("VAULT_INTERNAL_TOKEN").unwrap_or_default();
- let (code,b)=proxy_hdr(&discovery_url(),"discovery","POST","/internal/collect",
-   body.as_bytes(),&format!("X-Internal-Token: {token}\r\n"))?;
+ let (code,b)=proxy("POST","/internal/collect",body.as_bytes())?;
  let v:Value=serde_json::from_slice(&b).unwrap_or_else(|_|json!({}));
  if code!=200{return Err(v["error"].as_str().unwrap_or("collect failed").to_string())}
  Ok(v["outputs"].as_array().cloned().unwrap_or_default())}
@@ -510,7 +509,11 @@ fn handle(mut stream: TcpStream, store: Store) {
         return respond(&mut stream, 200, "text/html", INDEX.as_bytes());
     }
     if method == "GET" && path == "/health" {
-        let disc = proxy("GET", "/health", b"").map(|(c, _)| c == 200).unwrap_or(false);
+        let disc_health: Value = proxy("GET", "/health", b"")
+            .ok().and_then(|(c, b)| if c == 200 { serde_json::from_slice(&b).ok() } else { None })
+            .unwrap_or_else(|| json!({"ok": false}));
+        let disc = disc_health["ok"] == json!(true)
+            && disc_health["internal_auth"] != json!("misconfigured");
         let vault: Value = proxy_to(&vault_url(), "vault", "GET", "/health", b"")
             .ok().and_then(|(c, b)| if c == 200 { serde_json::from_slice(&b).ok() } else { None })
             .unwrap_or_else(|| json!({"ok": false}));
@@ -519,7 +522,8 @@ fn handle(mut stream: TcpStream, store: Store) {
         return respond_json(&mut stream, 200, &json!({"ok": true, "discovery": disc, "iam": iam,
             "database": molecule_new::database_url().is_some(),
             "vault": vault["ok"], "vault_sealed": vault["sealed"],
-            "vault_initialized": vault["initialized"]}));
+            "vault_initialized": vault["initialized"],
+            "internal_auth": disc_health["internal_auth"]}));
     }
     // ---- IAM: login/setup/mfa are public; everything else needs session
     if path.starts_with("/api/auth/") || path.starts_with("/api/iam/") {

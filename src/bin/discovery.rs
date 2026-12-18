@@ -771,7 +771,7 @@ fn vault_lease(profile_id: &str) -> Result<Value, String> {
     let rest = url.strip_prefix("http://").ok_or("VAULT_URL must be http://")?;
     let hostport = rest.split('/').next().unwrap_or(rest);
     let body = json!({"profile_id": profile_id}).to_string();
-    let token = std::env::var("VAULT_INTERNAL_TOKEN").unwrap_or_default();
+    let token = molecule_new::internal_token().unwrap_or_default();
     let mut s = TcpStream::connect(hostport)
         .map_err(|e| format!("vault unreachable at {url}: {e}"))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
@@ -843,23 +843,13 @@ fn respond_json(stream: &mut TcpStream, code: u16, v: &Value) {
     respond(stream, code, "application/json", v.to_string().as_bytes());
 }
 
-/// Same shared-token check Vault uses for lease redemption. Discovery is
-/// hostNetwork, so /internal/collect must not be callable by anyone who can
-/// reach :8081. No token configured = local dev only (compose/k8s set one).
-fn internal_token_ok_with(head: &str, expected: Option<&str>) -> bool {
-    match expected {
-        Some(t) if !t.is_empty() => head.lines().any(|l| {
-            let l = l.trim();
-            (l.to_lowercase().starts_with("x-internal-token:")
-                || l.to_lowercase().starts_with("x-vault-token:"))
-                && l.split_once(':').map(|(_, v)| v.trim() == t).unwrap_or(false)
-        }),
-        _ => true,
-    }
-}
-fn internal_token_ok(head: &str) -> bool {
-    internal_token_ok_with(head, std::env::var("VAULT_INTERNAL_TOKEN").ok().as_deref())
-}
+/// Shared-token gate for EVERY discovery endpoint except /health.
+/// Discovery is hostNetwork on :8081: scan, jump test, cancel, scan
+/// status and /internal/collect can all reach devices or redeem Vault
+/// leases, so none may be callable by whoever can reach the port.
+/// Fail closed when VAULT_INTERNAL_TOKEN is unset/placeholder; only
+/// MOLECULE_ALLOW_INSECURE_DEV=1 opens it (explicit local dev).
+fn internal_token_ok(head: &str) -> bool { molecule_new::internal_auth_ok(head) }
 fn profile_to_target(ip: &str, prof: &Value) -> Result<Jump, String> {
     let f = &prof["fields"];
     match prof["type"].as_str().unwrap_or("") {
@@ -973,8 +963,15 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
     }
     let body: Value = serde_json::from_slice(&buf[header_end..]).unwrap_or_else(|_| json!({}));
 
+    if !(method == "GET" && path == "/health") && !internal_token_ok(&head) {
+        return respond_json(&mut stream, 403, &json!({"error":
+            "bad or missing internal token (set VAULT_INTERNAL_TOKEN;              MOLECULE_ALLOW_INSECURE_DEV=1 is local-dev only)"}));
+    }
     if method == "GET" {
-        if path == "/health" { return respond_json(&mut stream, 200, &json!({"ok": true})); }
+        if path == "/health" {
+            return respond_json(&mut stream, 200, &json!({"ok": true,
+                "internal_auth": molecule_new::internal_auth_mode()}));
+        }
         if let Some(id) = path.strip_prefix("/api/scan/") {
             let job = jobs.lock().unwrap().get(id).cloned();
             return match job {
@@ -994,10 +991,6 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
         return respond_json(&mut stream, 200, &json!({"service":"discovery","ok":true}));
     }
     if method == "POST" {
-        if path == "/internal/collect" && !internal_token_ok(&head) {
-            return respond_json(&mut stream, 403,
-                &json!({"error": "bad internal token"}));
-        }
         let result: Result<Value, String> = (|| {
             if path == "/api/jump/test" {
                 let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
@@ -1251,12 +1244,15 @@ mod tests {
         assert!(!is_auth_failure("% Invalid input detected"));
     }
     #[test]
-    fn internal_collect_token_gate() {
-        assert!(internal_token_ok_with("POST / HTTP/1.1\r\nX-Internal-Token: s3cret\r\n", Some("s3cret")));
-        assert!(internal_token_ok_with("X-Vault-Token: s3cret", Some("s3cret")));
-        assert!(!internal_token_ok_with("X-Internal-Token: wrong", Some("s3cret")));
-        assert!(!internal_token_ok_with("POST / HTTP/1.1", Some("s3cret")));
-        assert!(internal_token_ok_with("POST / HTTP/1.1", None)); // local dev only
+    fn internal_token_gate_fail_closed() {
+        // Pure helper (lib) covers token/dev/placeholder matrix; discovery
+        // applies it to every endpoint except GET /health (see handle()).
+        assert!(molecule_new::internal_auth_ok_with(
+            "X-Internal-Token: s3cret", Some("s3cret"), false));
+        assert!(!molecule_new::internal_auth_ok_with(
+            "POST /api/scan HTTP/1.1", None, false));
+        assert!(!molecule_new::internal_auth_ok_with(
+            "POST /api/jump/test HTTP/1.1", Some("change-me-in-prod"), false));
     }
     #[test]
     fn nested_jump_script_quotes_secret_and_command() {

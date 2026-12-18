@@ -18,7 +18,8 @@ pub fn validate_command(c:&str)->Result<(),String>{
       return Err(format!("read-only command only: {c}"))}
     return Ok(())}
   "cat"=>{
-    if ["cat /etc/os-release","cat /etc/hostname","cat /proc/sys/kernel/hostname"].contains(&lower.as_str()){return Ok(())}
+    if ["cat /etc/os-release","cat /etc/hostname","cat /proc/sys/kernel/hostname",
+        "cat /sys/class/dmi/id/product_name","cat /sys/class/dmi/id/sys_vendor"].contains(&lower.as_str()){return Ok(())}
     return Err(format!("read-only command only: {c}"))}
   "hostname"=>{
     if ["hostname","hostname -f","hostname -s","hostname -i"].contains(&lower.as_str()){return Ok(())}
@@ -58,29 +59,65 @@ pub fn validate_command(c:&str)->Result<(),String>{
    return Err(format!("command not allowed: {c}"))}
  Ok(())}
 /// Redact credential-looking values before raw output is stored or shown.
-/// Line based, structure preserved; the stored snapshot is the redacted text.
+/// Structure preserved; stored snapshot is the redacted text. Covers
+/// vendor config forms even when the line has no generic keyword:
+/// Cisco/NX-OS/EOS (username/enable secret, snmp community/user auth+priv,
+/// radius/tacacs/isakmp/neighbor/key-string/message-digest), Junos
+/// (encrypted-password $9$, authentication-key, pre-shared-key), Huawei
+/// (cipher/irreversible-cipher), FortiOS (set password/key/psksecret ENC),
+/// PAN-OS (phash), Nokia/Extreme, plus encoded hashes ($1$/$5$/$6$/$9$/
+/// $2y$/{SSHA}), Authorization headers, URL credentials, JWT/AWS keys.
+/// Still pattern-based: a bare secret with no label/format cannot be
+/// detected — raw stays role-gated and config commands need acknowledgement.
 pub fn redact_secrets(raw:&str)->String{
+ // (pattern, replacement) applied per line; $1 = label kept.
+ let pats:[(&str,&str);14]=[
+  // encoded hash anywhere on line (no keyword needed)
+  (r"(\$[1569]\$|\$2[aby]\$|\{SSHA\}|\{SHA\}|\{CRYPT\})\S*","<redacted>"),
+  // FortiOS ENC blobs / Huawei cipher values
+  (r"(?i)\b(ENC|cipher|irreversible-cipher)\s+\S+","$1 <redacted>"),
+  // Authorization: Bearer/Basic xxx ; URL user:pass@
+  (r"(?i)(authorization\s*:\s*(?:bearer|basic))\s+\S+","$1 <redacted>"),
+  (r"(://[^/\s:@]+:)[^@\s]+(@)","$1<redacted>$2"),
+  // JWT / AWS access key id
+  (r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}","<redacted>"),
+  (r"\bAKIA[0-9A-Z]{16}\b","<redacted>"),
+  // key=value / key: value credential assignments (Linux/API style)
+  (r"(?i)\b(password|passwd|passphrase|secret|token|api[-_]?key|auth[-_]?pass|priv[-_]?pass|psk|shared[-_]?secret)\s*[:=]\s*\S+","$1=<redacted>"),
+  // Junos/Nokia quoted secrets: encrypted-password "$9$..", ascii-text ".."
+  (r#"(?i)(encrypted-password|ascii-text|pre-shared-key|authentication-key|shared-secret|phash|password-hash)\s+"[^"]*""#,"$1 \"<redacted>\""),
+  // SNMP user auth/priv phrases (value follows proto keyword)
+  (r"(?i)\b(auth|priv)\s+(md5|sha\d*|des|aes(?:128|192|256)?)\s+(?:\d+\s+)?\S+","$1 $2 <redacted>"),
+  // message-digest-key <n> md5 <value>, authentication-key <value> etc.
+  (r"(?i)(message-digest-key\s+\d+\s+md5|authentication-key|key-string|neighbor\s+\S+\s+password|bgp\s+password|ldp\s+neighbor\s+\S+\s+password)\s+\S+","$1 <redacted>"),
+  // set password/key/psksecret/secret/passwd <value> (FortiOS/PAN)
+  (r"(?i)\b(set\s+(?:password|passwd|key|psksecret|secret|private-key))\s+\S+","$1 <redacted>"),
+  // username <name> ... (password|secret) [level/type] <value> (Cisco/EOS)
+  (r"(?i)^(\s*username\s+\S+.*?)\b(password|secret)\s+(?:\d+\s+)?\S+","$1$2 <redacted>"),
+  // generic keyword then optional type number then value, rest of line cut
+  (r"(?i)^(\s*.*?\b(?:password|passwd|passphrase|secret|community|pre-shared-key|preshared|api-key|api_key|token|credential|key-string|authentication-key|shared-secret|psksecret|phash|radius-server key|tacacs-server key|crypto isakmp key|snmp-server community|enable secret|enable password))\b.*$","$1 <redacted>"),
+  // bare `key <value>` at line end (radius/tacacs/isakmp/ntp forms)
+  (r"(?i)^(\s*.*\b(?:radius|tacacs|isakmp|ntp|ospf|isis|vrrp|standby|key-chain).*?\bkey)\s+(?:\d+\s+)?\S+\s*$","$1 <redacted>"),
+ ];
+ let compiled:Vec<(regex::Regex,&str)>=pats.iter()
+   .filter_map(|(p,r)|regex::Regex::new(p).ok().map(|re|(re,*r))).collect();
  let mut out=Vec::new();let mut in_key=false;
  for line in raw.lines(){
   let low=line.to_lowercase();
   if low.contains("begin")&&low.contains("private key"){in_key=true;out.push("<redacted private key>".into());continue}
   if in_key{if low.contains("end")&&low.contains("private key"){in_key=false}continue}
-  let secret_word=["password","passwd","secret","community","pre-shared-key","preshared",
-    "api-key","api_key","token","credential","key-string","authentication-key",
-    "snmp-server user","crypto isakmp key","radius-server key","tacacs-server key",
-    "neighbor password","md5 password"].iter().any(|w|low.contains(w));
-  if secret_word{
-    // Keep the label, drop everything after the secret keyword / separator.
-    let mut cut=line.len();
-    for w in ["password","passwd","secret","community","pre-shared-key","preshared","api-key",
-              "api_key","token","credential","key-string","authentication-key","key"]{
-      if let Some(pos)=low.find(w){cut=cut.min(pos+w.len())}}
-    out.push(format!("{} <redacted>",line[..cut].trim_end()));
-  }else{out.push(line.to_string())}}
+  let mut l=line.to_string();
+  for (re,repl) in &compiled{l=re.replace_all(&l,*repl).into_owned()}
+  out.push(l)}
  let mut s=out.join("\n");if raw.ends_with('\n'){s.push('\n')}s}
 fn rule(id:&str,name:&str,cmds:&[&str],words:&[&str],tag:&str,v:&str,o:&str,ver:&str,hw:&str)->Value{
  json!({"id":id,"name":name,"commands":cmds,"match_words":words,"os_tag":tag,"enabled":true,
  "regex":{"vendor":v,"os":o,"version":ver,"hardware":hw}})}
+/// Linux hardware: `Hardware Model:` from hostnamectl, else the final
+/// line of combined output (product_name is the last identify command).
+/// Never the hostname from `uname -a` (that was the old seeded regex).
+pub const LINUX_HW_REGEX:&str=r"(?:Hardware Model:\s*(.+)|(?:^|\n)([A-Za-z][A-Za-z0-9 ._,()+\/-]{1,})\s*\z)";
+const OLD_LINUX_HW_REGEX:&str=r"^(?:Linux)\s+(\S+)";
 pub fn default_state()->Value{
  let identify=vec![
   rule("cisco-iosxe","Cisco IOS-XE",&["show version","show inventory"],&["Cisco IOS XE","IOS-XE"],"ios-xe",r"(Cisco)",r"(IOS XE|IOS-XE)",r"Version\s+([0-9][0-9A-Za-z.\-]*)",r"(?:Model Number|PID)\s*[: ]\s*([A-Za-z0-9\-]+)"),
@@ -94,7 +131,7 @@ pub fn default_state()->Value{
   rule("nokia-srlinux","Nokia SR Linux",&["info version"],&["SR Linux"],"sr-linux",r"(Nokia)",r"(SR Linux)",r"Version\s*[: ]\s*([0-9.]+)",r"Chassis Type\s*[: ]\s*([A-Za-z0-9\-]+)"),
   rule("extreme-exos","Extreme EXOS",&["show version"],&["ExtremeXOS","EXOS"],"exos",r"(Extreme)",r"(ExtremeXOS|EXOS)",r"Image\s*:\s*ExtremeXOS version ([0-9.]+)",r"Switch\s*:\s*([A-Za-z0-9\-]+)"),
   rule("extreme-voss","Extreme VOSS",&["show sys-info"],&["VOSS"],"voss",r"(Extreme)",r"(VOSS)",r"FW:\s*([0-9.]+)",r"Model\s*[: ]\s*([A-Za-z0-9\-]+)"),
-  rule("linux","Linux",&["uname -a","cat /etc/os-release"],&["Linux"],"linux",r"(Linux)",r#"PRETTY_NAME="([^"]+)""#,r#"VERSION_ID="?([0-9.]+)"#,r"^(?:Linux)\s+(\S+)"),
+  rule("linux","Linux",&["uname -a","cat /etc/os-release","hostnamectl status","cat /sys/class/dmi/id/product_name"],&["Linux"],"linux",r"(Linux)",r#"PRETTY_NAME="([^"]+)""#,r#"VERSION_ID="?([0-9.]+)"#,LINUX_HW_REGEX),
  ];
  let grp=|id:&str,name:&str,vendor:&str,tag:&str,cmds:&[&str]|json!({"id":id,"name":name,"vendor":vendor,"os_tag":tag,"version_regex":"","hardware_regex":"",
    "commands":cmds.iter().map(|c|json!({"command":c,"parser_id":""})).collect::<Vec<_>>()});
@@ -106,13 +143,15 @@ pub fn default_state()->Value{
   grp("all-nx-os","All NX-OS","Cisco","nx-os",&["show lldp neighbors","show interface brief"]),
   grp("all-eos","All EOS","Arista","eos",&["show lldp neighbors","show interfaces status"]),
   grp("all-junos","All Junos","Juniper","junos",&["show lldp neighbors","show interfaces terse"]),
-  grp("linux-servers","Linux servers","Linux","linux",&["ip -br addr","hostname"]),
+  grp("linux-servers","Linux servers","Linux","linux",&["cat /sys/class/dmi/id/product_name","cat /sys/class/dmi/id/sys_vendor","ip -br addr","hostname"]),
  ],"parsers":[]})
 }
 pub fn capture(pattern:&str,text:&str)->Option<String>{
  if pattern.trim().is_empty(){return None}
  let re=regex::RegexBuilder::new(pattern).multi_line(true).case_insensitive(true).build().ok()?;
- let c=re.captures(text)?;let m=c.get(1).or_else(||c.get(0))?;
+ let c=re.captures(text)?;
+ let m=(1..c.len()).filter_map(|i|c.get(i)).find(|m|!m.as_str().trim().is_empty())
+   .or_else(||c.get(0))?;
  let v=m.as_str().trim().trim_matches('"').to_string();if v.is_empty(){None}else{Some(v)}}
 pub fn valid_regex(p:&str)->Result<(),String>{regex::Regex::new(p).map(|_|()).map_err(|e|format!("bad regex {p}: {e}"))}
 pub fn identify_from_outputs(state:&Value,outputs:&[(String,String,String)])->Value{
@@ -124,7 +163,11 @@ pub fn evaluate_rule(rule:&Value,raw:&str)->(bool,Value,Vec<String>){
  let mut id=json!({"vendor":"","os":"","os_tag":rule["os_tag"],"version":"","hardware":"","rule_id":rule["id"],"rule_name":rule["name"]});
  let mut missing=vec![];
  for f in ["vendor","os","version","hardware"]{
-   match capture(rule["regex"][f].as_str().unwrap_or(""),raw){Some(v)=>id[f]=json!(v),None=>missing.push(f.to_string())}}
+   match capture(rule["regex"][f].as_str().unwrap_or(""),raw){
+     // Linux fallback is final line; a lone uname line is not hardware.
+     Some(v) if !(f=="hardware"&&rule["id"].as_str()==Some("linux")
+       &&v.starts_with("Linux "))=>id[f]=json!(v),
+     _=>missing.push(f.to_string())}}
  (matched,id,missing)}
 pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
  let groups=state["groups"].as_array()?;
@@ -146,6 +189,20 @@ pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
 /// Repair already-seeded state: Catalyst 9300 shipped with empty regexes and
 /// could never win. Fill them only when still empty (user edits are kept).
 pub fn normalize_state(state:&mut Value){
+ // Repair seeded Linux rule: hardware was hostname from uname -a.
+ if let Some(rules)=state["identify"].as_array_mut(){
+  for r in rules{
+   if r["id"].as_str()==Some("linux")
+     &&r["regex"]["hardware"].as_str()==Some(OLD_LINUX_HW_REGEX){
+    r["regex"]["hardware"]=json!(LINUX_HW_REGEX);
+    let mut cmds:Vec<String>=r["commands"].as_array().cloned().unwrap_or_default()
+      .iter().filter_map(|c|c.as_str().map(|x|x.to_string())).collect();
+    for c in ["hostnamectl status","cat /sys/class/dmi/id/product_name"]{
+      if !cmds.iter().any(|x|x==c){cmds.push(c.into())}}
+    // product_name must stay last: hardware regex fallback is final line.
+    cmds.retain(|c|c!="cat /sys/class/dmi/id/product_name");
+    cmds.push("cat /sys/class/dmi/id/product_name".into());
+    r["commands"]=json!(cmds);}}}
  if let Some(groups)=state["groups"].as_array_mut(){
   for g in groups{
    if g["id"].as_str()==Some("catalyst-9300"){
@@ -159,9 +216,26 @@ pub fn next_version(state:&Value,vendor:&str,command:&str,tag:&str,user:&str)->u
   slug(p["vendor"].as_str().unwrap_or(""))==slug(vendor)&&slug(p["command"].as_str().unwrap_or(""))==slug(command)
   &&slug(p["custom_tag"].as_str().unwrap_or(""))==slug(tag)&&slug(p["username"].as_str().unwrap_or(""))==slug(user))
   .filter_map(|p|p["version"].as_u64()).max().unwrap_or(0)+1).unwrap_or(1)}
+/// Commands whose output is a full device configuration: even redacted,
+/// treat as sensitive. A group may only save them after explicit
+/// acknowledgement (`sensitive_commands_acknowledged: true`, GUI checkbox
+/// with warning). Identify rules may never use them.
+pub fn is_sensitive_command(c:&str)->bool{
+ let c=c.trim().to_lowercase();
+ let c=c.split_whitespace().collect::<Vec<_>>().join(" ");
+ ["show running-config","show startup-config","show running","show config",
+  "show configuration","show configuration | display set",
+  "display current-configuration","display saved-configuration",
+  "show full-configuration","get system config","show tech-support",
+  "show tech","request support information"].contains(&c.as_str())
+  ||c.starts_with("show running-config ")||c.starts_with("show configuration ")
+  ||c.starts_with("display current-configuration ")}
 pub fn validate_state(state:&Value)->Result<(),String>{
  for r in state["identify"].as_array().cloned().unwrap_or_default(){
-  for c in r["commands"].as_array().cloned().unwrap_or_default(){validate_command(c.as_str().unwrap_or(""))?}
+  for c in r["commands"].as_array().cloned().unwrap_or_default(){
+   let c=c.as_str().unwrap_or("");validate_command(c)?;
+   if is_sensitive_command(c){return Err(format!(
+     "sensitive config command not allowed in Identify rules: {c}"))}}
   for f in ["vendor","os","version","hardware"]{let p=r["regex"][f].as_str().unwrap_or("");if !p.is_empty(){valid_regex(p)?}}}
  let parser_ids:HashSet<String>=state["parsers"].as_array().cloned().unwrap_or_default().iter()
   .filter_map(|p|p["id"].as_str().map(|s|s.to_string())).collect();
@@ -169,6 +243,10 @@ pub fn validate_state(state:&Value)->Result<(),String>{
   let mut cmds=HashSet::new();let mut parsers=HashSet::new();
   for m in g["commands"].as_array().cloned().unwrap_or_default(){
    let c=m["command"].as_str().unwrap_or("").trim().to_lowercase();validate_command(&c)?;
+   if is_sensitive_command(&c)
+     &&g["sensitive_commands_acknowledged"].as_bool()!=Some(true){
+     return Err(format!("'{c}' returns full device config: tick        'I understand sensitive config output' (sensitive_commands_acknowledged)        on group '{}' to save it; output is still redacted and raw-role gated",
+       g["name"].as_str().unwrap_or("")))}
    if !cmds.insert(c.clone()){return Err(format!("duplicate command in group: {c}"))}
    let pid=m["parser_id"].as_str().unwrap_or("");
    if !pid.is_empty(){
@@ -203,6 +281,10 @@ fn parse_action(text:&str)->Result<Action,String>{
  if first=="Error"||first.starts_with("Error"){
    a.error=Some(text.trim_start_matches("Error").trim().trim_matches('"').to_string());
    return Ok(a)}
+ // State-only transition: `-> Version` (action part is optional).
+ if !first.contains('.')&&!["Next","Continue","NoRecord","Record","Clear","Clearall","ClearAll"].contains(&first){
+   if parts.next().is_some(){return Err(format!("unknown TextFSM action: {text}"))}
+   a.state=Some(first.to_string());return Ok(a)}
  for tok in first.split('.'){
   match tok{
    "Next"=>a.line=LineAction::Next,
@@ -359,10 +441,10 @@ mod tests{
  #[test]fn validate_command_exact_linux_allowlist(){
   for ok in ["show version","show running-config","show ip interface brief","display version",
     "get system status","info version","uname -a","cat /etc/os-release","hostname",
-    "ip -br addr","ip addr show dev eth0","ip route","ip route get 10.0.0.1","hostnamectl status"]{
+    "cat /sys/class/dmi/id/product_name","cat /sys/class/dmi/id/sys_vendor","ip -br addr","ip addr show dev eth0","ip route","ip route get 10.0.0.1","hostnamectl status"]{
     assert!(validate_command(ok).is_ok(),"{ok}");}
   for bad in ["ip addr add 10.0.0.1/24 dev eth0","hostname newname","cat /etc/shadow",
-    "cat /etc/passwd","ip link set eth0 down","show version; reload","configure terminal",
+    "cat /etc/passwd","cat /sys/class/dmi/id/product_serial","cat /sys/class/dmi/id/../product_name","ip link set eth0 down","show version; reload","configure terminal",
     "show version | include x","uname -a; id","ip route del default","get system status; set x"]{
     assert!(validate_command(bad).is_err(),"{bad}");}}
  #[test]fn redact_secrets_from_config(){
@@ -371,6 +453,80 @@ enable secret 5 $1$xyz\npassword 7 0822455D0A16\ninterface Gi1/0/1\n description
   let r=redact_secrets(raw);
   for leaked in ["$1$abcd","public","$1$xyz","0822455D0A16"]{assert!(!r.contains(leaked),"{r}")}
   assert!(r.contains("hostname sw1")&&r.contains("description uplink")&&r.contains("<redacted>"));}
+ #[test]fn linux_hardware_not_hostname(){
+  let s=default_state();
+  let r=s["identify"].as_array().unwrap().iter().find(|r|r["id"]=="linux").unwrap();
+  assert!(r["commands"].as_array().unwrap().iter()
+    .any(|c|c=="cat /sys/class/dmi/id/product_name"));
+  // hostnamectl present
+  let raw="Linux web-prod-01 6.8.0 x86_64 GNU/Linux\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\nVERSION_ID=\"24.04\"\n\
+Static hostname: web-prod-01\nOperating System: Ubuntu 24.04 LTS\nHardware Model: PowerEdge R750\nPowerEdge R750";
+  let(m,id,missing)=evaluate_rule(r,raw);
+  assert!(m&&missing.is_empty(),"{id} {missing:?}");
+  assert_eq!(id["hardware"],"PowerEdge R750");
+  assert_ne!(id["hardware"],"web-prod-01");
+  // no hostnamectl: product_name is final line
+  let raw="Linux db-02 5.15.0 x86_64\nPRETTY_NAME=\"Debian GNU/Linux 12\"\nVERSION_ID=\"12\"\nProLiant DL380 Gen10";
+  let(_,id,missing)=evaluate_rule(r,raw);
+  assert!(missing.is_empty(),"{id} {missing:?}");
+  assert_eq!(id["hardware"],"ProLiant DL380 Gen10");
+  // neither: stuck (missing hardware), never hostname
+  let raw="Linux db-02 5.15.0 x86_64\nPRETTY_NAME=\"Debian GNU/Linux 12\"\nVERSION_ID=\"12\"";
+  let(_,id,missing)=evaluate_rule(r,raw);
+  assert_eq!(missing,vec!["hardware"]);assert_eq!(id["hardware"],"");
+  // old seeded rule repaired on load, custom regex kept
+  let mut old=default_state();
+  let r=old["identify"].as_array_mut().unwrap().iter_mut().find(|r|r["id"]=="linux").unwrap();
+  r["commands"]=json!(["uname -a","cat /etc/os-release"]);
+  r["regex"]["hardware"]=json!(OLD_LINUX_HW_REGEX);
+  normalize_state(&mut old);
+  let r=old["identify"].as_array().unwrap().iter().find(|r|r["id"]=="linux").unwrap();
+  assert_eq!(r["regex"]["hardware"],LINUX_HW_REGEX);
+  assert_eq!(r["commands"].as_array().unwrap().last().unwrap(),
+    "cat /sys/class/dmi/id/product_name");}
+ #[test]fn sensitive_config_command_needs_ack(){
+  assert!(is_sensitive_command("show running-config"));
+  assert!(is_sensitive_command("Show Configuration"));
+  assert!(is_sensitive_command("display current-configuration"));
+  assert!(!is_sensitive_command("show ip route"));
+  let mut s=default_state();
+  s["groups"][0]["commands"].as_array_mut().unwrap()
+    .push(json!({"command":"show running-config","parser_id":""}));
+  let e=validate_state(&s).unwrap_err();
+  assert!(e.contains("sensitive_commands_acknowledged"),"{e}");
+  s["groups"][0]["sensitive_commands_acknowledged"]=json!(true);
+  assert!(validate_state(&s).is_ok());
+  // Identify rules may never run config dumps
+  let mut s=default_state();
+  s["identify"][0]["commands"].as_array_mut().unwrap().push(json!("show running-config"));
+  assert!(validate_state(&s).is_err());}
+ #[test]fn redact_vendor_secret_forms(){
+  let raw="hostname sw1\n\
+username admin privilege 15 secret 5 $1$abcd\n\
+snmp-server user netops grp v3 auth sha AuthPass123 priv aes 128 PrivPass123\n\
+radius-server host 10.0.0.5 key RadSecret1\n\
+ip ospf message-digest-key 1 md5 OspfSecret1\n\
+neighbor 10.0.0.2 password BgpSecret1\n\
+set password ENC FortinetEncBlob123\n\
+set psksecret ENC PskBlob123\n\
+password cipher HuaweiCipher123\n\
+shared-key cipher HuaweiShared123\n\
+encrypted-password \"$9$JunosSecret123\"\n\
+pre-shared-key ascii-text \"JunosPsk123\"\n\
+phash $5$PanHash123\n\
+Authorization: Bearer BearerToken123\n\
+url https://admin:UrlPass123@10.0.0.1/api\n\
+api_key=ApiKey12345\n\
+description uplink to core\n\
+interface GigabitEthernet1/0/1";
+  let r=redact_secrets(raw);
+  for leaked in ["$1$abcd","AuthPass123","PrivPass123","RadSecret1","OspfSecret1",
+    "BgpSecret1","FortinetEncBlob123","PskBlob123","HuaweiCipher123",
+    "HuaweiShared123","JunosSecret123","JunosPsk123","PanHash123",
+    "BearerToken123","UrlPass123","ApiKey12345"]{
+    assert!(!r.contains(leaked),"leaked {leaked} in:\n{r}")}
+  assert!(r.contains("hostname sw1")&&r.contains("description uplink to core")
+    &&r.contains("interface GigabitEthernet1/0/1"),"{r}");}
  #[test]fn textfsm_real_semantics(){
   // No action = Next.NoRecord (values accumulate, no row per match);
   // Continue keeps matching same line; Next.Record emits.

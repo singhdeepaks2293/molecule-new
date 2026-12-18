@@ -45,6 +45,47 @@ pub fn roles_json() -> Value {
     })).collect::<Vec<_>>()})
 }
 
+/// Shared service-to-service token (frontend -> discovery, discovery ->
+/// Vault lease). Fail closed: an unset/empty/placeholder token denies
+/// unless MOLECULE_ALLOW_INSECURE_DEV=1 is set explicitly (local dev only,
+/// never compose/k8s prod). Placeholder values shipped in old examples are
+/// treated as unset so a copied example cannot become a known credential.
+pub fn internal_token() -> Option<String> {
+    std::env::var("VAULT_INTERNAL_TOKEN").ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty()
+            && !matches!(t.as_str(),
+                "dev-internal-token-change-me" | "change-me-in-prod" | "change-me"))
+}
+pub fn insecure_dev_allowed() -> bool {
+    matches!(std::env::var("MOLECULE_ALLOW_INSECURE_DEV").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes"))
+}
+pub fn internal_auth_ok_with(head: &str, expected: Option<&str>, allow_dev: bool) -> bool {
+    let Some(expected) = expected.map(str::trim).filter(|t| !t.is_empty()
+        && !matches!(*t, "dev-internal-token-change-me" | "change-me-in-prod" | "change-me"))
+    else { return allow_dev };
+    head.lines().any(|l| {
+        let Some((name, value)) = l.trim().split_once(':') else { return false };
+        if !matches!(name.trim().to_ascii_lowercase().as_str(),
+            "x-internal-token" | "x-vault-token") { return false; }
+        let value = value.trim().as_bytes();
+        let expected = expected.as_bytes();
+        // Constant-time for equal lengths; length itself is not secret.
+        value.len() == expected.len()
+            && value.iter().zip(expected).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    })
+}
+pub fn internal_auth_ok(head: &str) -> bool {
+    internal_auth_ok_with(head, internal_token().as_deref(), insecure_dev_allowed())
+}
+/// "token" | "dev-open" | "misconfigured" — safe for health responses.
+pub fn internal_auth_mode() -> &'static str {
+    if internal_token().is_some() { "token" }
+    else if insecure_dev_allowed() { "dev-open" }
+    else { "misconfigured" }
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs()).unwrap_or(0)
@@ -233,6 +274,19 @@ mod tests {
         assert!(svg.starts_with("<?xml") || svg.starts_with("<svg"), "qr svg: {}", &svg[..svg.len().min(80)]);
         assert!(svg.contains("<path") || svg.contains("<rect"));
         assert!(svg.len() > 500);
+    }
+    #[test]
+    fn internal_auth_fail_closed() {
+        let head = "POST /api/scan HTTP/1.1\r\nX-Internal-Token: s3cret-value\r\n";
+        assert!(internal_auth_ok_with(head, Some("s3cret-value"), false));
+        assert!(internal_auth_ok_with("X-Vault-Token: s3cret-value", Some("s3cret-value"), false));
+        assert!(!internal_auth_ok_with(head, Some("wrong"), false));
+        assert!(!internal_auth_ok_with("POST / HTTP/1.1", Some("s3cret-value"), false));
+        // Unset/empty/placeholder token denies in prod, explicit dev only.
+        for unset in [None, Some(""), Some("dev-internal-token-change-me"), Some("change-me-in-prod")] {
+            assert!(!internal_auth_ok_with(head, unset, false), "{unset:?}");
+            assert!(internal_auth_ok_with(head, unset, true), "{unset:?}");
+        }
     }
     #[test]
     fn password_roundtrip() {

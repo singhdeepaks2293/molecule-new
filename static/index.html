@@ -763,7 +763,7 @@ function renderGroups(){$('groupList').innerHTML=collector.groups.map(g=>`<div c
 $('groupList').onclick=async e=>{const ed=e.target.closest('[data-gedit]'),del=e.target.closest('[data-gdel]');
  if(ed)editGroup(collector.groups.find(g=>g.id===ed.dataset.gedit));
  if(del&&confirm('Delete group?')){await fetch('/api/collector/groups/'+del.dataset.gdel,{method:'DELETE'});loadCollector()}};
-$('newGroup').onclick=()=>editGroup({id:'',name:'',vendor:'Cisco',os_tag:'',version_regex:'',hardware_regex:'',commands:[{command:'show lldp neighbors',parser_id:''}]});
+$('newGroup').onclick=()=>editGroup({id:'',name:'',vendor:'Cisco',os_tag:'',version_regex:'',hardware_regex:'',commands:[{command:'show lldp neighbors',parser_id:''}],sensitive_commands_acknowledged:false});
 function editGroup(g){editingGroup=JSON.parse(JSON.stringify(g));const parsers=collector.parsers.filter(p=>(p.group_ids||[]).includes(g.id));
  $('groupEdit').innerHTML=`<section class="frame"><h2>Edit group + mapping</h2><div class="grid">
  <div><label>Name</label><input id="gName" value="${esc(g.name)}"></div><div><label>Vendor</label><input id="gVendor" value="${esc(g.vendor)}"></div>
@@ -771,6 +771,10 @@ function editGroup(g){editingGroup=JSON.parse(JSON.stringify(g));const parsers=c
  <div><label>Hardware regex</label><input id="gHw" class="mono" value="${esc(g.hardware_regex||'')}"></div></div>
  <h2>Command ↔ Parser mapping</h2><p class="note">Only parsers saved to this group are in dropdown. Other group parsers hidden.</p>
  <div id="gCmds">${(g.commands||[]).map((m,i)=>cmdRow(m,i,parsers)).join('')}</div>
+ <label class="note"><input type="checkbox" id="gSensitiveAck" ${g.sensitive_commands_acknowledged?'checked':''}>
+ I understand sensitive config output — commands like <span class="mono">show running-config</span> return full device
+ config. Output is secret-redacted before storage and raw is role-gated, but redaction is pattern-based:
+ check your vendor config format first. Required to save such commands.</label>
  <div class="row"><button class="btn" id="gAddCmd">Add command</button><button class="btn primary" id="gSave">Save group + mapping</button><span class="status" id="gMsg"></span></div></section>`;
  $('gAddCmd').onclick=()=>{syncGroupEdit();editingGroup.commands.push({command:'show version',parser_id:''});editGroup(editingGroup)};
  $('gCmds').onclick=e=>{const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit();editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
@@ -780,6 +784,7 @@ function cmdRow(m,i,parsers){return `<div class="grid"><div><label>Command</labe
  <div><button class="btn" data-cmdel="${i}">Remove</button></div></div>`}
 function syncGroupEdit(){if(!editingGroup)return;editingGroup.name=$('gName').value;editingGroup.vendor=$('gVendor').value;editingGroup.os_tag=$('gTag').value;
  editingGroup.version_regex=$('gVer').value;editingGroup.hardware_regex=$('gHw').value;
+ editingGroup.sensitive_commands_acknowledged=$('gSensitiveAck')?.checked||false;
  document.querySelectorAll('[data-gcmd]').forEach(el=>editingGroup.commands[+el.dataset.gcmd].command=el.value);
  document.querySelectorAll('[data-gparser]').forEach(el=>editingGroup.commands[+el.dataset.gparser].parser_id=el.value)}
 function renderUnidentified(){$('unCount').textContent=collector.unidentified.length?'('+collector.unidentified.length+')':'';

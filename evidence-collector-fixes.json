@@ -4,6 +4,11 @@
  "checks": [
   "internal collect no token 403",
   "internal collect with token 200",
+  "discovery scan/jump/status/cancel no token 403",
+  "discovery scan status with token passes gate (404)",
+  "discovery jump test with token 200",
+  "running-config without ack rejected",
+  "running-config with ack saved",
   "ip addr add rejected",
   "catalyst group wins",
   "eos done",
@@ -12,11 +17,15 @@
   "bad auth stopped after 1 login",
   "bad auth status error",
   "skipped no profile",
+  "linux hardware is DMI model not hostname",
   "jump nested collect",
   "unique key files",
   "concurrent imports all collected",
   "viewer raw hidden",
   "textfsm Continue/Next.Record/no-action",
-  "identify save retries error (1 more login)"
+  "identify save retries error (1 more login)",
+  "discovery no token fail-closed 403",
+  "discovery placeholder token fail-closed 403",
+  "explicit dev flag opens discovery (404 not 403)"
  ]
 }

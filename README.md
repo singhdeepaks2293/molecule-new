@@ -88,9 +88,18 @@ never in prod. OIDC/LDAP are planned, not built.
   60-second lease directly from Vault (`X-Vault-Token`,
   service-to-service; browser access to lease is blocked). Secrets live
   only in Discovery memory (+ 0600 temp config for SNMPv3).
-- Set a real `VAULT_INTERNAL_TOKEN` in prod (compose env / k8s Secret
-  `vault-internal`) — change the repo placeholder before applying, and
-  do not commit your real value.
+- `VAULT_INTERNAL_TOKEN` is **required and fail-closed**: unset, empty
+  or a known placeholder (`dev-internal-token-change-me`,
+  `change-me-in-prod`) denies Vault lease redemption and every discovery
+  endpoint except `GET /health` (scan, jump test, cancel, scan status,
+  `/internal/collect`). Compose refuses to start without it
+  (`${VAULT_INTERNAL_TOKEN:?...}`, no default); k8s has no placeholder
+  Secret in the repo — create `vault-internal` before apply (below).
+  Generate with `openssl rand -hex 32`; never commit the real value.
+  Local dev without a token needs the explicit
+  `MOLECULE_ALLOW_INSECURE_DEV=1` flag — never set it in prod.
+  Frontend `/health` reports `internal_auth: token|dev-open|misconfigured`
+  and discovery counts unhealthy when misconfigured.
 
 ## System events (for later Automation Studio)
 
@@ -142,7 +151,7 @@ curl 'http://127.0.0.1:8080/api/events?type=device.found'
 ## Docker (local / prod VM)
 
 ```bash
-docker compose up -d --build
+VAULT_INTERNAL_TOKEN="$(openssl rand -hex 32)" docker compose up -d --build
 curl http://127.0.0.1:8080/health
 # open http://<host-ip>:8080 -> create Admin -> login + MFA enroll ->
 # Vault Initialize -> add profile ->
@@ -162,8 +171,12 @@ discovery pod stays Pending and the frontend health check hangs.
 ```bash
 cd ~/molecule-new && git pull
 kubectl label node <node> molecule/discovery=true --overwrite
-# change vault-internal token + molecule-db password/url in
+# create the internal-token Secret first (not in repo; pods will not
+# start without it) + change molecule-db password/url in
 # k8s/molecule-new.yaml (local only, do not commit real values)
+kubectl create namespace molecule --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n molecule create secret generic vault-internal \
+  --from-literal=token="$(openssl rand -hex 32)"
 docker build -f Dockerfile.frontend  -t molecule-frontend:current .
 docker build -f Dockerfile.discovery -t molecule-discovery:current .
 docker build -f Dockerfile.vault     -t molecule-vault:current .
@@ -187,9 +200,11 @@ PVC); credential profiles stay encrypted on the vault PVC.
 
 ```bash
 cargo test
-VAULT_INTERNAL_TOKEN=dev PORT=8082 cargo run --bin vault &
-VAULT_INTERNAL_TOKEN=dev PORT=8081 cargo run --bin discovery &
+export VAULT_INTERNAL_TOKEN="$(openssl rand -hex 32)"
+PORT=8082 cargo run --bin vault &
+PORT=8081 cargo run --bin discovery &
 PORT=8080 cargo run --bin frontend
+# or tokenless local dev only: MOLECULE_ALLOW_INSECURE_DEV=1 on all three
 ```
 
 ## Scope / honesty
@@ -255,28 +270,52 @@ Collector safety (bug-fix round):
   prompt, no further identify rules/commands) to avoid device lockouts.
 - Commands are read-only: network CLI `show/display/get/info` with no
   write/admin tokens or shell metacharacters; Linux is an exact
-  allowlist (`uname`, `cat /etc/os-release`, `hostname`, `ip addr/link/
-  route show…`) — `ip addr add`, `hostname <name>`, `cat /etc/shadow`
-  are rejected.
-- Discovery `/internal/collect` requires the shared internal token
-  (`X-Internal-Token`, same `VAULT_INTERNAL_TOKEN` as Vault lease) when
-  one is configured — frontend sends it; compose/k8s set it on frontend
-  too. With no token configured (local dev only) it is open, same as
-  Vault lease. Other discovery endpoints (scan/jump test) still rely on
-  the frontend proxy + network placement; do not expose :8081 directly.
-- Raw output is secret-redacted before storage (password/secret/
-  community/token/key lines, private-key blocks) and role-gated:
-  `collector.raw.view` (Admin/Operator/L3/Provisioning/L2/Operations);
-  Viewer and L1 see status/metadata only, never raw or parsed records.
-  Redaction is line-pattern based, not a guarantee for every vendor
-  secret format — treat raw as sensitive anyway.
+  allowlist (`uname`, `cat /etc/os-release`, `hostnamectl status`,
+  `cat /sys/class/dmi/id/product_name`, `hostname`, `ip addr/link/route
+  show…`) — `ip addr add`, `hostname <name>`, `cat /etc/shadow`,
+  `cat /sys/class/dmi/id/product_serial` are rejected. Linux identify
+  hardware comes from `Hardware Model:` (hostnamectl) or DMI
+  `product_name` (last identify command), never the `uname -a`
+  hostname; the old seeded hostname regex is repaired on load. If
+  neither source answers, the device stays Unidentified (missing
+  hardware) instead of guessing.
+- **Every** discovery endpoint except `GET /health` requires the shared
+  internal token (`X-Internal-Token`, same `VAULT_INTERNAL_TOKEN` as
+  Vault lease): scan, jump test, cancel, scan status and
+  `/internal/collect` — frontend sends it on all discovery calls.
+  Fail-closed: unset/placeholder token = 403 everywhere (and Vault lease
+  denied); only explicit `MOLECULE_ALLOW_INSECURE_DEV=1` opens it for
+  local dev. Still do not expose :8081 outside the host/cluster.
+- Raw output is secret-redacted before storage and role-gated
+  (`collector.raw.view`: Admin/Operator/L3/Provisioning/L2/Operations;
+  Viewer and L1 see status/metadata only). Redaction covers vendor
+  forms even without a generic keyword: Cisco/NX-OS/EOS username/enable
+  secret, SNMP community + user auth/priv, radius/tacacs/isakmp/
+  neighbor/key-string/message-digest keys; Junos `encrypted-password
+  "$9$…"`, `pre-shared-key ascii-text`; Huawei `cipher`/
+  `irreversible-cipher`; FortiOS `set password/key/psksecret ENC …`;
+  PAN-OS `phash`; encoded hashes (`$1$/$5$/$6$/$9$/$2y$/{SSHA}`),
+  Authorization headers, URL credentials, JWT/AWS keys, private-key
+  blocks. Still pattern-based: a bare secret with no label or known
+  format cannot be detected — treat raw as sensitive anyway.
+- Full-config commands (`show running-config`, `show configuration`,
+  `display current-configuration`, `show tech-support`, …) are
+  **blocked in Identify rules** and a Device Group can only save them
+  after ticking “I understand sensitive config output”
+  (`sensitive_commands_acknowledged`); output is still redacted and
+  raw-role gated. Check your vendor's config format against the
+  redaction patterns before acknowledging.
 - TextFSM follows Google semantics: default `Next.NoRecord`, `Continue`
   re-matches the same line with following rules, `Next.Record`,
   `Clear`/`Clearall`, `Error`, state transitions (not with Continue),
   Required suppresses a record, EOF state, Filldown/Fillup/List.
-  Unknown action/state is an error, never a silent stop. Not a full
-  ntc-templates compatibility proof — test templates before saving
-  (the parser tab requires ≥1 parsed record).
+. Unknown action/state is an error, never a silent stop; state-only
+  transitions (`-> Version`) are supported. Sample ntc-templates-style
+  fixtures (`tests/textfsm_ntc_samples.rs`: IOS ip-interface-brief +
+  vlan-brief List/Continue, EOS interfaces-status, Junos
+  interfaces-terse Filldown, NX-OS version multi-state) pass, but that
+  is not a full ntc-templates compatibility proof — test templates
+  before saving (the parser tab requires ≥1 parsed record).
 - Jump-host devices collect through the jump host (nested SSH script
   over stdin; device secret never in argv on either host; password
   devices need `sshpass` on the jump host, honest error if missing).
@@ -286,12 +325,16 @@ Collector safety (bug-fix round):
   over stdin, not argv.
 - Saving Identify rules retries stuck, error and skipped devices.
 
-Verified: `cargo test` 42/42 + fake-SSH E2E
-(`scripts/e2e_collector_fixes.py`, evidence
-`evidence-collector-fixes.json`: token 403/200, Catalyst wins, redacted
-running-config, >200KB output intact, bad auth = exactly 1 login,
-jump nested collect, unique key files, 8 concurrent imports, Viewer
-raw hidden, TextFSM Continue/Next.Record, identify-save retry).
-Real switch SSH + packet capture not yet done; direct/jump collection
-against a real device, and TextFSM templates copied from ntc-templates,
-remain unverified.
+Verified: `cargo test` (incl. 5 ntc-style TextFSM fixtures) + fake-SSH
+E2E (`scripts/e2e_collector_fixes.py`, evidence
+`evidence-collector-fixes.json`, 24 checks: token gate on
+collect/scan/jump/status/cancel, no-token + placeholder fail-closed,
+explicit dev flag, running-config ack required, Catalyst wins, vendor
+redaction, Linux DMI hardware not hostname, >200KB output intact, bad
+auth = exactly 1 login, jump nested collect, unique key files, 8
+concurrent imports, Viewer raw hidden, TextFSM Continue/Next.Record,
+identify-save retry).
+**Real-device testing is still open**: no direct or jump-host
+collection against a real device yet, no packet capture, and
+ntc-templates files copied verbatim remain unverified beyond the
+sample fixtures above.

@@ -64,15 +64,28 @@ if os.environ.get("SSHPASS")=="badpass":
 EOS="Arista DCS-7050\nEOS\nSoftware image version: 4.30.1F\nModel: DCS-7050\n"
 CAT="Cisco IOS XE Software, Version 17.9.4\n"
 def out(cmd, ip):
+    if ip.endswith(".30") and cmd.split()[0] in ("show","display","get","info"):
+        return "% Invalid input detected\n"
     if "show version" in cmd:
         return CAT if ip.endswith(".10") else EOS
     if "show inventory" in cmd:
         return "PID: C9300-48P\n" if ip.endswith(".10") else "Model: DCS-7050\n"
     if "show running-config" in cmd:
-        return "hostname sw1\nsnmp-server community public RO\nenable secret 5 $1$xyz\n"
+        return ("hostname sw1\nsnmp-server community public RO\nenable secret 5 $1$xyz\n"
+                "snmp-server user netops grp v3 auth sha AuthPass123 priv aes 128 PrivPass123\n"
+                "radius-server host 10.0.0.5 key RadSecret1\n"
+                "set password ENC FortinetEncBlob123\n"
+                "encrypted-password \"$9$JunosSecret123\"\n")
     if "show lldp" in cmd:
         if ip.endswith(".11"): return "neighbor switch2\n" + ("x"*100+"\n")*2500
         return "neighbor switch2\n"
+    if ip.endswith(".30"):
+        if cmd=="uname -a": return "Linux web-prod-01 6.8.0 x86_64 GNU/Linux\n"
+        if cmd=="cat /etc/os-release": return 'PRETTY_NAME="Ubuntu 24.04 LTS"\nVERSION_ID="24.04"\n'
+        if cmd=="hostnamectl status": return "Static hostname: web-prod-01\nHardware Model: PowerEdge R750\n"
+        if cmd=="cat /sys/class/dmi/id/product_name": return "PowerEdge R750\n"
+        if cmd=="ip -br addr": return "eth0 UP 10.0.0.30/24\n"
+        if cmd=="hostname": return "web-prod-01\n"
     return "ok "+cmd+"\n"
 ip=target.split("@")[-1]
 if target.startswith("jumpuser@"):
@@ -140,11 +153,28 @@ try:
     c,v=req("POST",DISC+"/internal/collect",{"ip":"10.0.0.9","profile_id":"prof-good","commands":["show version"]},
             headers={"X-Internal-Token":"test-token"})
     check("internal collect with token 200", c==200 and v["outputs"][0]["ok"], v)
-    # add running-config to All EOS group (redaction proof)
+    # token gate on ALL discovery endpoints (scan/jump/status/cancel)
+    for method,path,body in [("POST","/api/scan",{"targets":"10.0.0.1","probes":{"ssh":True}}),
+                             ("POST","/api/jump/test",{"jump":{"ip":"10.0.0.254"},"jump_profile_id":"prof-jump"}),
+                             ("GET","/api/scan/nope",None),
+                             ("POST","/api/scan/nope/cancel",{})]:
+        c,_=req(method,DISC+path,body)
+        assert c==403,(method,path,c)
+    check("discovery scan/jump/status/cancel no token 403", True)
+    c,_=req("GET",DISC+"/api/scan/nope",headers={"X-Internal-Token":"test-token"})
+    check("discovery scan status with token passes gate (404)", c==404, c)
+    c,v=req("POST",DISC+"/api/jump/test",{"jump":{"ip":"10.0.0.254"},"jump_profile_id":"prof-jump"},
+            headers={"X-Internal-Token":"test-token"})
+    check("discovery jump test with token 200", c==200, v)
+    # sensitive config command needs acknowledgement
     c,st=req("GET",FE+"/api/collector/state"); assert c==200
     eos=[g for g in st["groups"] if g["id"]=="all-eos"][0]
     eos["commands"].append({"command":"show running-config","parser_id":""})
+    c,v=req("POST",FE+"/api/collector/groups",eos)
+    check("running-config without ack rejected", c==400 and "sensitive" in v.get("error",""), v)
+    eos["sensitive_commands_acknowledged"]=True
     c,v=req("POST",FE+"/api/collector/groups",eos); assert c==200,v
+    check("running-config with ack saved", True)
     # validate_command exact allowlist via API
     bad=dict(eos); bad["commands"]=[{"command":"ip addr add 10.0.0.1/24 dev eth0","parser_id":""}]
     c,_=req("POST",FE+"/api/collector/groups",bad)
@@ -160,13 +190,16 @@ try:
        "jump_ip":"10.0.0.254","jump_port":22,"jump_profile_id":"prof-jump"},
       {"ip":"10.0.0.14","credential_profile_id":"prof-key","via":"direct"},
       {"ip":"10.0.0.15","credential_profile_id":"prof-key","via":"direct"},
+      {"ip":"10.0.0.30","credential_profile_id":"prof-good","via":"direct"},
     ]+[{"ip":f"10.0.1.{i}","credential_profile_id":"prof-good","via":"direct"} for i in range(1,9)]
     c,v=req("POST",FE+"/api/import",{"devices":batch}); assert c==200,v
     d=wait_status([b["ip"] for b in batch], {"done","partial","error","skipped","stuck"})
     check("catalyst group wins", d["10.0.0.10"].get("group_id")=="catalyst-9300", d["10.0.0.10"])
     check("eos done", d["10.0.0.9"]["collection_status"]=="done", d["10.0.0.9"])
     snap=[s for s in d["10.0.0.9"]["snapshots"] if s["command"]=="show running-config"][0]
-    check("running-config redacted stored", "public" not in snap["raw"] and "$1$xyz" not in snap["raw"]
+    check("running-config redacted stored",
+          all(x not in snap["raw"] for x in ["public","$1$xyz","AuthPass123","PrivPass123",
+              "RadSecret1","FortinetEncBlob123","JunosSecret123"])
           and "hostname sw1" in snap["raw"], snap["raw"])
     big=[s for s in d["10.0.0.11"]["snapshots"] if "lldp" in s["command"]][0]
     check("large output not truncated", big["size_bytes"]>200000, big["size_bytes"])
@@ -174,6 +207,10 @@ try:
           sum("admin@10.0.0.12" in l for l in loglines())==1, loglines())
     check("bad auth status error", d["10.0.0.12"]["collection_status"]=="error")
     check("skipped no profile", d["10.0.0.13"]["collection_status"]=="skipped")
+    check("linux hardware is DMI model not hostname",
+          d["10.0.0.30"].get("identity",{}).get("hardware")=="PowerEdge R750"
+          and d["10.0.0.30"].get("group_id")=="linux-servers"
+          and d["10.0.0.30"]["collection_status"]=="done", d["10.0.0.30"])
     check("jump nested collect", d["10.0.0.20"]["collection_status"]=="done"
           and any("nested_ok" in l for l in loglines()), d["10.0.0.20"])
     keyfiles=[l.split("keyfile=")[1].split()[0] for l in loglines() if "key=FAKE-PRIVATE-KEY" in l]
@@ -198,6 +235,34 @@ try:
     time.sleep(1)
     after=sum("admin@10.0.0.12" in l for l in loglines())
     check("identify save retries error (1 more login)", after==before+1, (before,after))
+    # fail closed: discovery with no token (and placeholder) denies all
+    for label,extra in [("no token",{}),("placeholder token",{"VAULT_INTERNAL_TOKEN":"change-me-in-prod"})]:
+        port=free_port(); e=dict(env,PORT=str(port)); e.pop("VAULT_INTERNAL_TOKEN",None)
+        e.pop("MOLECULE_ALLOW_INSECURE_DEV",None); e.update(extra)
+        proc=subprocess.Popen([os.path.join(ROOT,"target/debug","discovery")],env=e,
+                              stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+        procs.append(proc); time.sleep(0.6)
+        base=f"http://127.0.0.1:{port}"
+        c,v=req("GET",base+"/health")
+        assert c==200 and v.get("internal_auth")=="misconfigured",(label,v)
+        for method,path,body in [("POST","/api/scan",{"targets":"10.0.0.1","probes":{"ssh":True}}),
+                                 ("POST","/api/jump/test",{}),
+                                 ("POST","/internal/collect",{"ip":"10.0.0.9","profile_id":"prof-good","commands":["show version"]}),
+                                 ("GET","/api/scan/nope",None)]:
+            c,_=req(method,base+path,body); assert c==403,(label,method,path,c)
+        check(f"discovery {label} fail-closed 403", True)
+        proc.terminate()
+    # explicit dev flag opens it (local dev only)
+    port=free_port(); e=dict(env,PORT=str(port),MOLECULE_ALLOW_INSECURE_DEV="1")
+    e.pop("VAULT_INTERNAL_TOKEN",None)
+    proc=subprocess.Popen([os.path.join(ROOT,"target/debug","discovery")],env=e,
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True)
+    procs.append(proc); time.sleep(0.6)
+    c,v=req("GET",f"http://127.0.0.1:{port}/health")
+    assert v.get("internal_auth")=="dev-open",v
+    c,_=req("GET",f"http://127.0.0.1:{port}/api/scan/nope")
+    check("explicit dev flag opens discovery (404 not 403)", c==404, c)
+    proc.terminate()
     print(json.dumps({"result":"PASS","checks":checks}, indent=1))
     with open(os.path.join(ROOT,"evidence-collector-fixes.json"),"w") as f:
         json.dump({"e2e":"fake Vault/IAM + fake ssh/sshpass","result":"PASS","checks":checks},f,indent=1)

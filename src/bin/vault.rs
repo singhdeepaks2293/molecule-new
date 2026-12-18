@@ -172,15 +172,9 @@ fn validate_profile(body: &Value) -> Result<(String, String, Value), String> {
 }
 
 fn internal_token_ok(head: &str) -> bool {
-    match std::env::var("VAULT_INTERNAL_TOKEN") {
-        Ok(t) if !t.is_empty() => head.lines().any(|l| {
-            let l = l.trim();
-            l.to_lowercase().starts_with("x-vault-token:")
-                && l.split_once(':').map(|(_, v)| v.trim() == t).unwrap_or(false)
-        }),
-        // No token configured (local dev only): compose/k8s always set one.
-        _ => true,
-    }
+    // Lease redemption fails closed without a real token; only explicit
+    // MOLECULE_ALLOW_INSECURE_DEV=1 opens it for local dev.
+    molecule_new::internal_auth_ok(head)
 }
 
 fn respond(stream: &mut TcpStream, code: u16, v: &Value) {

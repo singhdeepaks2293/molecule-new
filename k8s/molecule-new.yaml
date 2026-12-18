@@ -82,13 +82,12 @@ spec:
   selector: { app: frontend }
   ports: [{ port: 8080, targetPort: 8080, nodePort: 30880 }]
 ---
-# Vault: encrypted credential profiles. Change the token before prod:
-# kubectl -n molecule create secret generic vault-internal --from-literal=token=<random>
-apiVersion: v1
-kind: Secret
-metadata: { name: vault-internal, namespace: molecule }
-type: Opaque
-stringData: { token: "change-me-in-prod" }
+# Vault: encrypted credential profiles. The vault-internal Secret is
+# NOT in this file (no placeholder credential to accidentally apply).
+# Create it BEFORE kubectl apply, or frontend/discovery/vault pods will
+# not start (secretKeyRef is required):
+#   kubectl -n molecule create secret generic vault-internal \
+#     --from-literal=token="$(openssl rand -hex 32)"
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

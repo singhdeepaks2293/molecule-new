@@ -7,8 +7,10 @@ services:
       DISCOVERY_URL: http://127.0.0.1:8081
       VAULT_URL: http://127.0.0.1:8082
       IAM_URL: http://127.0.0.1:8083
-      # shared token for discovery /internal/collect (same as vault lease)
-      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:-dev-internal-token-change-me}
+      # Required, no default: shared token frontend->discovery (all
+      # endpoints except /health) and discovery->vault lease.
+      # Generate: openssl rand -hex 32   then VAULT_INTERNAL_TOKEN=... docker compose up -d
+      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:?VAULT_INTERNAL_TOKEN must be set (openssl rand -hex 32)}
       DATABASE_URL: postgres://molecule:change-me-in-prod@127.0.0.1:5432/molecule
       DATA_DIR: /data
     network_mode: host
@@ -19,8 +21,7 @@ services:
     restart: unless-stopped
     environment:
       VAULT_URL: http://127.0.0.1:8082
-      # set a real value in prod: VAULT_INTERNAL_TOKEN=... docker compose up -d
-      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:-dev-internal-token-change-me}
+      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:?VAULT_INTERNAL_TOKEN must be set (openssl rand -hex 32)}
     # host network: probes leave from host IP, device subnets reachable
     network_mode: host
   vault:
@@ -29,7 +30,7 @@ services:
     restart: unless-stopped
     environment:
       DATA_DIR: /data
-      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:-dev-internal-token-change-me}
+      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:?VAULT_INTERNAL_TOKEN must be set (openssl rand -hex 32)}
     network_mode: host
     volumes: [molecule-vault-data:/data]
   iam:
