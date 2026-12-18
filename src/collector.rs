@@ -332,14 +332,33 @@ pub fn normalize_state(state:&mut Value){
      let pid=m["parser_id"].as_str().unwrap_or("").to_string();
      if pid.is_empty(){continue}
      if let Some(parser)=parsers.iter().find(|x|x["id"].as_str()==Some(pid.as_str())){
-      if m["device_tab"].as_str().unwrap_or("").is_empty(){
-       m["device_tab"]=json!(default_device_tab(parser["command"].as_str().unwrap_or("")))}
-      let tab=m["device_tab"].as_str().unwrap_or("").to_string();
-      // Only a missing/empty field_map is legacy. An explicit map with
-      // every field set to don't-store must reach validation and fail.
+      let parser_cmd=parser["command"].as_str().unwrap_or("");
+      let suggested_tab=default_device_tab(
+       if parser_cmd.is_empty(){m["command"].as_str().unwrap_or("")}else{parser_cmd});
+      let suggested_map=suggest_field_map(parser,suggested_tab);
+      let suggested_links=suggested_map.as_object()
+       .map(|o|o.values().any(|v|!v.as_str().unwrap_or("").is_empty())).unwrap_or(false);
       let has_map=m["field_map"].as_object().map(|o|!o.is_empty()).unwrap_or(false);
-      if !has_map&&device_tab_columns(&tab).is_some(){
-       m["field_map"]=suggest_field_map(parser,&tab)}}}}}}}
+      let linked=m["field_map"].as_object()
+       .map(|o|o.values().any(|v|!v.as_str().unwrap_or("").is_empty())).unwrap_or(false);
+      let tab=m["device_tab"].as_str().unwrap_or("").to_string();
+      // Repair a stale/invalid suggestion: nothing is linked and the
+      // stored tab is not the tab this command's parser fields belong
+      // to (lab bug: show version VENDOR/VERSION stuck on Neighbours
+      // with both fields don't-store). It must suggest Overview with
+      // VERSION -> Platform (observed), VENDOR don't-store. An
+      // explicit all-don't-store map on the suggested tab itself is
+      // left alone so validation still rejects it.
+      if !linked&&suggested_links
+        &&(device_tab_columns(&tab).is_none()||tab!=suggested_tab||!has_map){
+       m["device_tab"]=json!(suggested_tab);
+       m["field_map"]=suggested_map;
+      }else{
+       if device_tab_columns(&tab).is_none(){
+        m["device_tab"]=json!(suggested_tab)}
+       let tab=m["device_tab"].as_str().unwrap_or("").to_string();
+       if !has_map&&device_tab_columns(&tab).is_some(){
+        m["field_map"]=suggest_field_map(parser,&tab)}}}}}}}}
  // Repair seeded Linux rule: hardware was hostname from uname -a.
  if let Some(rules)=state["identify"].as_array_mut(){
   for r in rules{
@@ -871,6 +890,25 @@ mod tests{
   assert!(validate_state(&bad).unwrap_err().contains("same column"));
   let mut bad=s.clone();set_map(&mut bad,"ARP",json!({"NEIGHBOR":"Neighbours.remote_device"}));
   assert!(validate_state(&bad).unwrap_err().contains("not a ARP column"));}
+ #[test]fn show_version_stale_neighbours_suggestion_repairs_to_overview(){
+  // Lab bug screenshot: show version parser (VENDOR/VERSION) stuck on
+  // Neighbours with both fields don't-store. Normalize must re-suggest
+  // Overview, VERSION -> Platform (observed), VENDOR don't-store.
+  let mut s=default_state();
+  s["parsers"]=json!([{"id":"p-ver","name":"arista_show_version_v1_lab_eos_admin",
+    "command":"show version","group_ids":["all-eos"],
+    "template":"Value VENDOR (\\S+)\nValue VERSION (\\S+)\n\nStart\n  ^Software image version: ${VENDOR} EOS-flavour ${VERSION} -> Record"}]);
+  let g=s["groups"].as_array_mut().unwrap().iter_mut()
+    .find(|g|g["id"]=="all-eos").unwrap();
+  g["commands"]=json!([{"command":"show version","parser_id":"p-ver",
+    "device_tab":"Neighbours","field_map":{"VENDOR":"","VERSION":""}}]);
+  normalize_state(&mut s);
+  let m=&s["groups"].as_array().unwrap().iter()
+    .find(|g|g["id"]=="all-eos").unwrap()["commands"][0];
+  assert_eq!(m["device_tab"],"Overview");
+  assert_eq!(m["field_map"]["VERSION"],"Overview.platform");
+  assert_eq!(m["field_map"]["VENDOR"],"");
+  assert!(validate_state(&s).is_ok());}
  #[test]fn catalyst9300_wins_over_generic_iosxe(){
   let s=default_state();
   let id=json!({"vendor":"Cisco","os":"IOS XE","os_tag":"ios-xe","version":"17.9.4","hardware":"C9300-48P"});

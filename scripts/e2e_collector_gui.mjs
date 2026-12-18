@@ -332,6 +332,44 @@ code += `
     'field_map persisted on save');
   assert.match($('groupList').innerHTML, /Neighbours tab/, 'group list shows filled tab');
 
+  // Lab bug: show version parser (VENDOR/VERSION) stuck suggesting
+  // Neighbours with both fields don't-store. Opening Edit must repair
+  // the suggestion to Overview, VERSION -> Platform (observed),
+  // VENDOR don't-store.
+  const verParser = { id: 'p-ver', name: 'arista_show_version_v1_lab_eos_admin',
+    vendor: 'Arista', command: 'show version', custom_tag: 'lab-eos',
+    username: 'admin', version: 1, group_ids: [exactId],
+    records: [{ VENDOR: 'Drones', VERSION: '0.1.0' }],
+    template: 'Value VENDOR (\\S+)\\nValue VERSION (\\S+)\\n\\nStart\\n  ^Software image version: \${VENDOR} EOS-flavour \${VERSION} -> Record' };
+  server.parsers.push(verParser); collector.parsers.push(verParser);
+  editingGroup.commands[0] = { command: 'show version', parser_id: 'p-ver',
+    device_tab: 'Neighbours', field_map: { VENDOR: '', VERSION: '' } };
+  editGroup(editingGroup);
+  assert.equal(editingGroup.commands[0].device_tab, 'Overview',
+    'show version suggestion repairs Neighbours -> Overview');
+  assert.equal(editingGroup.commands[0].field_map.VERSION, 'Overview.platform',
+    'VERSION suggested to Platform (observed)');
+  assert.equal(editingGroup.commands[0].field_map.VENDOR, '',
+    'VENDOR stays dont-store');
+  assert.match($('groupEdit').innerHTML, /mapped 1 : 1 → Overview tab/,
+    'pill shows Overview tab');
+  assert.match($('groupEdit').innerHTML, /Preview — what lands on the device Overview tab/,
+    'preview lands on Overview');
+  assert.match($('groupEdit').innerHTML, /0\.1\.0/, 'preview shows version value');
+  // An explicit manual tab pick in this edit session is not bounced
+  // back, so fields can still be linked by hand.
+  $('groupEdit').onchange(evt({ '[data-gtab]': { dataset: { gtab: '0' }, value: 'Neighbours' } }));
+  assert.equal(editingGroup.commands[0].device_tab, 'Neighbours',
+    'manual tab pick preserved in edit session');
+  assert.deepEqual(editingGroup.commands[0].field_map, { VENDOR: '', VERSION: '' },
+    'manual Neighbours pick suggests dont-store for both');
+  // Re-picking the parser re-suggests from the command again.
+  $('groupEdit').onchange(evt({ '[data-gparser]': { dataset: { gparser: '0' }, value: 'p-ver' } }));
+  assert.equal(editingGroup.commands[0].device_tab, 'Overview',
+    'parser re-pick re-suggests Overview');
+  assert.equal(editingGroup.commands[0].field_map.VERSION, 'Overview.platform',
+    'parser re-pick re-suggests VERSION -> Platform');
+
   // In-page confirm + bulk delete: tick groups/parsers, Cancel deletes
   // nothing, Delete removes only ticked items (keep the lab-tested ones).
   server.groups.push(

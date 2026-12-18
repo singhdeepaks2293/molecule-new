@@ -1255,9 +1255,22 @@ $('groupDeleteSelected').onclick=async()=>{const groups=collector.groups.filter(
 const newClientId=p=>p+'-'+(globalThis.crypto?.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(16).slice(2));
 $('newGroup').onclick=()=>editGroup({id:newClientId('grp'),name:'',vendor:'',os_tag:'junos',enabled:true,priority:100,model:'*',min_version:'',max_version:'',version_regex:'',hardware_regex:'',commands:[{command:'',parser_id:'',device_tab:'',field_map:{}}],sensitive_commands_acknowledged:false});
 function ensureLink(m){const parser=m.parser_id?parserById(m.parser_id):null;
- if(!parser){m.device_tab='';m.field_map={};return m}
- if(!DEVICE_TABS.some(([t])=>t===m.device_tab))m.device_tab=defaultDeviceTab(parser.command||m.command);
- if(!m.field_map||!Object.keys(m.field_map).length)m.field_map=suggestFieldMap(parser,m.device_tab);
+ if(!parser){m.device_tab='';m.field_map={};delete m.tab_manual;return m}
+ const suggestedTab=defaultDeviceTab(parser.command||m.command);
+ const suggestedMap=suggestFieldMap(parser,suggestedTab);
+ const hasMap=!!m.field_map&&Object.keys(m.field_map).length>0;
+ const linked=Object.values(m.field_map||{}).some(Boolean);
+ // Repair a stale/invalid suggestion (lab bug: show version parser with
+ // VENDOR/VERSION stuck on Neighbours, both don't-store): nothing is
+ // linked and the stored tab is not where this command's fields belong,
+ // so re-suggest — Overview, VERSION -> Platform (observed), VENDOR
+ // don't-store. An explicit tab pick in this edit session (tab_manual)
+ // is left alone so the user can still link fields by hand.
+ if(!linked&&!m.tab_manual&&Object.values(suggestedMap).some(Boolean)
+   &&(!DEVICE_TABS.some(([t])=>t===m.device_tab)||m.device_tab!==suggestedTab||!hasMap)){
+  m.device_tab=suggestedTab;m.field_map=suggestedMap;return m}
+ if(!DEVICE_TABS.some(([t])=>t===m.device_tab))m.device_tab=suggestedTab;
+ if(!hasMap)m.field_map=suggestFieldMap(parser,m.device_tab);
  return m}
 function linkPreview(m,parser){const records=parser.records||[];
  if(!records.length)return '<p class="muted">No sample records saved with this parser (or hidden for your role) — linking still saves; collect a device to see rows land in the '+esc(m.device_tab)+' tab.</p>';
@@ -1309,7 +1322,7 @@ function validateLinking(){for(const m of editingGroup.commands){if(!m.parser_id
    return 'Two parser fields of "'+m.command+'" link to the same column '+t+' — one column takes one field (only Firewall From → To takes SOURCE + DESTINATION).';
   seen.add(t)}}
  return ''}
-function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m=asObj(m);const fm={};for(const[k,v]of Object.entries(asObj(m.field_map)))fm[k]=asStr(v);return{command:asStr(m.command),parser_id:asStr(m.parser_id),device_tab:asStr(m.device_tab),field_map:fm}});
+function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m=asObj(m);const fm={};for(const[k,v]of Object.entries(asObj(m.field_map)))fm[k]=asStr(v);return{command:asStr(m.command),parser_id:asStr(m.parser_id),device_tab:asStr(m.device_tab),field_map:fm,...(m.tab_manual?{tab_manual:true}:{})}});
  g=normalizeCollector({groups:[g]}).groups[0];if(!g.id)g.id=newClientId('grp');
  editingGroup=JSON.parse(JSON.stringify(g));
  // Keep blank command rows (normalizeCollector drops them): an added-but-untyped row is unsaved work.
@@ -1346,9 +1359,9 @@ function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m
    if(m){m.field_map=m.field_map||{};m.field_map[ff]=fd.value}}
   syncGroupEdit(true);
   if(ps){const m=editingGroup.commands[+ps.dataset.gparser];
-   if(m){m.device_tab='';m.field_map={};ensureLink(m)}}
+   if(m){m.device_tab='';m.field_map={};delete m.tab_manual;ensureLink(m)}}
   if(tb){const m=editingGroup.commands[+tb.dataset.gtab];
-   if(m&&m.parser_id)m.field_map=suggestFieldMap(parserById(m.parser_id),m.device_tab)}
+   if(m&&m.parser_id){m.tab_manual=true;m.field_map=suggestFieldMap(parserById(m.parser_id),m.device_tab)}}
   editGroup(editingGroup)};
  const go=$('goTextfsm');if(go)go.onclick=()=>show('parsers');
  $('gDiscard').onclick=()=>{const orig=collector.groups.find(x=>x.id===editingGroup.id);orig?editGroup(orig):$('newGroup').onclick()};
@@ -1364,6 +1377,7 @@ function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m
  $('gf').onsubmit=async e=>{e.preventDefault();syncGroupEdit();const linkErr=validateLinking();
   if(linkErr){$('gMsg').textContent=linkErr;return}
   const btn=$('gSave');if(btn.disabled)return;btn.disabled=true;
+  editingGroup.commands.forEach(m=>delete m.tab_manual);
   try{const d=await api('/api/collector/groups',editingGroup);const saved=normalizeCollector({groups:[d.group||editingGroup]}).groups[0];
    const ix=collector.groups.findIndex(x=>x.id===saved.id);ix>=0?collector.groups[ix]=saved:collector.groups.push(saved);
    groupMsgText='✓ Saved '+saved.name+' (group + mapping together)';await loadCollector();
@@ -1386,7 +1400,7 @@ function syncGroupEdit(keepBlank=false){if(!editingGroup||!$('gName'))return;edi
     field_map[f]=el?el.value:(m.field_map?.[f]??'')}
    if(!Object.keys(field_map).length)Object.assign(field_map,m.field_map||{})}
   return{command:document.querySelector(`[data-gcmd="${i}"]`)?.value.trim()??m.command,
-   parser_id,device_tab,field_map}}).filter(m=>keepBlank||m.command)}
+   parser_id,device_tab,field_map,...(m.tab_manual&&parser_id?{tab_manual:true}:{})}}).filter(m=>keepBlank||m.command)}
 // Unidentified Devices — POC stuck form
 function rawBlocks(outputs){return (outputs||[]).map((o,i)=>`<div class="rawhead"><b>Command ${i+1}: ${esc(o.command)}</b><button type="button" class="btn" data-copyraw="${i}">Copy raw</button></div><pre class="rawout" data-rawblock="${i}">${esc(o.raw||o.error||'')}</pre>`).join('')||'<p class="muted">No raw output.</p>'}
 function renderUnidentified(){$('unCount').textContent=collector.unidentified.length?'('+collector.unidentified.length+')':'';
