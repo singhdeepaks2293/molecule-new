@@ -734,7 +734,7 @@ $('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList
  }catch(e){$('scanBtn').disabled=false;$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
 $('cancelBtn').onclick=async()=>{if(job)await api('/api/scan/'+job+'/cancel',{})};
 $('selectReady').onclick=()=>{devices.forEach(d=>d.selected=!!d.ssh);render()};
-$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents()}catch(e){$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
+$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');scheduleDevicePoll(true);loadDevices();loadEvents()}catch(e){$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
 const UI_VERSION='__UI_VERSION__';
 async function checkUiVersion(){try{const h=await(await fetch('/health',{cache:'no-store'})).json();
  if(h.ui_version&&UI_VERSION!=='__UI_VERSION__'&&h.ui_version!==UI_VERSION)$('uiStale').classList.remove('hidden')}catch(e){}}
@@ -748,7 +748,19 @@ for(const[n,id]of VIEWS)$('nav'+id).onclick=e=>{e.preventDefault();show(n)};
 for(const g of['Network','Identity'])$('grp'+g).onclick=()=>{const k=$('kids'+g),open=k.classList.toggle('hidden')===false;$('grp'+g).setAttribute('aria-expanded',open)};
 function statusPill(st){const map={done:['ok','done'],running:['warn','running'],queued:['warn','queued'],stuck:['bad','stuck — fix regex'],error:['bad','error'],partial:['warn','partial'],skipped:['warn','skipped'],'no group':['warn','no group']};
  const[cls,label]=map[st]||['',st||'not collected'];return `<span class="pill ${cls}">${esc(label)}</span>`}
-async function loadDevices(){try{const r=await fetch('/api/devices');const d=await r.json();importedDevices=d.devices||[];
+// Devices auto-refresh: while any collection is running/queued, poll
+// /api/devices until it finishes, so the row/detail move running -> done
+// (or stuck/error) by themselves instead of staying stale until navigation.
+// One timer only, stale responses ignored, fetch errors retry while running.
+let devicePollTimer=null,devicePollMs=1000,deviceLoadSeq=0;
+function scheduleDevicePoll(force=false){
+ if(devicePollTimer)return;
+ if(!force&&!importedDevices.some(x=>['running','queued'].includes(x.collection_status)))return;
+ devicePollTimer=setTimeout(()=>{devicePollTimer=null;loadDevices()},devicePollMs)}
+async function loadDevices(){const seq=++deviceLoadSeq;try{const r=await fetch('/api/devices',{cache:'no-store'});const d=await r.json();
+ if(seq!==deviceLoadSeq)return;
+ if(!r.ok)throw new Error(d.error||('devices HTTP '+r.status));
+ importedDevices=d.devices||[];
  $('devEmpty').classList.toggle('hidden',importedDevices.length>0);$('devTbl').classList.toggle('hidden',!importedDevices.length);
  $('unCount').textContent=importedDevices.filter(x=>x.collection_status==='stuck').length?'('+importedDevices.filter(x=>x.collection_status==='stuck').length+')':'';
  $('devBody').innerHTML=importedDevices.map(x=>{const id=x.identity||{};const stuck=x.collection_status==='stuck';
@@ -757,7 +769,7 @@ async function loadDevices(){try{const r=await fetch('/api/devices');const d=awa
   <td class="hideS">${id.hardware?esc(id.hardware):stuck?'<span class="pill bad">hardware ✕</span>':'—'}</td>
   <td class="hideS">${esc(x.group_name||'—')}</td><td>${statusPill(x.collection_status)}</td>
   <td><button class="btn" data-devview="${esc(x.ip)}">View</button> <button class="btn" data-collect="${esc(x.ip)}">Re-run</button></td></tr>`}).join('');
- renderDeviceDetail();if(collector.groups.length)renderGroups()}catch(e){}}
+ renderDeviceDetail();if(collector.groups.length)renderGroups();scheduleDevicePoll()}catch(e){if(seq===deviceLoadSeq)scheduleDevicePoll()}}
 function renderDeviceDetail(){const x=importedDevices.find(d=>d.ip===openDevice);if(!x){$('devDetail').innerHTML='';return}
  const id=x.identity||{},stuck=x.collection_status==='stuck';
  const outs=(x.snapshots||[]).map((sn,i)=>`<details ${i?'':'open'}><summary><code>${esc(sn.command)}</code> ${sn.error?'<span class="pill bad">blocked</span>':sn.parser_name?'<span class="pill ok">parser: '+esc(sn.parser_name)+'</span>':'<span class="pill warn">raw only — no parser mapped</span>'}</summary><pre>${esc(sn.raw||(sn.raw_hidden?'raw hidden for your role':sn.error||''))}</pre>${sn.parsed?.length?`<pre>${esc(JSON.stringify(sn.parsed,null,2))}</pre>`:''}</details>`).join('');
@@ -773,9 +785,9 @@ function renderDeviceDetail(){const x=importedDevices.find(d=>d.ip===openDevice)
  const fix=$('devFixRx');if(fix)fix.onclick=()=>show('unidentified')}
 $('devBody').onclick=async e=>{const v=e.target.closest('[data-devview]'),c=e.target.closest('[data-collect]');
  if(v){openDevice=openDevice===v.dataset.devview?null:v.dataset.devview;renderDeviceDetail();return}
- if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});setTimeout(loadDevices,1000)}};
+ if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});scheduleDevicePoll(true);loadDevices()}};
 $('devDetail').onclick=async e=>{const c=e.target.closest('[data-collect]'),b=e.target.closest('[data-del]');
- if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});setTimeout(loadDevices,1000);return}
+ if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});scheduleDevicePoll(true);loadDevices();return}
  if(b){const d=importedDevices.find(x=>x.ip===b.dataset.del);
   if(!await askConfirm({title:'Remove device?',body:'Remove this device from Molecule? Discovery can import it again later.',
    items:[(d?.hostname?d.hostname+' · ':'')+b.dataset.del],confirmLabel:'Remove device'}))return;
@@ -994,7 +1006,7 @@ function renderIdentifyEdit(){const box=$('identifyEdit');if(editingIdentify===n
   if(editingIdentify<0)collector.identify.push(rule);else collector.identify[editingIdentify]=rule;
   const btn=$('saveIdentify');btn.disabled=true;
   try{await api('/api/collector/identify',{identify:collector.identify});editingIdentify=null;identifyDraft=null;await loadCollector();
-   $('identifyMsg').textContent='✓ saved, stuck devices re-running'}
+   $('identifyMsg').textContent='✓ saved, stuck devices re-running';scheduleDevicePoll(true);loadDevices()}
   catch(err){$('idErr').textContent=err.message;btn.disabled=false}}}
 async function saveIdentifyRules(msg){try{await api('/api/collector/identify',{identify:collector.identify});await loadCollector();$('identifyMsg').textContent=msg}
  catch(e){$('identifyMsg').textContent=e.message;await loadCollector()}}
@@ -1174,7 +1186,7 @@ $('unList').onsubmit=async e=>{e.preventDefault();const di=+e.target.dataset.unf
  for(const[k]of RXF)rule.regex[k]=$('unrx-'+di+'-'+k).value;
  try{await api('/api/collector/identify',{identify:collector.identify});
   $('unmsg-'+di).style.color='var(--ok)';$('unmsg-'+di).textContent='✓ saved, re-running';
-  setTimeout(()=>{loadCollector();loadDevices()},2000)}catch(err){$('unmsg-'+di).textContent=err.message}};
+  setTimeout(()=>{loadCollector();scheduleDevicePoll(true);loadDevices()},2000)}catch(err){$('unmsg-'+di).textContent=err.message}};
 // TextFSM Parsers — POC create form + saved table
 function slugUi(s){return String(s||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'')}
 function slugTagUi(s){return String(s||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'')}

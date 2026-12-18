@@ -18,8 +18,12 @@ assert(viewsStart >= 0 && viewsEnd > viewsStart, 'navigation section found');
 const confirmStart = html.indexOf('let confirmResolve=');
 const confirmEnd = html.indexOf('function parsedTargets()', confirmStart);
 assert(confirmStart >= 0 && confirmEnd > confirmStart, 'in-page confirm helper found');
+const devicesStart = html.indexOf('function statusPill(');
+const devicesEnd = html.indexOf('async function loadEvents()', devicesStart);
+assert(devicesStart >= 0 && devicesEnd > devicesStart, 'devices section found');
 let code = html.slice(confirmStart, confirmEnd) +
-  html.slice(viewsStart, viewsEnd) + html.slice(start, end);
+  html.slice(viewsStart, viewsEnd) + html.slice(devicesStart, devicesEnd) +
+  html.slice(start, end);
 
 // ---- fake DOM ----
 class El {
@@ -58,7 +62,6 @@ const document = {
 const esc = x => String(x ?? '').replace(/[&<>"']/g,
   c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const me = { username: 'admin' };
-const loadDevices = () => {};
 const loadVault = () => {}, loadUsers = () => {}, loadRoles = () => {};
 const loadSessions = () => {}, loadMfa = () => {}, loadLogs = () => {};
 const loadEvents = () => {}, loadProfiles = () => {};
@@ -73,7 +76,14 @@ let server = {
   unidentified: null, username: 'admin',
 };
 let groupPosts = 0;
+let deviceServer = [], deviceFetches = 0, deviceFetchFailures = 0;
+let collectCalls = 0, collectNextStatus = 'running';
 const api = async (path, body) => {
+  if (/^\/api\/devices\/.+\/collect$/.test(path)) {
+    collectCalls++;
+    if (deviceServer[0]) deviceServer[0].collection_status = collectNextStatus;
+    return { ok: true };
+  }
   if (path === '/api/collector/parsers/test') return { records: [{ NEIGHBOR: 'switch2' }], errors: [] };
   if (path === '/api/collector/identify') { server.identify = body.identify; return { ok: true }; }
   if (path === '/api/collector/groups') {
@@ -123,6 +133,13 @@ const fetch = async (path, opts) => {
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     }
     throw new Error('unexpected DELETE ' + path);
+  }
+  if (path === '/api/devices') {
+    assert.equal(opts?.cache, 'no-store', 'devices fetch bypasses cache');
+    deviceFetches++;
+    if (deviceFetchFailures > 0) { deviceFetchFailures--; throw new Error('devices fetch failed'); }
+    return { ok: true, status: 200,
+      json: async () => JSON.parse(JSON.stringify({ devices: deviceServer })) };
   }
   assert.equal(path, '/api/collector/state');
   assert.equal(opts?.cache, 'no-store', 'collector state bypasses cache');
@@ -362,7 +379,51 @@ code += `
   await flush(); $('confirmOk').onclick(); await pending; await flush();
   assert.equal(collector.identify.length, rulesBefore - 1, 'identify rule deleted via modal');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete');
+  // Devices auto-refresh: a running collection must move to done by itself
+  // (live bug: row/detail stayed 'running' >15s after backend finished).
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  devicePollMs = 5;
+  deviceServer = [{ ip: '172.24.23.6', hostname: 'switch1', collection_status: 'running',
+    group_name: 'e2e-test-lab-eos',
+    identity: { vendor: 'Drones', os: 'EOS', version: '0.1.0', os_tag: 'eos', hardware: 'DRN-7050X' },
+    snapshots: [] }];
+  openDevice = '172.24.23.6';
+  await loadDevices();
+  assert.match($('devBody').innerHTML, /running/, 'device row shows running');
+  assert.match($('devDetail').innerHTML, /Collection: running/, 'device detail shows running');
+  const fetchesWhileRunning = deviceFetches;
+  deviceServer[0].collection_status = 'done';
+  await sleep(50);
+  assert.ok(deviceFetches > fetchesWhileRunning, 'devices poll while running');
+  assert.match($('devBody').innerHTML, /done/, 'device row auto-refreshes to done');
+  assert.ok(!$('devBody').innerHTML.includes('running'), 'stale running gone from row');
+  assert.match($('devDetail').innerHTML, /Collection: done/, 'device detail auto-refreshes to done');
+  const fetchesAfterDone = deviceFetches;
+  await sleep(40);
+  assert.equal(deviceFetches, fetchesAfterDone, 'devices poll stops when done');
+
+  // A failed poll fetch retries instead of leaving the row stale.
+  deviceServer[0].collection_status = 'running';
+  await loadDevices();
+  deviceFetchFailures = 1;
+  setTimeout(() => { deviceServer[0].collection_status = 'done'; }, 25);
+  await sleep(80);
+  assert.match($('devBody').innerHTML, /done/, 'poll retries after fetch error');
+
+  // Re-run: poll is forced even if the first fetch still sees the old
+  // status (collection thread has not flipped it to running yet).
+  collectNextStatus = 'done';
+  await $('devBody').onclick(evt({ '[data-collect]': { dataset: { collect: '172.24.23.6' } } }));
+  assert.equal(collectCalls, 1, 're-run collect called');
+  deviceServer[0].collection_status = 'running';
+  await sleep(20);
+  assert.match($('devBody').innerHTML, /running/, 're-run running picked up by forced poll');
+  deviceServer[0].collection_status = 'done';
+  await sleep(50);
+  assert.match($('devBody').innerHTML, /done/, 're-run auto-refreshes to done');
+  assert.ok(!$('devBody').innerHTML.includes('running'), 're-run stale running gone');
+
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices auto-refresh');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

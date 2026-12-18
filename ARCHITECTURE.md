@@ -53,8 +53,11 @@ the served page (shown in the sidebar) and reports the same value in
 `GET /health`. On every nav click the page re-checks `/health`
 (`cache:'no-store'`); if the versions differ it shows a
 "Molecule was updated — Reload" banner instead of silently running
-stale JS after a deploy. Collector state is also fetched
-`cache:'no-store'`, and returning to Device Groups refreshes a
+stale JS after a deploy. Collector state and Devices are also fetched
+`cache:'no-store'`; Devices polls every second while any collection
+is running/queued (forced after Re-run/import/Identify re-run, stops
+when finished, retries on fetch error) so status never stays stale
+`running`. Returning to Device Groups refreshes a
 still-open group Edit form, so a parser just saved in TextFSM
 Parsers appears in its dropdown without clicking Edit again
 (unsaved edits are preserved).

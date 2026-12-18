@@ -247,7 +247,10 @@ to create a regex, fix it, save, and the device re-runs into its group.
 Identified devices match a Device Group (OS tag, model glob,
 minimum/maximum version, priority — lowest first; legacy version/hardware
 regex still honoured) and run the group's commands; raw snapshots (SHA-256, size) and
-TextFSM-parsed records are shown in Devices.
+TextFSM-parsed records are shown in Devices. While any collection is
+running/queued the Devices list and open detail auto-refresh every
+second until it finishes (done/stuck/error), so a row never stays
+stuck on `running` after the backend completes.
 
 Device Groups Edit contains the one-to-one Command ↔ Parser mapping;
 the parser dropdown only lists parsers saved to that group; a parser
