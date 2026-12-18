@@ -10,7 +10,12 @@ const html = fs.readFileSync(new URL('../static/index.html', import.meta.url), '
 const start = html.indexOf('// ---- Collector UI ----');
 const end = html.indexOf('\nboot();', start);
 assert(start >= 0 && end > start, 'collector UI section found');
-let code = html.slice(start, end);
+// Also pull in the real tab-navigation wiring (VIEWS/show/nav onclick) so the
+// tab-return path is exercised, not just loadCollector() called directly.
+const viewsStart = html.indexOf('const VIEWS=');
+const viewsEnd = html.indexOf("for(const g of['Network'", viewsStart);
+assert(viewsStart >= 0 && viewsEnd > viewsStart, 'navigation section found');
+let code = html.slice(viewsStart, viewsEnd) + html.slice(start, end);
 
 // ---- fake DOM ----
 class El {
@@ -42,6 +47,9 @@ const esc = x => String(x ?? '').replace(/[&<>"']/g,
   c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const me = { username: 'admin' };
 const loadDevices = () => {};
+const loadVault = () => {}, loadUsers = () => {}, loadRoles = () => {};
+const loadSessions = () => {}, loadMfa = () => {}, loadLogs = () => {};
+const loadEvents = () => {}, loadProfiles = () => {};
 const confirm = () => true;
 
 // ---- fake API state: deliberately partial/legacy-shaped ----
@@ -72,8 +80,10 @@ const api = async (path, body) => {
   }
   throw new Error('unexpected api ' + path);
 };
+let stateFetches = 0;
 const fetch = async path => {
   assert.equal(path, '/api/collector/state');
+  stateFetches++;
   return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(server)) };
 };
 
@@ -117,6 +127,49 @@ code += `
   assert.equal(editingGroup.name, 'Unsaved Name', 'unsaved edit preserved on auto-refresh');
   assert.match($('groupEdit').innerHTML, /value="Unsaved Name"/, 'unsaved name still in form');
 
+  // Tab return: leave Device Groups for TextFSM Parsers, parsers change
+  // server-side (new parser for this group, existing parser renamed, parser
+  // for another group), then navigate back. Navigating to Device Groups must
+  // reload collector state and refresh the still-open Edit dropdown, while
+  // unsaved edits (name, typed command, selected parser, blank added row)
+  // survive.
+  show('parsers');
+  await new Promise(r => setTimeout(r, 0));
+  server.parsers.find(p => p.id === 'p1').name = 'cisco_show_lldp_neighbors_v1_renamed_admin';
+  server.parsers.push({ id: 'p10', name: 'cisco_show_lldp_neighbors_v10_e2e_admin',
+    vendor: 'Cisco', command: 'show lldp neighbors', custom_tag: 'e2e',
+    username: 'admin', version: 10, group_ids: ['g1'], template: null });
+  server.parsers.push({ id: 'pOther', name: 'juniper_show_lldp_neighbors_v1_e2e_admin',
+    vendor: 'Juniper', command: 'show lldp neighbors', custom_tag: 'e2e',
+    username: 'admin', version: 1, group_ids: ['other-group'], template: null });
+  $('gName').value = 'Unsaved Return'; $('gTag').value = 'ios-xe';
+  $('gModel').value = 'C9300*'; $('gMin').value = '17.0'; $('gMax').value = '';
+  $('gPriority').value = '10';
+  editingGroup.commands[0] = { command: 'show unsaved command', parser_id: 'p1' };
+  $('gAddCmd').onclick();
+  assert.match($('groupEdit').innerHTML, /Command 2/, 'blank added command row is shown');
+  const fetchesBeforeReturn = stateFetches;
+  show('groups');
+  await new Promise(r => setTimeout(r, 0));
+  assert.ok(stateFetches > fetchesBeforeReturn, 'navigating to Device Groups reloads collector');
+  assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v10_e2e_admin/,
+    'new parser appears in Edit dropdown on tab return');
+  assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v1_renamed_admin/,
+    'renamed parser refreshes in Edit dropdown on tab return');
+  assert.ok(!$('groupEdit').innerHTML.includes('juniper_show_lldp_neighbors_v1_e2e_admin'),
+    'other group parser stays out of dropdown');
+  assert.ok($('groupEdit').innerHTML.includes(
+    '3 parser(s) of this group in this dropdown · 1 parser(s) saved to other group(s) hidden'),
+    'dropdown counts refresh on tab return');
+  assert.equal(editingGroup.name, 'Unsaved Return', 'unsaved name preserved on tab return');
+  assert.match($('groupEdit').innerHTML, /value="Unsaved Return"/, 'unsaved name still in form');
+  assert.equal(editingGroup.commands[0].command, 'show unsaved command',
+    'unsaved typed command preserved on tab return');
+  assert.equal(editingGroup.commands[0].parser_id, 'p1',
+    'unsaved parser selection preserved on tab return');
+  assert.match($('groupEdit').innerHTML, /value="p1" selected/, 'selected parser still selected');
+  assert.match($('groupEdit').innerHTML, /Command 2/, 'blank command row preserved on tab return');
+
   // New group: save twice -> one group, stable id (update, not duplicate)
   $('newGroup').onclick();
   const clientId = editingGroup.id;
@@ -139,7 +192,7 @@ code += `
     'new parser visible in saved list');
   assert.match($('parserMsg').textContent, /Added/, 'parser save message');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, group update');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, group update');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

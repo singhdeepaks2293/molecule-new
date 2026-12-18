@@ -686,7 +686,7 @@ const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],[
 function show(v){for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
  if(v==='devices')loadDevices();else if(v==='vault')loadVault();
  else if(v==='users')loadUsers();else if(v==='roles')loadRoles();
- else if(v==='groups'||v==='unidentified'||v==='parsers')loadCollector();else if(v==='sessions')loadSessions();else if(v==='mfa')loadMfa();else if(v==='logs')loadLogs();
+ else if(v==='groups'||v==='unidentified'||v==='parsers')loadCollector(v==='groups');else if(v==='sessions')loadSessions();else if(v==='mfa')loadMfa();else if(v==='logs')loadLogs();
  else{loadEvents();loadProfiles()}}
 for(const[n,id]of VIEWS)$('nav'+id).onclick=e=>{e.preventDefault();show(n)};
 for(const g of['Network','Identity'])$('grp'+g).onclick=()=>{const k=$('kids'+g),open=k.classList.toggle('hidden')===false;$('grp'+g).setAttribute('aria-expanded',open)};
@@ -857,16 +857,21 @@ function normalizeCollector(d){d=asObj(d);const out={identify:[],groups:[],parse
  out.groups=asArr(d.groups).map((g,i)=>{g=asObj(g);return{id:asStr(g.id)||'grp-legacy-'+(i+1),name:asStr(g.name)||'Unnamed group',vendor:asStr(g.vendor),os_tag:asStr(g.os_tag),enabled:g.enabled!==false,priority:Number.isFinite(+g.priority)?+g.priority:100,model:asStr(g.model)||'*',min_version:asStr(g.min_version),max_version:asStr(g.max_version),version_regex:asStr(g.version_regex),hardware_regex:asStr(g.hardware_regex),sensitive_commands_acknowledged:!!g.sensitive_commands_acknowledged,commands:asArr(g.commands).map(m=>{m=asObj(m);return{command:asStr(m.command),parser_id:asStr(m.parser_id)}}).filter(m=>m.command)}});
  out.parsers=asArr(d.parsers).map((x,i)=>{x=asObj(x);return{...x,id:asStr(x.id)||'parser-legacy-'+(i+1),name:asStr(x.name)||'Unnamed parser',vendor:asStr(x.vendor),command:asStr(x.command),custom_tag:asStr(x.custom_tag),username:asStr(x.username),version:+x.version||1,template:asStr(x.template),raw:asStr(x.raw),group_ids:asArr(x.group_ids).map(asStr).filter(Boolean),records:asArr(x.records)}});
  out.unidentified=asArr(d.unidentified).map(asObj);return out}
-function renderCollector(){$('identifyPane').classList.toggle('hidden',groupTab!=='identify');$('groupsPane').classList.toggle('hidden',groupTab!=='groups');
+function groupEditParserSig(id){const avail=parsersForGroup(id);
+ return JSON.stringify([collector.groups.some(g=>g.id===id),collector.parsers.length-avail.length,
+  avail.map(p=>[p.id,p.name,p.command])])}
+function renderCollector(forceEditRefresh=false){$('identifyPane').classList.toggle('hidden',groupTab!=='identify');$('groupsPane').classList.toggle('hidden',groupTab!=='groups');
  $('gtabIdentify').setAttribute('aria-pressed',groupTab==='identify');$('gtabGroups').setAttribute('aria-pressed',groupTab==='groups');
  renderIdentify();renderGroups();renderUnidentified();renderParsers();renderGroupPicker();updateParserSave();
  // Open Edit form must not go stale: a parser saved in TextFSM Parsers appears in its dropdown on return, no second Edit click.
- if(editingGroup&&$('groupEdit').innerHTML.includes('id="gf"')&&parsersForGroup(editingGroup.id).map(x=>x.id).join(',')!==editingGroupParserSig){syncGroupEdit();editGroup(editingGroup)}}
-async function loadCollector(){const seq=++collectorLoadSeq;try{const r=await fetch('/api/collector/state');const d=await r.json().catch(()=>({}));
+ // Navigating back to Device Groups forces the refresh; other reloads refresh when anything dropdown-visible changed.
+ // syncGroupEdit(true) first, so unsaved edits (incl. a blank added command row) survive the re-render.
+ if(editingGroup&&$('groupEdit').innerHTML.includes('id="gf"')&&(forceEditRefresh||groupEditParserSig(editingGroup.id)!==editingGroupParserSig)){syncGroupEdit(true);editGroup(editingGroup)}}
+async function loadCollector(forceEditRefresh=false){const seq=++collectorLoadSeq;try{const r=await fetch('/api/collector/state');const d=await r.json().catch(()=>({}));
  if(!r.ok)throw new Error(d.error||('collector state HTTP '+r.status));
  if(seq!==collectorLoadSeq)return collector;
  collector=normalizeCollector(d);selectedGroups=new Set([...selectedGroups].filter(id=>collector.groups.some(g=>g.id===id)));
- $('parserUser').value=collector.username||me?.username||'';renderCollector();testParserPreview();return collector}
+ $('parserUser').value=collector.username||me?.username||'';renderCollector(forceEditRefresh);testParserPreview();return collector}
  catch(e){if(seq===collectorLoadSeq){const msg='Collector load failed: '+e.message;$('groupMsg').textContent=msg;$('identifyMsg').textContent=msg;$('parserMsg').textContent=msg}return collector}}
 $('gtabIdentify').onclick=()=>{groupTab='identify';renderCollector()};
 $('gtabGroups').onclick=()=>{groupTab='groups';renderCollector()};
@@ -969,9 +974,16 @@ function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidd
  ${avail.length?'':`<p class="note">${isNew?'Save this group first, then create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving. After that, come back here and the parser appears in this dropdown automatically.':'No parser is saved to “'+esc(g.name)+'” yet, so the dropdown has nothing to pick. First create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving — then come back here and it appears in this dropdown automatically.'} <button type="button" class="btn" id="goTextfsm">Go to TextFSM Parsers</button></p>`}
  ${rows||'<p class="muted">No command yet — add one below.</p>'}
  <div class="row"><button type="button" class="btn" id="gAddCmd">+ Add command</button></div>`}
-function editGroup(g){if(!g)return;g=normalizeCollector({groups:[g]}).groups[0];if(!g.id)g.id=newClientId('grp');
- editingGroup=JSON.parse(JSON.stringify(g));if(!editingGroup.commands.length)editingGroup.commands=[{command:'',parser_id:''}];
- editingGroupParserSig=parsersForGroup(editingGroup.id).map(x=>x.id).join(',');
+function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m=asObj(m);return{command:asStr(m.command),parser_id:asStr(m.parser_id)}});
+ g=normalizeCollector({groups:[g]}).groups[0];if(!g.id)g.id=newClientId('grp');
+ editingGroup=JSON.parse(JSON.stringify(g));
+ // Keep blank command rows (normalizeCollector drops them): an added-but-untyped row is unsaved work.
+ editingGroup.commands=rawCommands.length?rawCommands:editingGroup.commands;
+ if(!editingGroup.commands.length)editingGroup.commands=[{command:'',parser_id:''}];
+ // A selected parser that is no longer saved to this group (deleted/reassigned) cannot stay mapped.
+ if(collector.groups.some(x=>x.id===editingGroup.id)){const avail=new Set(parsersForGroup(editingGroup.id).map(p=>p.id));
+  editingGroup.commands.forEach(m=>{if(m.parser_id&&!avail.has(m.parser_id))m.parser_id=''})}
+ editingGroupParserSig=groupEditParserSig(editingGroup.id);
  const isNew=!collector.groups.some(x=>x.id===g.id);renderGroups();
  $('groupEdit').innerHTML=`<form class="frame" id="gf"><h2>${isNew?'New group':'Edit group — '+esc(g.name)}</h2><div class="grid">
  <label>Name<input type="text" id="gName" value="${esc(g.name)}"></label>
@@ -989,8 +1001,8 @@ function editGroup(g){if(!g)return;g=normalizeCollector({groups:[g]}).groups[0];
  <button type="button" class="btn" id="gDiscard">Discard unsaved changes</button>
  <button type="button" class="btn" id="gCancel">Cancel</button>
  ${isNew?'':'<button type="button" class="btn" id="gDelete">Delete group</button>'}</div></form>`;
- $('gSave').disabled=false;$('gAddCmd').onclick=()=>{syncGroupEdit();editingGroup.commands.push({command:'',parser_id:''});editGroup(editingGroup)};
- $('groupEdit').onclick=e=>{const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit();editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
+ $('gSave').disabled=false;$('gAddCmd').onclick=()=>{syncGroupEdit(true);editingGroup.commands.push({command:'',parser_id:''});editGroup(editingGroup)};
+ $('groupEdit').onclick=e=>{const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit(true);editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
  const go=$('goTextfsm');if(go)go.onclick=()=>show('parsers');
  $('gDiscard').onclick=()=>{const orig=collector.groups.find(x=>x.id===editingGroup.id);orig?editGroup(orig):$('newGroup').onclick()};
  $('gCancel').onclick=()=>{editingGroup=null;editingGroupParserSig='';$('groupEdit').innerHTML='';renderGroups()};
@@ -1005,14 +1017,14 @@ function editGroup(g){if(!g)return;g=normalizeCollector({groups:[g]}).groups[0];
    editGroup(collector.groups.find(x=>x.id===saved.id)||saved);$('gMsg').style.color='var(--ok)';$('gMsg').textContent=groupMsgText}
   catch(err){$('gMsg').textContent=err.message;btn.disabled=false}}}
 function globRegex(p){if(!p||p==='*')return'';return '^'+p.split('*').map(x=>x.replace(/[.+?^${}()|[\]\\]/g,'\\$&')).join('.*')+'$'}
-function syncGroupEdit(){if(!editingGroup)return;editingGroup.name=$('gName').value.trim();editingGroup.os_tag=$('gTag').value;
+function syncGroupEdit(keepBlank=false){if(!editingGroup||!$('gName'))return;editingGroup.name=$('gName').value.trim();editingGroup.os_tag=$('gTag').value;
  editingGroup.vendor=vendorForTag(editingGroup.os_tag);editingGroup.model=$('gModel').value.trim()||'*';
  editingGroup.min_version=$('gMin').value.trim();editingGroup.max_version=$('gMax').value.trim();
  editingGroup.priority=+$('gPriority').value||100;
  editingGroup.hardware_regex=globRegex(editingGroup.model);editingGroup.version_regex='';
  editingGroup.sensitive_commands_acknowledged=$('gSensitiveAck')?.checked||false;
  editingGroup.commands=editingGroup.commands.map((m,i)=>({command:document.querySelector(`[data-gcmd="${i}"]`)?.value.trim()??m.command,
-  parser_id:document.querySelector(`[data-gparser="${i}"]`)?.value??m.parser_id})).filter(m=>m.command)}
+  parser_id:document.querySelector(`[data-gparser="${i}"]`)?.value??m.parser_id})).filter(m=>keepBlank||m.command)}
 // Unidentified Devices — POC stuck form
 function rawBlocks(outputs){return (outputs||[]).map((o,i)=>`<div class="rawhead"><b>Command ${i+1}: ${esc(o.command)}</b><button type="button" class="btn" data-copyraw="${i}">Copy raw</button></div><pre class="rawout" data-rawblock="${i}">${esc(o.raw||o.error||'')}</pre>`).join('')||'<p class="muted">No raw output.</p>'}
 function renderUnidentified(){$('unCount').textContent=collector.unidentified.length?'('+collector.unidentified.length+')':'';
