@@ -312,12 +312,18 @@ entry per requested command on every path (direct, jump, mid-list
 failure, auth stop — remaining commands are marked not-run, never
 retried with more logins).
 **Saving or deleting a Device Group recollects its devices by
-itself** — members, plus stuck `no_group` devices on save (new rules
-may match them), former members on delete (they re-match or land in
-no-group with rejection reasons). At most **4 collections run at
+itself** — only members, plus stuck `no_group` devices on save (new
+rules may match them), former members on delete (they re-match or
+land in no-group with rejection reasons). Same-OS-tag devices in
+other groups are **not** recollected: saving "All IOS-XE" does not
+SSH into every IOS-XE device. At most **4 collections run at
 once** (the rest show `queued`); one in-flight collection per device,
 and a trigger arriving while a device is already collecting runs it
-once more afterwards instead of being dropped. Each bulk trigger
+once more afterwards, attributed to the user who triggered it,
+instead of being dropped. A collection that crashes (panic) is
+caught, the device is marked `error` with last-good data kept stale,
+and its queue slot is always released — crashed collections cannot
+stall the queue. Each bulk trigger
 emits one `collection.requeued` event (`reason`, `group_id`,
 `count`). A re-collection ending stuck/no-group/error keeps the last
 good snapshots/`device_tabs` but sets `data_stale:true` +

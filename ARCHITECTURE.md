@@ -148,10 +148,13 @@ Parsers appears in its dropdown without clicking Edit again
   tabs. Outputs pair to commands by name, not position (missing
   output = failed snapshot + `partial`); `/internal/collect` returns
   exactly one entry per command on every path. **Group save/delete
-  requeues member devices** (plus stuck no-group on save) through a
+  requeues member devices only** (plus stuck no-group on save; never
+  same-OS-tag devices in other groups) through a
   queue capped at 4 concurrent collections, one in-flight per device,
-  rerun-after-finish if a trigger lands mid-collection, one
-  `collection.requeued` event per bulk trigger. Failed/stuck/no-group
+  rerun-after-finish as the triggering user if a trigger lands
+  mid-collection, one `collection.requeued` event per bulk trigger.
+  Collections run panic-guarded: a crash marks the device error/stale
+  and always releases its slot (poisoned locks are recovered). Failed/stuck/no-group
   re-collection keeps last-good snapshots/tabs flagged `data_stale`
   + `last_good_collected_at` (banner + greyed tables in UI), cleared
   on next success. **Devices UI is the exact ForgeSoT-POC replica with real

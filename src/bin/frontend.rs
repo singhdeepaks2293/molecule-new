@@ -29,11 +29,67 @@ static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 static COLLECTOR_LOCK: Mutex<()> = Mutex::new(());
 static EVENT_LOCK: Mutex<()> = Mutex::new(());
 /// B1: at most 4 collections run at once, however many devices a group
-/// save/delete requeues. Queue holds (ip, actor); the set is every ip
-/// queued or running (one in-flight collection per device).
+/// save/delete requeues. Queue holds (ip, actor); in_system is every ip
+/// queued or running (one in-flight collection per device); rerun maps
+/// a running ip to the actor of the trigger that arrived mid-run, so
+/// the follow-up collection's events carry that user, never "".
 const MAX_CONCURRENT_COLLECTIONS: usize = 4;
-static COLLECT_QUEUE: Mutex<Option<(VecDeque<(String,String)>,usize,HashSet<String>,HashSet<String>,HashSet<String>)>> =
-    Mutex::new(None);
+#[derive(Default)]
+struct CollectQueue {
+    queue: VecDeque<(String, String)>,
+    active: usize,
+    in_system: HashSet<String>,
+    running: HashSet<String>,
+    rerun: HashMap<String, String>,
+}
+impl CollectQueue {
+    fn enqueue(&mut self, ips: Vec<String>, actor_name: &str) {
+        for ip in ips {
+            if self.in_system.insert(ip.clone()) {
+                self.queue.push_back((ip, actor_name.to_string()));
+            } else if self.running.contains(&ip) {
+                // Already collecting with now-stale rules: run once more
+                // after it finishes, as the user who triggered this.
+                self.rerun.insert(ip, actor_name.to_string());
+            } else if let Some(job) = self.queue.iter_mut().find(|(q, _)| *q == ip) {
+                // Still queued, not started: it will pick up fresh rules
+                // anyway; attribute it to the latest trigger.
+                job.1 = actor_name.to_string();
+            }
+        }
+    }
+    fn start_next(&mut self) -> Option<(String, String)> {
+        if self.active >= MAX_CONCURRENT_COLLECTIONS { return None; }
+        let job = self.queue.pop_front()?;
+        self.active += 1;
+        self.running.insert(job.0.clone());
+        Some(job)
+    }
+    /// Release the slot. Always called after a collection ends, panic
+    /// included, so four crashed collections cannot stall the queue.
+    fn finish(&mut self, ip: &str) {
+        self.active = self.active.saturating_sub(1);
+        self.running.remove(ip);
+        if let Some(actor_name) = self.rerun.remove(ip) {
+            self.queue.push_back((ip.to_string(), actor_name));
+        } else {
+            self.in_system.remove(ip);
+        }
+    }
+    fn waiting(&self) -> Vec<String> {
+        self.queue.iter().map(|(ip, _)| ip.clone()).collect()
+    }
+}
+static COLLECT_QUEUE: Mutex<Option<CollectQueue>> = Mutex::new(None);
+fn lock_collect_queue() -> std::sync::MutexGuard<'static, Option<CollectQueue>> {
+    // Recover from poisoning: a panicked holder must not wedge the queue.
+    COLLECT_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Run a collection so a panic is caught and the caller can always
+/// release its queue slot. Returns false when the collection panicked.
+fn run_collect_guarded<F: FnOnce()>(f: F) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_ok()
+}
 type Store = Arc<Mutex<StoreInner>>;
 #[derive(Default)]
 struct StoreInner { terminal_jobs: HashSet<String> }
@@ -140,7 +196,7 @@ fn emit(typ: &str, correlation_id: &str, data: Value) {
     if molecule_new::database_url().is_some() {
         molecule_new::db_emit("frontend", &actor(), typ, correlation_id, data);
     } else {
-        let _g = EVENT_LOCK.lock().unwrap();
+        let _g = EVENT_LOCK.lock().unwrap_or_else(|e|e.into_inner());
         append_event_in(&data_dir(), typ, correlation_id, data);
     }
 }
@@ -283,7 +339,7 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
     }
 }
 fn import_devices(body: &Value) -> Result<Value, String> {
-    let _g = DEVICE_LOCK.lock().unwrap();
+    let _g = DEVICE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let devices = body["devices"].as_array().cloned().unwrap_or_default();
     if devices.is_empty() { return Err("No devices selected".into()); }
     let mut by: HashMap<String, Value> = HashMap::new();
@@ -332,7 +388,7 @@ fn load_collector()->Value{
   .unwrap_or_else(molecule_new::collector::default_state);
  molecule_new::collector::normalize_state(&mut st);st}
 fn save_collector(v:&Value)->Result<Vec<String>,String>{
- let _g=COLLECTOR_LOCK.lock().unwrap();
+ let _g=COLLECTOR_LOCK.lock().unwrap_or_else(|e|e.into_inner());
  // Normalize first: legacy mapped parsers without device_tab/field_map
  // get the suggested linking instead of failing validation.
  let mut normalized=v.clone();
@@ -396,7 +452,7 @@ fn run_commands(dev:&Value,commands:&[String])->Result<Vec<Value>,String>{
 /// Atomic per-device update under DEVICE_LOCK. Postgres: single-row upsert
 /// (never delete+rewrite whole table). File: load/mutate/save under lock.
 fn update_device(ip:&str,f:impl Fn(&mut Value)){
- let _g=DEVICE_LOCK.lock().unwrap();
+ let _g=DEVICE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
  if molecule_new::database_url().is_some(){
   if let Ok(mut c)=molecule_new::db(){
    if let Ok(rows)=c.query("SELECT data FROM devices WHERE ip=$1",&[&ip]){
@@ -573,26 +629,15 @@ fn spawn_collect_many(ips:Vec<String>){
  // spawns would multiply SSH logins and race each other's snapshots.
  // At most MAX_CONCURRENT_COLLECTIONS run at once (B1).
  let a=actor();
- {
-  let mut g=COLLECT_QUEUE.lock().unwrap();
-  let (queue,_,in_system,running,rerun)=g.get_or_insert_with(
-    ||(VecDeque::new(),0,HashSet::new(),HashSet::new(),HashSet::new()));
-  for ip in ips{
-   if in_system.insert(ip.clone()){queue.push_back((ip,a.clone()));}
-   else if running.contains(&ip){
-    // Already collecting with now-stale rules: run once more after it
-    // finishes instead of dropping this trigger.
-    rerun.insert(ip);}}
- }
+ lock_collect_queue().get_or_insert_with(CollectQueue::default).enqueue(ips,&a);
  pump_collect_queue();
  // Anything still waiting is visibly queued, not silently pending.
- let waiting:Vec<String>={let g=COLLECT_QUEUE.lock().unwrap();
-   g.as_ref().map(|(q,_,_,_,_)|q.iter().map(|(ip,_)|ip.clone()).collect())
-     .unwrap_or_default()};
+ let waiting:Vec<String>={let g=lock_collect_queue();
+   g.as_ref().map(|q|q.waiting()).unwrap_or_default()};
  if !waiting.is_empty(){
   // One load/save for all queued marks: per-device updates under the
   // store lock stall every other request when snapshots are large.
-  let _g=DEVICE_LOCK.lock().unwrap();
+  let _g=DEVICE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
   let mut devs=load();
   for d in &mut devs{
    if waiting.iter().any(|ip|d["ip"].as_str()==Some(ip.as_str())){
@@ -601,21 +646,32 @@ fn spawn_collect_many(ips:Vec<String>){
 fn pump_collect_queue(){
  loop{
   let next={
-   let mut g=COLLECT_QUEUE.lock().unwrap();
-   let Some((queue,active,_,running,_))=g.as_mut() else{return};
-   if *active>=MAX_CONCURRENT_COLLECTIONS{return}
-   match queue.pop_front(){Some(job)=>{*active+=1;running.insert(job.0.clone());job}None=>return}};
+   let mut g=lock_collect_queue();
+   match g.get_or_insert_with(CollectQueue::default).start_next(){
+    Some(job)=>job,None=>return}};
   let (ip,a)=next;
-  std::thread::spawn(move||{
-    collect_device(ip.clone(),a);
-    {
-     let mut g=COLLECT_QUEUE.lock().unwrap();
-     if let Some((queue,active,in_system,running,rerun))=g.as_mut(){
-      *active=active.saturating_sub(1);running.remove(&ip);
-      if rerun.remove(&ip){queue.push_back((ip.clone(),String::new()));}
-      else{in_system.remove(&ip);}}}
+  let ip_on_spawn_fail=ip.clone();
+  let spawned=std::thread::Builder::new().spawn(move||{
+    // A panic must not leak the slot: catch it, mark the device, and
+    // always finish() below so the queue keeps moving.
+    if !run_collect_guarded(||collect_device(ip.clone(),a.clone())){
+     run_collect_guarded(||{
+      ACTOR.with(|x|*x.borrow_mut()=a.clone());
+      let err="collection crashed internally; last good data kept";
+      update_device(&ip,|d|{d["collection_status"]=json!("error");
+       d["identify_error"]=json!(err);mark_data_stale(d)});
+      emit("collection.failed",&new_id("collect"),
+        json!({"ip":ip,"error":err,"panic":true}));});}
+    if let Some(q)=lock_collect_queue().as_mut(){q.finish(&ip)}
     pump_collect_queue();
-  });}}
+  });
+  if spawned.is_err(){
+   // Thread creation itself failed: release the slot instead of
+   // leaking it, and stop pumping (next trigger retries) rather than
+   // spinning through the whole queue failing the same way.
+   eprintln!("collect queue: could not spawn collection thread");
+   if let Some(q)=lock_collect_queue().as_mut(){q.finish(&ip_on_spawn_fail)}
+   return;}}}
 /// B1 bulk trigger: one collection.requeued event, then queue devices.
 fn requeue_devices(ips:Vec<String>,reason:&str,group_id:&str){
  emit("collection.requeued",&new_id("requeue"),
@@ -717,13 +773,13 @@ fn handle(mut stream: TcpStream, store: Store) {
         }
     }
     if method == "GET" && path == "/api/devices" {
-        let _g = store.lock().unwrap();
+        let _g = store.lock().unwrap_or_else(|e|e.into_inner());
         let raw_ok = molecule_new::can(&role(), "collector.raw.view");
         let devs: Vec<Value> = load().into_iter().map(|d| sanitize_device(d, raw_ok)).collect();
         return respond_json(&mut stream, 200, &json!({"devices": devs}));
     }
     if method == "GET" && path == "/api/events" {
-        let _g = store.lock().unwrap();
+        let _g = store.lock().unwrap_or_else(|e|e.into_inner());
         return respond_json(&mut stream, 200, &list_events(&query));
     }
     if method == "POST" && path == "/api/logs/exported" {
@@ -731,7 +787,7 @@ fn handle(mut stream: TcpStream, store: Store) {
         return respond_json(&mut stream, 200, &json!({"ok": true}));
     }
     if method == "POST" && path == "/api/import" {
-        let _g = store.lock().unwrap();
+        let _g = store.lock().unwrap_or_else(|e|e.into_inner());
         let before: HashMap<String, Value> = load().into_iter()
             .filter_map(|d| d["ip"].as_str().map(|ip| (ip.to_string(), d.clone()))).collect();
         return match import_devices(&body) {
@@ -767,8 +823,8 @@ fn handle(mut stream: TcpStream, store: Store) {
     }
     if method == "DELETE" && path.starts_with("/api/devices/") {
         let ip = path.trim_start_matches("/api/devices/").to_string();
-        let _g = store.lock().unwrap();
-        let _dg = DEVICE_LOCK.lock().unwrap();
+        let _g = store.lock().unwrap_or_else(|e|e.into_inner());
+        let _dg = DEVICE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
         let before = load();
         let existed = before.iter().any(|d| d["ip"].as_str() == Some(&ip));
         let vals: Vec<Value> = before.into_iter().filter(|d| d["ip"].as_str() != Some(&ip)).collect();
@@ -784,7 +840,7 @@ fn handle(mut stream: TcpStream, store: Store) {
     }
 
     if path.starts_with("/api/collector/") || (method=="POST" && path.starts_with("/api/devices/") && path.ends_with("/collect")) {
-        let _g=store.lock().unwrap();
+        let _g=store.lock().unwrap_or_else(|e|e.into_inner());
         if method=="GET" && path=="/api/collector/state" {
             let st=load_collector();let devs=load();
             let raw_ok=molecule_new::can(&role(),"collector.raw.view");
@@ -833,14 +889,11 @@ fn handle(mut stream: TcpStream, store: Store) {
             let ids=match delete_ids(&body){Ok(x)=>x,Err(e)=>
               return respond_json(&mut stream,400,&json!({"error":e}))};
             let mut st=load_collector();
-            let deleted_tags:Vec<String>=st["groups"].as_array().cloned().unwrap_or_default()
-              .iter().filter(|g|ids.iter().any(|id|g["id"].as_str()==Some(id)))
-              .filter_map(|g|g["os_tag"].as_str().map(str::to_string)).collect();
             let deleted=delete_groups(&mut st,&ids);
             return match save_collector(&st){Ok(_warnings)=>{
               for id in &deleted{emit("device_group.deleted",&new_id("group"),
                 json!({"group_id":id,"bulk":true,"bulk_count":deleted.len()}))}
-              let ips=molecule_new::collector::recollect_after_group_delete(&load(),&deleted,&deleted_tags);
+              let ips=molecule_new::collector::recollect_after_group_delete(&load(),&deleted);
               let requeued=ips.len();
               requeue_devices(ips,"group_deleted",deleted.first().map(|x|x.as_str()).unwrap_or(""));
               respond_json(&mut stream,200,&json!({"ok":true,"deleted":deleted.len(),"deleted_ids":deleted,"requeued":requeued}))}
@@ -849,12 +902,9 @@ fn handle(mut stream: TcpStream, store: Store) {
         if method=="DELETE" && path.starts_with("/api/collector/groups/") {
             let id=path.trim_start_matches("/api/collector/groups/").to_string();
             let mut st=load_collector();
-            let deleted_tags:Vec<String>=st["groups"].as_array().cloned().unwrap_or_default()
-              .iter().filter(|g|g["id"].as_str()==Some(id.as_str()))
-              .filter_map(|g|g["os_tag"].as_str().map(str::to_string)).collect();
             let deleted=delete_groups(&mut st,std::slice::from_ref(&id));
             return match save_collector(&st){Ok(_warnings)=>{emit("device_group.deleted",&new_id("group"),json!({"group_id":id}));
-              let ips=molecule_new::collector::recollect_after_group_delete(&load(),&deleted,&deleted_tags);
+              let ips=molecule_new::collector::recollect_after_group_delete(&load(),&deleted);
               let requeued=ips.len();
               requeue_devices(ips,"group_deleted",&id);
               respond_json(&mut stream,200,&json!({"ok":true,"requeued":requeued}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
@@ -917,7 +967,7 @@ fn handle(mut stream: TcpStream, store: Store) {
             return respond_json(&mut stream, 403,
                 &json!({"error": "lease is service-to-service only"}));
         }
-        let _g = store.lock().unwrap();
+        let _g = store.lock().unwrap_or_else(|e|e.into_inner());
         return match proxy_to(&vault_url(), "vault", &method, &path, body_bytes) {
             Ok((code, b)) => {
                 let resp: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
@@ -961,7 +1011,7 @@ fn handle(mut stream: TcpStream, store: Store) {
         };
     }
     if path.starts_with("/api/scan") || path == "/api/jump/test" {
-        let mut guard = store.lock().unwrap();
+        let mut guard = store.lock().unwrap_or_else(|e|e.into_inner());
         return match proxy(&method, &path, body_bytes) {
             Ok((code, b)) => {
                 let resp: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({}));
@@ -1162,6 +1212,44 @@ mod tests {
         assert!(!oper["identify_outputs"][0]["raw"].as_str().unwrap().contains("$1$xyz"));
         assert!(!oper["snapshots"][0]["parsed"].to_string().contains("hunter2"));
         assert_eq!(oper["device_tabs"]["Neighbours"]["rows"], json!([["fw-1"]]));
+    }
+
+    #[test]
+    fn collect_queue_rerun_keeps_trigger_actor() {
+        let mut q = CollectQueue::default();
+        q.enqueue(vec!["10.0.0.1".into()], "alice");
+        assert_eq!(q.start_next(), Some(("10.0.0.1".into(), "alice".into())));
+        // Trigger arrives mid-run from another user: rerun as that user,
+        // never with an empty actor.
+        q.enqueue(vec!["10.0.0.1".into()], "bob");
+        q.finish("10.0.0.1");
+        assert_eq!(q.start_next(), Some(("10.0.0.1".into(), "bob".into())));
+        q.finish("10.0.0.1");
+        assert_eq!(q.active, 0);
+        assert!(q.start_next().is_none());
+        // Still-queued job is attributed to the latest trigger.
+        q.enqueue(vec!["10.0.0.2".into()], "alice");
+        q.enqueue(vec!["10.0.0.2".into()], "carol");
+        assert_eq!(q.start_next(), Some(("10.0.0.2".into(), "carol".into())));
+    }
+
+    #[test]
+    fn collect_queue_panics_release_slots() {
+        let mut q = CollectQueue::default();
+        q.enqueue((1..=5).map(|i| format!("10.0.0.{i}")).collect(), "alice");
+        let mut started = vec![];
+        while let Some(job) = q.start_next() { started.push(job); }
+        assert_eq!(started.len(), MAX_CONCURRENT_COLLECTIONS);
+        assert_eq!(q.waiting(), vec!["10.0.0.5".to_string()]);
+        // Four crashed collections in a row must not stall the queue:
+        // guarded run reports the panic and finish() frees each slot.
+        for (ip, _) in started {
+            assert!(!run_collect_guarded(|| panic!("boom")));
+            q.finish(&ip);
+        }
+        assert_eq!(q.active, 0);
+        assert_eq!(q.start_next(), Some(("10.0.0.5".into(), "alice".into())));
+        assert!(run_collect_guarded(|| {}));
     }
 
     #[test]

@@ -702,33 +702,24 @@ pub fn pair_outputs(mappings:&[Value],outputs:&[Value])->Vec<(Value,Value)>{
     .unwrap_or_else(||json!({"command":cmd,"ok":false,"raw":"",
       "auth_failed":false,"error":"no output returned"}));
   (m.clone(),out)}).collect()}
-fn identity_os_tag(d:&Value)->&str{
- let t=d["identity"]["os_tag"].as_str().unwrap_or("");
- if t.is_empty(){d["identity"]["os"].as_str().unwrap_or("")}else{t}}
-/// B1: devices to recollect after a group save — its members, stuck
-/// no_group devices the new rules may now match, and any identified
-/// device with the group's OS tag (covers a device still collecting
-/// under old rules that would land in this group when it finishes).
+/// B1: devices to recollect after a group save — only its members and
+/// stuck no_group devices the new rules may now match. Deliberately NOT
+/// every identified device with the group's OS tag: saving "All IOS-XE"
+/// must not SSH into every IOS-XE device in other groups.
 pub fn recollect_after_group_save(devices:&[Value],group:&Value)->Vec<String>{
  let group_id=group["id"].as_str().unwrap_or("");
- let tag=group["os_tag"].as_str().unwrap_or("");
  devices.iter().filter(|d|
    d["group_id"].as_str()==Some(group_id)
-   ||(!tag.is_empty()&&identity_os_tag(d).eq_ignore_ascii_case(tag))
    ||(d["collection_status"].as_str()==Some("stuck")
      &&d["identify_missing"].as_array().map(|a|
        a.iter().any(|x|x.as_str()==Some("device_group"))).unwrap_or(false)))
   .filter_map(|d|d["ip"].as_str().map(str::to_string)).collect()}
-/// B1: devices to recollect after group deletion — former members and
-/// identified devices with a deleted group's OS tag (in-flight
-/// collections may land in the deleted group when they finish), so
-/// they re-match another group or land in no_group with reasons.
-pub fn recollect_after_group_delete(devices:&[Value],deleted:&[String],
-  deleted_os_tags:&[String])->Vec<String>{
+/// B1: devices to recollect after group deletion — only former members,
+/// so they re-match another group or land in no_group with reasons.
+/// Same-OS-tag devices in other groups are not logged into.
+pub fn recollect_after_group_delete(devices:&[Value],deleted:&[String])->Vec<String>{
  devices.iter().filter(|d|
-   d["group_id"].as_str().map(|g|deleted.iter().any(|x|x==g)).unwrap_or(false)
-   ||deleted_os_tags.iter().any(|t|!t.is_empty()
-     &&identity_os_tag(d).eq_ignore_ascii_case(t)))
+   d["group_id"].as_str().map(|g|deleted.iter().any(|x|x==g)).unwrap_or(false))
   .filter_map(|d|d["ip"].as_str().map(str::to_string)).collect()}
 pub fn validate_state(state:&Value)->Result<(),String>{
  for (label,key) in [("Identify rule","identify"),("Device Group","groups"),("parser","parsers")]{
@@ -1297,16 +1288,19 @@ interface GigabitEthernet1/0/1";
   assert_eq!(recollect_after_group_save(&devs,
       &json!({"id":"g1","os_tag":"eos"})),
     vec!["10.0.0.1","10.0.0.3","10.0.0.5"]);
-  // OS-tag match catches an in-flight device not yet in the group.
+  // Same OS tag but another group: NOT recollected on save or delete —
+  // editing one group must not SSH into every same-OS device.
   let devs2=vec![json!({"ip":"10.0.0.6","group_id":"other",
-    "collection_status":"running",
+    "collection_status":"done",
+    "identity":{"os_tag":"ios-xe"}}),
+   json!({"ip":"10.0.0.7","group_id":"g9","collection_status":"done",
     "identity":{"os_tag":"ios-xe"}})];
   assert_eq!(recollect_after_group_save(&devs2,
-      &json!({"id":"g9","os_tag":"ios-xe"})),vec!["10.0.0.6"]);
-  assert_eq!(recollect_after_group_delete(&devs,&["g1".into(),"g2".into()],&[]),
+      &json!({"id":"g9","os_tag":"ios-xe"})),vec!["10.0.0.7"]);
+  assert_eq!(recollect_after_group_delete(&devs,&["g1".into(),"g2".into()]),
     vec!["10.0.0.1","10.0.0.2","10.0.0.5"]);
-  assert_eq!(recollect_after_group_delete(&devs2,&["g9".into()],
-      &["ios-xe".into()]),vec!["10.0.0.6"]);}
+  assert_eq!(recollect_after_group_delete(&devs2,&["g9".into()]),
+    vec!["10.0.0.7"]);}
  #[test]fn normalize_leaves_saved_mapping_alone(){
   // Deliberately saved (linking_saved) mapping on a non-suggested tab
   // with nothing linked must not be re-suggested on load (B6), while

@@ -419,14 +419,29 @@ try:
         g["enabled"]=enabled
         c,v=req("POST",FE+"/api/collector/groups",g); assert c==200,v
         return v
+    def wait_left_group(gid):
+        # Group save recollects members only (not every same-OS-tag
+        # device), so wait for the device to actually leave the
+        # disabled group before disabling the next one, like a user
+        # editing groups one at a time in the GUI.
+        end=time.time()+60
+        while time.time()<end:
+            dev=devices()["10.0.0.10"]
+            if (dev.get("group_id")!=gid
+                    and dev.get("collection_status") in
+                    {"done","partial","stuck","error"}):
+                return dev
+            time.sleep(0.3)
+        raise AssertionError(f"device never left {gid}: {dev}")
     set_group_enabled("catalyst-9300", False)
-    wait_status(["10.0.0.10"], {"done","partial","stuck","error"})
+    wait_left_group("catalyst-9300")
     # grp-e2e-gui is also ios-xe and would still match; disable every
     # ios-xe group so the device truly has no matching group.
     c,st=req("GET",FE+"/api/collector/state"); assert c==200
     for g in st["groups"]:
         if g.get("os_tag")=="ios-xe" and g.get("enabled",True):
             set_group_enabled(g["id"], False)
+            wait_left_group(g["id"])
     d=wait_status(["10.0.0.10"], {"stuck"})
     dev=d["10.0.0.10"]
     check("no_group clears group and flags stale data",
