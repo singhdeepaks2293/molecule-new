@@ -249,8 +249,8 @@ minimum/maximum version, priority — lowest first; legacy version/hardware
 regex still honoured) and run the group's commands; raw snapshots (SHA-256, size) and
 TextFSM-parsed records are shown in Devices. **Devices is the exact
 ForgeSoT-POC replica layout with real observed data only** (summary
-boxes, click a device): tabs **Overview / Neighbours / ARP / Routes /
-Config / Firewall**. There is no intended/SoT state, no Drift column
+boxes, click a device): tabs **Overview / Interfaces / Neighbours / ARP / MAC / Routes /
+Config / Firewall / Identifiers**, plus a **Topology links** page. There is no intended/SoT state, no Drift column
 and no SoT record tab. Each tab is filled by field linking (below);
 Overview also keeps identity, Steps and raw/parsed Outputs, Config
 keeps the redacted backup snapshot (hash/size/time), and a stuck
@@ -270,16 +270,16 @@ Re-run needs `collector.run`, Remove needs `device.remove`
 
 Device Groups Edit contains the one-to-one
 **command → parser → device tab** mapping: under each mapped parser,
-"Fills device tab" picks Overview/Neighbours/ARP/Routes/Config/
-Firewall (**SoT record is not an option** — a parser never fills
+"Fills device tab" picks Overview/Interfaces/Neighbours/ARP/MAC/
+Routes/Config/Firewall (**SoT record is not an option** — a parser never fills
 intended state) and every parser field gets a dropdown linking it to
 a column of that tab or "don't store", with a live preview from the
 parser's sample raw of what will land on the device page. Suggested
 tab/fields are pre-filled (e.g. `show lldp neighbors` → Neighbours,
-`NEIGHBOR` → Remote device; CDP/LLDP **and BGP/OSPF/IS-IS neighbour**
-commands land in Neighbours with the Protocol column auto-filled from
-the command — chosen over routing them to Routes, since they are
-neighbour tables; Firewall state=enabled auto-fills; ARP MAC, route
+`NEIGHBOR` → Remote device; **Neighbours is CDP/LLDP only** — the
+Protocol column auto-fills from those commands, while BGP/OSPF/IS-IS
+neighbour commands are routing and default to Routes, never
+Neighbours; Firewall state=enabled auto-fills; ARP MAC, route
 protocol codes and permit→accept are normalized). **Overview is one
 merged record**: several commands can fill it (e.g. `show version` →
 platform, `show inventory` → model/serial, `show ip interface brief`
@@ -288,12 +288,15 @@ to one (first non-empty per column, vlans = union of unique values),
 commands merge in group order (first wins, later fills gaps), and
 `column_sources` records which command supplied each key. The device
 Overview tab renders it as a key/value list (identity first, then the
-six keys with "from <command>" hints and a "Not filled: …" hint);
+eight keys (incl. base_mac/fqdn) with "from <command>" hints and a "Not filled: …" hint);
 the group editor shows an Overview coverage line. Two commands
 linking the same Overview column is allowed and returns a
 non-blocking `warnings:[...]` in the save response ("`mgmt_ip` is
 linked by both …; the first command wins"), also shown in the editor.
-All other tabs keep one row per record, appended across commands.
+**Interfaces merges by canonical interface name** across commands
+(first non-empty per column, later fills gaps, secondary IPs keep one
+row per IP, `column_sources` per column); all other tabs keep one row
+per record, appended across commands.
 A mapping saved deliberately (`linking_saved`, stamped on group save)
 is never re-suggested over on load; only legacy mappings (no
 `device_tab` stored, unknown tab, or a pre-marker stale suggestion
@@ -444,12 +447,64 @@ Collector safety (bug-fix round):
   over stdin, not argv.
 - Saving Identify rules retries stuck, error and skipped devices.
 
-Verified: `cargo test` 65/65 (incl. 5 ntc-style TextFSM fixtures,
+**Identifier index + topology links.** Built-in TextFSM parsers
+(`builtin: true`, read-only, copyable via Load as new version) and
+default Device Groups ship for **every Identify vendor** — Cisco
+IOS-XE/NX-OS, Juniper Junos, Arista EOS, Huawei VRP, Fortinet FortiOS,
+Palo Alto PAN-OS, Nokia SR OS/SR Linux, Extreme EXOS/VOSS, Linux — so
+a fresh install fills Interfaces/ARP/MAC/Neighbours/Routes with no
+manual mapping. Existing saved groups are never changed; the group
+editor offers the built-in identity commands as suggestions (with an
+Interfaces coverage line) and mapping one assigns it to that group.
+Templates are fixture-tested against the sample output stored in each
+parser — sample verification, not real-device verification. After a
+successful collection the device's identifiers (all interface IPs
+classified loopback/management/SVI/physical/secondary, interface +
+base MACs, hostname/FQDN/serial aliases, import IP) are rebuilt
+atomically into Postgres `device_identifiers` (indexes on
+`(kind,value)` and `device_ip`; `identifiers.json` file fallback).
+Normalization: MAC any form → lowercase colon, IP prefix stripped
+(IPv6 validated and stored; prefix kept separately), interface names
+canonicalized (`Gi1/0/1` = `GigabitEthernet1/0/1`, Junos/Linux names
+kept), hostname lowercased with domain and Nexus serial suffix
+stripped. Never identity (stored, flagged, shown "not used for
+matching"): 127.0.0.0/8, link-local, docker/veth/bridge interfaces,
+HSRP/VRRP/GLBP/multicast MACs. Same IP in multiple VRFs is scoped by
+VRF; the same identity claimed by two devices is flagged
+conflict/ambiguous, one `identifiers.conflict` event per collection,
+never silently resolved. Failed/partial/stuck collections keep the
+previous rows marked stale; removing a device removes its rows.
+CDP/LLDP neighbour records resolve against the index (remote IP or
+chassis MAC = high, hostname = medium, ARP corroboration raises
+medium to high, port-id MAC/interface resolves the remote port; two
+methods disagreeing or multiple owners = ambiguous). Neighbours tab
+gains derived Resolved device (link) / Resolved port / Match columns,
+recomputed locally when identifiers change, so importing a missing
+neighbour resolves earlier rows with no manual step. **Even with
+CDP/LLDP disabled**, ARP (IP+MAC both owned by one device), MAC-table
+(known MAC learned on a port; shared port = low) and route next-hop
+evidence infer a direct connection, labelled `inferred-arp/mac/route`
+at medium/low confidence — never dressed up as a neighbour.
+`GET /api/identifiers?device=`, `GET /api/identifiers/lookup?ip=|mac=|name=`
+(owners, conflicts, ARP where-seen), `GET /api/topology`
+(`{nodes,edges,unmanaged}`, A→B = B→A one link, `confirmed` when both
+ends report it, unresolved neighbours listed unmanaged for Discovery),
+`POST /api/topology/rebuild` (`collector.run`, rebuilds from stored
+tabs, no SSH). Identifier/topology rows use the same
+`collector.raw.view` gate as device-tab rows: Viewer/L1 see counts
+only. Events: `identifiers.updated`, `identifiers.conflict`,
+`topology.rebuilt` (counts only, no secrets).
+
+Verified: `cargo test` 74/74 (incl. 5 ntc-style TextFSM fixtures,
 Overview merge/vlans-union/first-wins+warning, output pairing,
-recollect selection, saved-mapping preservation, BGP/OSPF/IS-IS
-auto-protocol, stale-flag set/clear, one-output-per-command) +
+recollect selection, saved-mapping preservation, CDP/LLDP-only
+neighbours, stale-flag set/clear, one-output-per-command,
+normalization all formats, virtual/excluded identity, VRF scoping,
+Interfaces merge + secondary IPs, every-vendor builtin parser
+fixtures, resolver high/medium/ambiguous/unresolved, ARP
+corroboration, confirmed link + unmanaged + inferred ARP/MAC/route) +
 fake-SSH E2E (`scripts/e2e_collector_fixes.py`, evidence
-`evidence-collector-fixes.json`, 53 checks: token gate on
+`evidence-collector-fixes.json`, 68 checks: token gate on
 collect/scan/jump/status/cancel, no-token + placeholder fail-closed,
 explicit dev flag, running-config ack required, Catalyst wins, vendor
 redaction, Linux DMI hardware not hostname, >200KB output intact, bad
@@ -462,7 +517,11 @@ one output per command on auth stop, duplicate-Overview warning,
 group save recollects members without manual Re-run, Overview one
 merged record + column sources, `collection.requeued` event,
 no-group clears group + flags stale data, stuck no-group device
-recollected on group save with stale cleared).
+recollected on group save with stale cleared, builtin parsers +
+suggested commands, builtin delete refused, topology rebuild/shape,
+unmanaged neighbour, identifiers + lookup, Viewer counts-only,
+imported neighbour resolves earlier row, topology link, duplicate
+hostname ambiguous, device removal removes identifiers).
 GUI logic E2E: `node scripts/e2e_collector_gui.mjs` runs the real
 collector JS against partial legacy state — Add Identify rule, saved
 groups/parsers render, group Edit parser dropdown, group re-save
@@ -471,7 +530,9 @@ update, in-page confirm Cancel/Delete, bulk group/parser delete
 no-group reason, error banner, Viewer Re-run/Remove hidden,
 expanded-output/sub-tab preservation across polls, Overview
 key/value record + unfilled hint, group-editor Overview coverage +
-duplicate warning, and BGP/OSPF auto-protocol preview are covered. Collector state is normalized on load (missing/null
+duplicate warning, CDP/LLDP-only neighbours, Interfaces coverage +
+suggested commands, Identifiers sub-tab, Topology links filters +
+inferred/unmanaged, and resolved-device link are covered. Collector state is normalized on load (missing/null
 fields cannot blank the lists) and new groups get a client id before
 first save so retries update instead of duplicating.
 **Lab-router test PASS (2026-12-18, lab k3s `192.168.1.18:30880`,

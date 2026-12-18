@@ -79,7 +79,7 @@ def out(cmd, ip):
     if "show vlan" in cmd:
         return "vlan 1, 15\n"
     if "show ip interface brief" in cmd:
-        return "mgmt 10.0.0.9/24\n"
+        return "Ethernet1 10.0.0.9/24 up up\nLoopback0 1.1.1.1/32 up up\nmgmt 10.0.0.9/24\n"
     if "show interfaces status" in cmd:
         return "mgmt 10.9.9.9/24\n"
     if "show lldp" in cmd:
@@ -332,7 +332,7 @@ try:
         time.sleep(0.3)
     tabs=dev.get("device_tabs",{})
     check("collection fills Neighbours tab",
-          tabs.get("Neighbours",{}).get("rows")==[["LLDP","switch2"]], tabs)
+          tabs.get("Neighbours",{}).get("rows",[[]])[0][:2]==["LLDP","switch2"], tabs)
     check("collection fills Overview tab",
           tabs.get("Overview",{}).get("rows")==[["4.30.1F"]], tabs)
     check("device tab source chain stored",
@@ -504,6 +504,64 @@ try:
     time.sleep(1)
     after=sum("admin@10.0.0.12" in l for l in loglines())
     check("identify save retries error (1 more login)", after==before+1, (before,after))
+    # identifier index + topology (fake SSH only)
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    check("builtin parsers every vendor + suggested commands",
+          any(p.get("builtin") for p in st["parsers"])
+          and set(st.get("suggested_commands",{}))>={"ios-xe","nx-os","junos","eos","vrp","fortios","pan-os","sr-os","sr-linux","exos","voss","linux"},
+          list(st.get("suggested_commands",{})))
+    builtin=[p for p in st["parsers"] if p.get("builtin")][0]
+    c,v=req("POST",FE+"/api/collector/parsers/delete",{"ids":[builtin["id"]]})
+    c,st=req("GET",FE+"/api/collector/state")
+    check("builtin parser delete refused (read-only)",
+          any(p["id"]==builtin["id"] for p in st["parsers"]), builtin["id"])
+    c,v=req("POST",FE+"/api/topology/rebuild",{}); assert c==200,v
+    check("topology rebuild nodes/edges/unmanaged shape",
+          isinstance(v.get("nodes"),list) and isinstance(v.get("edges"),list)
+          and isinstance(v.get("unmanaged"),list), v)
+    check("unmanaged neighbour switch2 before import",
+          any(u.get("remote_device")=="switch2" for u in v["unmanaged"]), v["unmanaged"])
+    c,v=req("GET",FE+"/api/identifiers?device=10.0.0.9"); assert c==200,v
+    check("identifiers built for collected device",
+          any(r["kind"]=="ip" and r["value"]=="10.0.0.9" for r in v["identifiers"]), v)
+    c,v=req("GET",FE+"/api/identifiers/lookup?ip=10.0.0.9"); assert c==200,v
+    check("identifier lookup by ip", "10.0.0.9" in v.get("owners",[]), v)
+    c,v=req("GET",FE+"/api/identifiers?device=10.0.0.9",token="viewer-token")
+    check("viewer identifiers counts only", v.get("counts_only") is True, v)
+    c,v=req("GET",FE+"/api/topology",token="viewer-token")
+    check("viewer topology counts only", v.get("counts_only") is True, v)
+    c,v=req("POST",FE+"/api/topology/rebuild",{},token="viewer-token")
+    check("viewer topology rebuild forbidden", c==403, c)
+    # importing the missing neighbour resolves it without a manual step
+    c,v=req("POST",FE+"/api/import",{"devices":[
+      {"ip":"10.0.0.41","hostname":"switch2","credential_profile_id":"prof-good","via":"direct"}]})
+    assert c==200,v
+    wait_status(["10.0.0.41"], {"done","partial"})
+    time.sleep(1)
+    dev=devices()["10.0.0.9"]
+    nb=dev.get("device_tabs",{}).get("Neighbours",{})
+    check("imported neighbour resolves earlier unresolved row",
+          any("10.0.0.41" in [str(x) for x in row] for row in nb.get("rows",[])), nb)
+    c,v=req("GET",FE+"/api/topology"); assert c==200,v
+    check("topology link to imported neighbour",
+          any({e["a_device"],e["b_device"]}=={"10.0.0.9","10.0.0.41"} for e in v["edges"]),
+          v["edges"])
+    c,v=req("GET",FE+"/api/events?limit=200"); assert c==200
+    check("identifiers.updated event emitted",
+          any(e["type"]=="identifiers.updated" for e in v["events"]), v["events"][-5:])
+    # duplicate IP identity -> conflict flagged, never silently resolved
+    c,v=req("POST",FE+"/api/import",{"devices":[
+      {"ip":"10.0.0.42","hostname":"switch2","credential_profile_id":"prof-good","via":"direct"}]})
+    assert c==200,v
+    wait_status(["10.0.0.42"], {"done","partial"})
+    time.sleep(1)
+    c,v=req("GET",FE+"/api/identifiers/lookup?name=switch2"); assert c==200,v
+    check("duplicate hostname ambiguous/conflict",
+          v.get("confidence")=="ambiguous" and v.get("conflict") is True, v)
+    # removing a device removes its identifiers
+    c,v=req("DELETE",FE+"/api/devices/10.0.0.42"); assert c==200,v
+    c,v=req("GET",FE+"/api/identifiers?device=10.0.0.42"); assert c==200,v
+    check("device removal removes identifiers", v["identifiers"]==[], v)
     # fail closed: discovery with no token (and placeholder) denies all
     for label,extra in [("no token",{}),("placeholder token",{"VAULT_INTERNAL_TOKEN":"change-me-in-prod"})]:
         port=free_port(); e=dict(env,PORT=str(port)); e.pop("VAULT_INTERNAL_TOKEN",None)

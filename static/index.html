@@ -339,6 +339,7 @@ pre.cfg{background:var(--bg);border:1px solid var(--border);border-radius:3px;pa
       <a href="#" id="navVault">Vault</a>
       <a href="#" id="navGroups">Device Groups</a>
       <a href="#" id="navParsers">TextFSM Parsers <span id="parserCount"></span></a>
+      <a href="#" id="navTopology">Topology links</a>
     </div>
     <button type="button" class="sec" id="grpIdentity" aria-expanded="true">Identity</button>
     <div class="kids" id="kidsIdentity">
@@ -358,6 +359,16 @@ pre.cfg{background:var(--bg);border:1px solid var(--border);border-radius:3px;pa
     <div id="devMsg" class="status" role="alert"></div>
     <div id="devList"></div>
     <div id="devDetail"></div>
+   </section>
+   <section id="viewTopology" class="hidden sotwrap">
+    <h1 class="soth1">Topology links</h1>
+    <p class="sub">Links resolved from <b>CDP/LLDP neighbours</b> matched against the identifier index (IPs, MACs, names). When CDP/LLDP is disabled, <b>ARP, MAC-table and route</b> evidence infers a direct connection at lower confidence — labelled inferred, never dressed up as a neighbour. BGP/OSPF are routing, not neighbours.</p>
+    <div id="topoMsg" class="status" role="alert"></div>
+    <div class="row"><label>Device <input type="text" id="topoDevice" placeholder="filter ip/hostname"></label>
+    <label>Confidence <select id="topoConf"><option value="">all</option><option>high</option><option>medium</option><option>low</option></select></label>
+    <label><input type="checkbox" id="topoConfirmed"> confirmed only</label>
+    <button type="button" class="btn" id="topoRebuild">Rebuild resolution</button></div>
+    <div id="topoBody"></div>
    </section>
    <section id="viewDiscovery">
     <h1>Discovery</h1>
@@ -789,11 +800,11 @@ $('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile
 const UI_VERSION='__UI_VERSION__';
 async function checkUiVersion(){try{const h=await(await fetch('/health',{cache:'no-store'})).json();
  if(h.ui_version&&UI_VERSION!=='__UI_VERSION__'&&h.ui_version!==UI_VERSION)$('uiStale').classList.remove('hidden')}catch(e){}}
-const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],['groups','Groups'],['unidentified','Unidentified'],['parsers','Parsers'],['users','Users'],['roles','Roles'],['sessions','Sessions'],['mfa','Mfa'],['logs','Logs']];
+const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],['groups','Groups'],['unidentified','Unidentified'],['parsers','Parsers'],['topology','Topology'],['users','Users'],['roles','Roles'],['sessions','Sessions'],['mfa','Mfa'],['logs','Logs']];
 function show(v){checkUiVersion();for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
  if(v==='devices')loadDevices();else if(v==='vault')loadVault();
  else if(v==='users')loadUsers();else if(v==='roles')loadRoles();
- else if(v==='groups'||v==='unidentified'||v==='parsers')loadCollector(v==='groups');else if(v==='sessions')loadSessions();else if(v==='mfa')loadMfa();else if(v==='logs')loadLogs();
+ else if(v==='groups'||v==='unidentified'||v==='parsers')loadCollector(v==='groups');else if(v==='topology')loadTopology();else if(v==='sessions')loadSessions();else if(v==='mfa')loadMfa();else if(v==='logs')loadLogs();
  else{loadEvents();loadProfiles()}}
 for(const[n,id]of VIEWS)$('nav'+id).onclick=e=>{e.preventDefault();show(n)};
 for(const g of['Network','Identity'])$('grp'+g).onclick=()=>{const k=$('kids'+g),open=k.classList.toggle('hidden')===false;$('grp'+g).setAttribute('aria-expanded',open)};
@@ -813,9 +824,11 @@ function scheduleDevicePoll(force=false){
 // Device tabs a parser can fill (approved POC catalog). No SoT record:
 // a parser never fills intended state. Mirrors collector.rs DEVICE_TABS.
 const DEVICE_TABS=[
- ['Overview',[['platform','Platform (observed)'],['model','Model (observed)'],['serial','Serial (observed)'],['mgmt_ip','Mgmt IP (observed)'],['vlans','VLANs (observed)'],['status','Status (observed)']]],
- ['Neighbours',[['local_interface','Local interface'],['protocol','Protocol'],['remote_device','Remote device'],['remote_port','Remote port']]],
+ ['Overview',[['platform','Platform (observed)'],['model','Model (observed)'],['serial','Serial (observed)'],['mgmt_ip','Mgmt IP (observed)'],['vlans','VLANs (observed)'],['status','Status (observed)'],['base_mac','Base MAC (observed)'],['fqdn','FQDN (observed)']]],
+ ['Interfaces',[['interface','Interface'],['ip','IP'],['prefix_len','Prefix'],['mac','MAC'],['status','Status'],['vrf','VRF'],['description','Description']]],
+ ['Neighbours',[['local_interface','Local interface'],['protocol','Protocol'],['remote_device','Remote device'],['remote_port','Remote port'],['remote_ip','Remote IP'],['chassis_id','Chassis ID']]],
  ['ARP',[['ip','IP'],['mac','MAC'],['interface','Interface']]],
+ ['MAC',[['mac','MAC'],['vlan','VLAN'],['interface','Interface'],['type','Type']]],
  ['Routes',[['prefix','Prefix'],['protocol','Protocol'],['next_hop','Next hop'],['interface','Interface'],['admin_distance','Admin distance'],['metric','Metric'],['age','Age']]],
  ['Config',[['hostname','Hostname'],['vlan_id','VLAN ID'],['vlan_name','VLAN name'],['allowed_vlans','Allowed VLANs']]],
  ['Firewall',[['rule','Rule'],['name','Name'],['from_to','From → To'],['action','Action'],['state','State']]]];
@@ -824,23 +837,35 @@ function parserFields(template){const out=[];for(const line of String(template||
  const m=line.trim().match(/^Value\s+(?:\S+\s+)*?([A-Za-z_][A-Za-z0-9_]*)\s*\(/);
  if(m&&!out.includes(m[1]))out.push(m[1])}return out}
 function defaultDeviceTab(command){const c=String(command||'').toLowerCase();
- if(c.includes('arp'))return'ARP';if(c.includes('route'))return'Routes';
+ // Neighbours is CDP/LLDP only; BGP/OSPF/IS-IS are routing.
+ if(c.includes('bgp')||c.includes('ospf')||c.includes('isis')||c.includes('is-is'))return'Routes';
+ if(c.includes('mac address')||c.includes('mac-address')||c.includes('ethernet-switching'))return'MAC';
+ if(c.includes('arp')||c.includes('ip neigh'))return'ARP';if(c.includes('route'))return'Routes';
  if(c.includes('running-config')||c.includes('startup-config'))return'Config';
  if(c.includes('access-list')||c.includes('firewall')||c.includes('policy'))return'Firewall';
- if(c.includes('neighbor')||c.includes('neighbour')||c.includes('cdp')||c.includes('lldp'))return'Neighbours';
+ if(c.includes('cdp')||c.includes('lldp'))return'Neighbours';
+ if(c.includes('interface')||c.includes('ip -br')||c.includes('ip addr')||c.includes('ip link')||c==='show ports')return'Interfaces';
  return'Overview'}
-const FIELD_SUGGEST={Overview:{IP_ADDRESS:'mgmt_ip',STATUS:'status',STATE:'status',MODEL:'model',SERIAL:'serial',PLATFORM:'platform',VERSION:'platform',VLANS:'vlans'},
- Neighbours:{LOCAL_INTERFACE:'local_interface',INTERFACE:'local_interface',NEIGHBOR:'remote_device',SYSTEM_NAME:'remote_device',REMOTE_DEVICE:'remote_device',DEVICE_ID:'remote_device',NEIGHBOR_PORT:'remote_port',REMOTE_PORT:'remote_port',PORT_ID:'remote_port',PROTOCOL:'protocol'},
+const FIELD_SUGGEST={Overview:{IP_ADDRESS:'mgmt_ip',STATUS:'status',STATE:'status',MODEL:'model',SERIAL:'serial',PLATFORM:'platform',VERSION:'platform',VLANS:'vlans',BASE_MAC:'base_mac',CHASSIS_MAC:'base_mac',FQDN:'fqdn',SYS_NAME:'fqdn',HOSTNAME:'fqdn'},
+ Interfaces:{INTERFACE:'interface',NAME:'interface',IP_ADDRESS:'ip',IP:'ip',PREFIX_LEN:'prefix_len',PREFIX:'prefix_len',MAC_ADDRESS:'mac',MAC:'mac',HARDWARE_ADDR:'mac',STATUS:'status',STATE:'status',VRF:'vrf',DESCRIPTION:'description'},
+ MAC:{MAC_ADDRESS:'mac',MAC:'mac',VLAN:'vlan',INTERFACE:'interface',PORT:'interface',TYPE:'type'},
+ Neighbours:{LOCAL_INTERFACE:'local_interface',INTERFACE:'local_interface',NEIGHBOR:'remote_device',SYSTEM_NAME:'remote_device',REMOTE_DEVICE:'remote_device',DEVICE_ID:'remote_device',NEIGHBOR_PORT:'remote_port',REMOTE_PORT:'remote_port',PORT_ID:'remote_port',PROTOCOL:'protocol',REMOTE_IP:'remote_ip',MGMT_IP:'remote_ip',IP_ADDRESS:'remote_ip',CHASSIS_ID:'chassis_id',CHASSIS_MAC:'chassis_id'},
  ARP:{IP_ADDRESS:'ip',IP:'ip',MAC_ADDRESS:'mac',MAC:'mac',HARDWARE_ADDR:'mac',INTERFACE:'interface'},
  Routes:{PREFIX:'prefix',NETWORK:'prefix',PROTOCOL_CODE:'protocol',PROTOCOL:'protocol',NEXT_HOP:'next_hop',INTERFACE:'interface',ADMIN_DISTANCE:'admin_distance',METRIC:'metric',AGE:'age'},
  Config:{HOSTNAME:'hostname',VLAN_ID:'vlan_id',VLAN_NAME:'vlan_name',ALLOWED_VLANS:'allowed_vlans'},
  Firewall:{SEQ:'rule',RULE:'rule',ACL_NAME:'name',NAME:'name',SOURCE:'from_to',DESTINATION:'from_to',ACTION:'action',STATE:'state'}};
 function suggestFieldMap(parser,tab){const out={};for(const f of parserFields(parser?.template)){
  const col=(FIELD_SUGGEST[tab]||{})[f];out[f]=col?tab+'.'+col:''}return out}
-function normalizeTabValue(tab,key,v){v=String(v??'').trim();if(!v)return'';
- if(tab==='ARP'&&key==='mac'){const hex=v.replace(/[^0-9a-fA-F]/g,'');
-  if(v.length===14&&hex.length===12&&(v.match(/\./g)||[]).length===2)
-   return hex.match(/../g).join(':').toLowerCase()}
+function canonicalInterfaceUi(v){v=String(v||'').trim();const m=v.match(/^([A-Za-z-]+)(.*)$/);if(!m)return v;
+ const map={gi:'GigabitEthernet',gig:'GigabitEthernet',te:'TenGigabitEthernet',fa:'FastEthernet',po:'Port-channel',vl:'Vlan',lo:'Loopback',mgmt:'Management'};
+ const a=m[1].toLowerCase();if(map[a]&&/\d/.test(m[2]))return map[a]+m[2];
+ if(a==='eth'&&m[2].includes('/'))return'Ethernet'+m[2];return v}
+function normalizeTabValue(tab,key,v){v=String(v??'').trim();if(!v||v==='unassigned')return'';
+ if(key==='mac'||key==='base_mac'||key==='chassis_id'){const hex=v.replace(/[^0-9a-fA-F]/g,'');
+  if(hex.length===12&&/^[0-9a-fA-F.:-]+$/.test(v))return hex.match(/../g).join(':').toLowerCase()}
+ if((key==='ip'||key==='remote_ip')&&v.includes('/'))return v.slice(0,v.lastIndexOf('/'));
+ if(key==='interface'||key==='local_interface'||key==='remote_port')return canonicalInterfaceUi(v);
+ if(tab==='Interfaces'&&key==='prefix_len')return v.replace(/^\//,'');
  if(tab==='Routes'&&key==='protocol')return({'S*':'static',S:'static',C:'connected',L:'local',O:'ospf',B:'bgp',D:'eigrp',R:'rip',i:'isis'}[v]||v.toLowerCase());
  if(tab==='Firewall'&&key==='action'&&v==='permit')return'accept';
  if(tab==='Overview'&&key==='mgmt_ip'&&v.includes('/'))return v.slice(0,v.lastIndexOf('/'));
@@ -850,7 +875,7 @@ function transformRecords(records,tab,fieldMap,command){const catalog=tabCols(ta
  const linked=Object.values(fieldMap||{}).filter(Boolean);
  let cols=catalog.filter(([k])=>linked.includes(tab+'.'+k)).map(([k,l])=>[k,l]);
  const cmd=String(command||'').toLowerCase();
- const autoProtoVal=cmd.includes('cdp')?'CDP':cmd.includes('lldp')?'LLDP':cmd.includes('bgp')?'BGP':cmd.includes('ospf')?'OSPF':(cmd.includes('isis')||cmd.includes('is-is'))?'IS-IS':'';
+ const autoProtoVal=cmd.includes('cdp')?'CDP':cmd.includes('lldp')?'LLDP':''; // CDP/LLDP only
  const autoProto=tab==='Neighbours'&&!cols.some(([k])=>k==='protocol')&&!!autoProtoVal;
  if(autoProto)cols.push(['protocol','Protocol (auto: '+autoProtoVal+')']);
  const autoState=tab==='Firewall'&&!cols.some(([k])=>k==='state');
@@ -908,7 +933,7 @@ function renderDevices(){const open=importedDevices.find(d=>d.ip===openDevice);
  const done=importedDevices.filter(x=>x.collection_status==='done').length;
  const tabsFilled=importedDevices.reduce((n,x)=>n+filledTabCount(x),0);
  $('devList').innerHTML=`<h1 class="soth1">Devices</h1>
- <p class="sub">What the collector <b>observed</b> on each device. Click a device to open Overview / Neighbours / ARP / Routes / Config / Firewall — each tab is filled by a Device Group command → TextFSM parser → field linking. No tab is filled by hand.</p>
+ <p class="sub">What the collector <b>observed</b> on each device. Click a device to open Overview / Interfaces / Neighbours / ARP / MAC / Routes / Config / Firewall / Identifiers — each tab is filled by a Device Group command → TextFSM parser → field linking. No tab is filled by hand.</p>
  <div class="summary">
   <div><b>${importedDevices.length}</b><span>devices</span></div>
   <div><b>${identified}</b><span>identified</span></div>
@@ -940,8 +965,10 @@ function sourceChain(tabData){const srcs=tabData?.sources||[];if(!srcs.length)re
 function tabTable(tab,tabData){const cols=tabData?.columns||[],rows=tabData?.rows||[];
  if(tabData?.raw_hidden)return '<div class="frame sotframe"><div class="empty"><b>Rows hidden for your role</b>Parsed device data needs the raw-output permission. Columns and source chain are still shown.</div>'+sourceChain(tabData)+'</div>';
  if(!rows.length)return `<div class="frame sotframe"><div class="empty"><b>No ${esc(tab)} data collected yet</b>Map a command → parser → ${esc(tab)} in <b>Device Groups → Edit</b>, link the parser fields to ${esc(tab)} columns, save, then recollect this device.</div>${sourceChain(tabData)}</div>`;
+ const cs=tabData?.column_sources||{};
+ const csLine=Object.keys(cs).length?'<p class="sotnote"><b>Column sources:</b> '+Object.entries(cs).map(([k,c])=>esc(k)+' ← <code>'+esc(c)+'</code>').join(' · ')+'</p>':'';
  return `<div class="tablewrap"><table class="sottable"><thead><tr>${cols.map(c=>'<th>'+esc(c[1])+'</th>').join('')}</tr></thead>
- <tbody>${rows.map(r=>'<tr>'+cols.map((c,i)=>'<td data-l="'+esc(c[1])+'">'+esc(r[i]??'—')+'</td>').join('')+'</tr>').join('')}</tbody></table></div>${sourceChain(tabData)}`}
+ <tbody>${rows.map(r=>'<tr>'+cols.map((c,i)=>'<td data-l="'+esc(c[1])+'">'+(c[0]==='resolved_device'&&r[i]&&r[i]!=='—'?'<button type="button" class="linkbtn" data-devview="'+esc(r[i])+'">'+esc(r[i])+'</button>':esc(r[i]??'—'))+'</td>').join('')+'</tr>').join('')}</tbody></table></div>${csLine}${sourceChain(tabData)}`}
 let openDetails=new Set();
 function captureOpenDetails(){
  try{document.querySelectorAll('#devDetail details[data-cmd]').forEach(el=>{
@@ -969,7 +996,7 @@ function overviewKv(x,tabData){const id=x.identity||{};
 function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
  if(!x){$('devDetail').innerHTML='';return}
  const id=x.identity||{},stuck=x.collection_status==='stuck';
- if(!DEVICE_TABS.some(([t])=>t===openDeviceTab))openDeviceTab='Overview';
+ if(openDeviceTab!=='Identifiers'&&!DEVICE_TABS.some(([t])=>t===openDeviceTab))openDeviceTab='Overview';
  const tabData=(x.device_tabs||{})[openDeviceTab];
  let body='';
  if(openDeviceTab==='Overview'){
@@ -1001,6 +1028,9 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
   body=tabTable('Config',tabData)+cfgSnaps.map(sn=>`<div class="frame sotframe"><h2><code>${esc(sn.command)}</code> <small class="hint">backup snapshot</small></h2>
    <p class="sotnote">Collected ${esc(sn.collected_at?new Date(sn.collected_at*1000).toLocaleString():'—')} · ${esc(sn.size_bytes??'—')} bytes · sha256 <span class="mono">${esc((sn.sha256||'').slice(0,16))}…</span>${sn.redacted?' · secrets redacted before storage':''}</p>
    <pre class="cfg">${esc(sn.raw||(sn.raw_hidden?'raw hidden for your role':sn.error||''))}</pre></div>`).join('');
+ }else if(openDeviceTab==='Identifiers'){
+  body='<div id="identBody"><p class="muted">Loading identifiers…</p></div>';
+  loadIdentifiers(x.ip);
  }else{
   body=tabTable(openDeviceTab,tabData);
  }
@@ -1014,7 +1044,7 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
  $('devDetail').innerHTML=`<button type="button" class="linkbtn" data-devback="1">← Devices</button>
  <h1 class="soth1">${esc(x.hostname||x.ip)}</h1>
  <p class="sub">${esc(id.vendor||'Unknown vendor')} · ${esc(id.os||'unknown OS')} ${esc(id.version||'')} · ${esc(id.hardware||'hardware unknown')} · <span class="mono">${esc(x.ip)}</span> · group ${esc(x.group_name||'—')} · ${collectionPill(x)}</p>
- <div class="tabs" role="tablist">${DEVICE_TABS.map(([t])=>`<button type="button" role="tab" data-devtab="${t}" aria-selected="${t===openDeviceTab}">${t}${(x.device_tabs?.[t]?.rows||[]).length?' ('+x.device_tabs[t].rows.length+')':''}</button>`).join('')}</div>
+ <div class="tabs" role="tablist">${[...DEVICE_TABS.map(([t])=>t),'Identifiers'].map(t=>`<button type="button" role="tab" data-devtab="${t}" aria-selected="${t===openDeviceTab}">${t}${(x.device_tabs?.[t]?.rows||[]).length?' ('+x.device_tabs[t].rows.length+')':''}</button>`).join('')}</div>
  ${staleBanner}${errorBanner}
  <div class="${x.data_stale?'stale-data':''}">${body}</div>
  <div class="row">${hasPerm('collector.run')?'<button type="button" class="btn" data-collect="'+esc(x.ip)+'">Re-run collection</button>':''}${hasPerm('device.remove')?'<button type="button" class="btn" data-del="'+esc(x.ip)+'">Remove</button>':''}</div>`;
@@ -1022,6 +1052,44 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
  try{document.querySelectorAll('#devDetail details[data-cmd]').forEach(el=>{
   el.ontoggle=()=>{el.open?openDetails.add(el.dataset.cmd):openDetails.delete(el.dataset.cmd)}})}catch(e){}
  const fix=$('devFixRx');if(fix)fix.onclick=()=>show('unidentified')}
+
+let identCache={};
+async function loadIdentifiers(ip){try{
+ const r=await fetch('/api/identifiers?device='+encodeURIComponent(ip),{cache:'no-store'});
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(d.error||('identifiers HTTP '+r.status));
+ const el=$('identBody');if(!el)return;
+ if(d.counts_only){el.innerHTML='<div class="frame sotframe"><div class="empty"><b>'+esc(d.count)+' identifier(s)</b>Rows are parsed device data and need the raw-output permission; your role sees counts only.</div></div>';return}
+ const rows=d.identifiers||[];
+ const badge=r=>[r.class,r.scope?'vrf '+r.scope:'',r.stale?'stale':'',r.conflict?'conflict':'',r.ambiguous?'ambiguous':'',r.identity?'':'not used for matching']
+   .filter(Boolean).map(x=>'<span class="pill '+(x==='conflict'||x==='ambiguous'?'bad':x==='not used for matching'||x==='stale'?'warn':'')+'">'+esc(x)+'</span>').join(' ');
+ const section=(title,kind)=>{const rs=rows.filter(r=>r.kind===kind);
+  return '<h3>'+esc(title)+' ('+rs.length+')</h3>'+(rs.length?
+   '<div class="tablewrap"><table class="sottable"><thead><tr><th>Value</th><th>Interface</th><th>Source</th><th></th></tr></thead><tbody>'
+   +rs.map(r=>'<tr><td class="mono">'+esc(r.value)+'</td><td>'+esc(r.interface||'—')+'</td><td>'+esc(r.source)+'</td><td>'+badge(r)+'</td></tr>').join('')
+   +'</tbody></table></div>':'<p class="muted">None collected yet.</p>')};
+ el.innerHTML='<p class="sotnote">Every IP, MAC and name this device owns, normalized. Neighbour records are resolved against this index; virtual IPs/MACs, 127.x, link-local and container bridges are stored but <b>not used for matching</b>.</p>'
+  +section('IP addresses','ip')+section('MAC addresses','mac')+section('Names and aliases','name');
+}catch(e){const el=$('identBody');if(el)el.innerHTML='<p class="banner">Identifiers load failed: '+esc(e.message)+'</p>'}}
+let topoData=null;
+async function loadTopology(){try{
+ const r=await fetch('/api/topology',{cache:'no-store'});const d=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(d.error||('topology HTTP '+r.status));
+ topoData=d;renderTopology();
+}catch(e){$('topoMsg').className='status bad';$('topoMsg').textContent='Topology load failed: '+e.message}}
+function renderTopology(){const d=topoData;if(!d)return;
+ if(d.counts_only){$('topoBody').innerHTML='<div class="frame sotframe"><div class="empty"><b>'+esc(d.nodes)+' node(s) · '+esc(d.edges)+' link(s) · '+esc(d.unmanaged)+' unmanaged</b>Rows need the raw-output permission; your role sees counts only.</div></div>';return}
+ const q=($('topoDevice').value||'').toLowerCase(),conf=$('topoConf').value,onlyC=$('topoConfirmed').checked;
+ const edges=(d.edges||[]).filter(e=>(!q||JSON.stringify(e).toLowerCase().includes(q))
+   &&(!conf||e.confidence===conf)&&(!onlyC||e.confirmed));
+ $('topoBody').innerHTML='<h2>Links ('+edges.length+' of '+(d.edges||[]).length+')</h2>'
+  +(edges.length?'<div class="tablewrap"><table class="sottable"><thead><tr><th>A</th><th>B</th><th>Protocol</th><th>Kind</th><th>Confidence</th><th>Confirmed</th><th>Evidence</th></tr></thead><tbody>'
+   +edges.map(e=>'<tr><td class="mono">'+esc(e.a_device)+'<br><span class="muted">'+esc(e.a_port||'—')+'</span></td><td class="mono">'+esc(e.b_device)+'<br><span class="muted">'+esc(e.b_port||'—')+'</span></td><td>'+esc(e.protocol)+'</td><td>'+esc(e.kind)+'</td><td><span class="pill '+(e.confidence==='high'?'ok':e.confidence==='medium'?'warn':'')+'">'+esc(e.confidence)+'</span></td><td>'+(e.confirmed?'✓ both ends':'one end')+'</td><td>'+esc(e.evidence||'')+'</td></tr>').join('')
+   +'</tbody></table></div>':'<p class="muted">No links yet — collect devices with CDP/LLDP, ARP, MAC-table or route commands mapped in Device Groups.</p>')
+  +'<h2>Unmanaged neighbours ('+(d.unmanaged||[]).length+')</h2>'
+  +((d.unmanaged||[]).length?'<div class="tablewrap"><table class="sottable"><thead><tr><th>Seen by</th><th>Local interface</th><th>Protocol</th><th>Remote device</th><th>Remote port</th><th>Why unresolved</th></tr></thead><tbody>'
+   +d.unmanaged.map(u=>'<tr><td class="mono">'+esc(u.seen_by)+'</td><td>'+esc(u.local_interface||'—')+'</td><td>'+esc(u.protocol||'')+'</td><td>'+esc(u.remote_device||'—')+(u.remote_ip?'<br><span class="muted mono">'+esc(u.remote_ip)+'</span>':'')+(u.chassis_id?'<br><span class="muted mono">'+esc(u.chassis_id)+'</span>':'')+'</td><td>'+esc(u.remote_port||'—')+'</td><td>'+esc(u.confidence||'')+' — '+esc(u.evidence||'')+'<br><span class="muted">Add it in Discovery to resolve this link.</span></td></tr>').join('')
+   +'</tbody></table></div>':'<p class="muted">None — every neighbour resolved to a known device.</p>')}
 async function collectDevice(ip){try{devError('');await api('/api/devices/'+ip+'/collect',{});
  scheduleDevicePoll(true);await loadDevices()}
  catch(err){devError('Re-run failed: '+err.message)}}
@@ -1029,7 +1097,8 @@ $('devList').onclick=async e=>{const c=e.target.closest('[data-collect]'),v=e.ta
  if(c){await collectDevice(c.dataset.collect);return}
  if(v){openDevice=v.dataset.devview;openDeviceTab='Overview';lastDevicesJson='';renderDevices()}};
 $('devDetail').onclick=async e=>{const back=e.target.closest('[data-devback]'),tab=e.target.closest('[data-devtab]'),
- c=e.target.closest('[data-collect]'),b=e.target.closest('[data-del]');
+ c=e.target.closest('[data-collect]'),b=e.target.closest('[data-del]'),v=e.target.closest('[data-devview]');
+ if(v){openDevice=v.dataset.devview;openDeviceTab='Overview';lastDevicesJson='';renderDevices();return}
  if(back){openDevice=null;lastDevicesJson='';renderDevices();return}
  if(tab){openDeviceTab=tab.dataset.devtab;renderDeviceDetail();return}
  if(c){await collectDevice(c.dataset.collect);return}
@@ -1175,7 +1244,7 @@ $('logsRefresh').onclick=loadLogs;
 $('logsDownload').onclick=async()=>{try{await api('/api/logs/exported',{count:lastLogs.length,category:logCat||'all'})}catch(e){}const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lastLogs,null,2)],{type:'application/json'}));a.download='molecule-logs.json';a.click()};
 // ---- Collector UI ----
 // Exact Molecule SSH Collector POC fields/colors/layout, wired to real APIs.
-let collector={identify:[],groups:[],parsers:[],unidentified:[],username:''},selectedGroups=new Set(),selectedDeleteGroups=new Set(),selectedDeleteParsers=new Set(),editingGroup=null,editingGroupParserSig='',collectorLoadSeq=0;
+let collector={identify:[],groups:[],parsers:[],unidentified:[],username:'',suggested_commands:{}},selectedGroups=new Set(),selectedDeleteGroups=new Set(),selectedDeleteParsers=new Set(),editingGroup=null,editingGroupParserSig='',collectorLoadSeq=0;
 $('uiVersion').textContent='UI '+UI_VERSION;$('uiReload').onclick=()=>location.reload();
 let groupTab='groups',editingIdentify=null,identifyDraft=null,groupMsgText='',parserViewId=null,parserPreview={records:[],errors:[]},parserTestSeq=0,importedDevices=[],openDevice=null;
 const asArr=x=>Array.isArray(x)?x:[],asObj=x=>x&&typeof x==='object'&&!Array.isArray(x)?x:{},asStr=x=>x==null?'':String(x);
@@ -1183,7 +1252,7 @@ const OS_TAGS=[['junos','Junos'],['ios-xe','IOS-XE'],['nx-os','NX-OS'],['eos','A
 const osName=t=>(OS_TAGS.find(x=>x[0]===t)||[])[1]||t||'';
 const vendorForTag=t=>({'ios-xe':'Cisco','nx-os':'Cisco',junos:'Juniper',eos:'Arista',vrp:'Huawei',fortios:'Fortinet','pan-os':'Palo Alto','sr-os':'Nokia','sr-linux':'Nokia',exos:'Extreme',voss:'Extreme',linux:'Linux'}[t]||'');
 const RXF=[['vendor','Vendor'],['os','OS'],['version','Version'],['hardware','Hardware']];
-function normalizeCollector(d){d=asObj(d);const out={identify:[],groups:[],parsers:[],unidentified:[],username:asStr(d.username),raw_visible:!!d.raw_visible};
+function normalizeCollector(d){d=asObj(d);const out={identify:[],groups:[],parsers:[],unidentified:[],username:asStr(d.username),raw_visible:!!d.raw_visible,suggested_commands:asObj(d.suggested_commands)};
  out.identify=asArr(d.identify).map((r,i)=>{r=asObj(r);const rx=asObj(r.regex);return{id:asStr(r.id)||'rule-'+(i+1),name:asStr(r.name)||'Unnamed rule',commands:asArr(r.commands).map(asStr).filter(Boolean),match_words:asArr(r.match_words).map(asStr).filter(Boolean),os_tag:asStr(r.os_tag),enabled:r.enabled!==false,regex:{vendor:asStr(rx.vendor),os:asStr(rx.os),version:asStr(rx.version),hardware:asStr(rx.hardware)}}});
  out.groups=asArr(d.groups).map((g,i)=>{g=asObj(g);return{id:asStr(g.id)||'grp-legacy-'+(i+1),name:asStr(g.name)||'Unnamed group',vendor:asStr(g.vendor),os_tag:asStr(g.os_tag),enabled:g.enabled!==false,priority:Number.isFinite(+g.priority)?+g.priority:100,model:asStr(g.model)||'*',min_version:asStr(g.min_version),max_version:asStr(g.max_version),version_regex:asStr(g.version_regex),hardware_regex:asStr(g.hardware_regex),sensitive_commands_acknowledged:!!g.sensitive_commands_acknowledged,commands:asArr(g.commands).map(m=>{m=asObj(m);const fm={};for(const[k,v]of Object.entries(asObj(m.field_map)))fm[k]=asStr(v);return{command:asStr(m.command),parser_id:asStr(m.parser_id),device_tab:asStr(m.device_tab),field_map:fm,linking_saved:!!m.linking_saved}}).filter(m=>m.command)}});
  out.parsers=asArr(d.parsers).map((x,i)=>{x=asObj(x);return{...x,id:asStr(x.id)||'parser-legacy-'+(i+1),name:asStr(x.name)||'Unnamed parser',vendor:asStr(x.vendor),command:asStr(x.command),custom_tag:asStr(x.custom_tag),username:asStr(x.username),version:+x.version||1,template:asStr(x.template),raw:asStr(x.raw),group_ids:asArr(x.group_ids).map(asStr).filter(Boolean),records:asArr(x.records)}});
@@ -1387,6 +1456,30 @@ function overviewCoverage(){
   +(unlinked.length?' · <span class="muted">still unlinked: '+esc(unlinked.join(', '))+'</span>':' · all six keys linked')
   +'</p>'
   +(warnings.length?'<p class="note">'+warnings.map(esc).join('<br>')+'</p>':'')}
+
+function interfacesCoverage(){
+ const linked={};
+ for(const m of editingGroup.commands){
+  if(m.device_tab!=='Interfaces')continue;
+  for(const t of Object.values(m.field_map||{})){
+   if(t&&t.startsWith('Interfaces.'))linked[t.slice(11)]=m.command}}
+ const cols=tabCols('Interfaces').map(([k])=>k);
+ const unlinked=cols.filter(k=>!linked[k]);
+ return '<p class="sotnote"><b>Interfaces coverage:</b> '
+  +(Object.keys(linked).length?Object.entries(linked)
+     .map(([k,c])=>esc(k)+' ← <code>'+esc(c)+'</code>').join(' · '):'nothing linked yet')
+  +(unlinked.length?' · <span class="muted">still unlinked: '+esc(unlinked.join(', '))+'</span>':' · all seven columns linked')
+  +'</p>'}
+function suggestedCommands(g){
+ const tag=editingGroup.os_tag||g.os_tag;
+ const sug=(collector.suggested_commands||{})[tag]||[];
+ const have=new Set(editingGroup.commands.map(m=>m.command));
+ const missing=sug.filter(x=>!have.has(x.command));
+ if(!missing.length)return'';
+ return '<p class="sotnote"><b>Suggested identity commands</b> for '+esc(tag)
+  +' (built-in parsers, existing groups are never changed automatically): '
+  +missing.map(x=>'<button type="button" class="btn" data-suggest="'+esc(x.command)+'" data-suggest-parser="'+esc(x.parser_id)+'" data-suggest-tab="'+esc(x.device_tab)+'">+ '+esc(x.command)+' → '+esc(x.device_tab)+'</button>').join(' ')
+  +'</p>'}
 function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidden=collector.parsers.length-avail.length;
  const usedBy={};editingGroup.commands.forEach((m,i)=>{if(m.parser_id)usedBy[m.parser_id]=i});
  const rows=editingGroup.commands.map((m,i)=>{ensureLink(m);const sel=m.parser_id?parserById(m.parser_id):null;
@@ -1405,13 +1498,13 @@ function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidd
  return `<h3>Command → Parser → Device tab (one-to-one)</h3>
  <p class="muted">Type each command <b>once, here</b> — there is no separate commands box and no separate mapping panel, so nothing is typed twice and no space is wasted. Example: <code>show lldp neighbors</code> → pick its saved parser → it <b>fills the Neighbours tab</b> on the device page, each parser field linked to a tab column below. <b>Only parsers saved to ${isNew?'this group':('“'+esc(g.name)+'”')} are visible in the dropdown</b> (${avail.length} parser(s)); ${hidden} parser(s) saved to other group(s) do not appear here. A parser already mapped to one command is disabled in the other dropdowns. <b>SoT record cannot be picked</b> — a parser never fills intended state. No parser = raw output saved, not parsed, no tab filled.</p>
  ${avail.length?'':`<p class="note">${isNew?'Save this group first, then create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving. After that, come back here and the parser appears in this dropdown automatically.':'No parser is saved to “'+esc(g.name)+'” yet, so the dropdown has nothing to pick. First create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving — then come back here and it appears in this dropdown automatically.'} <button type="button" class="btn" id="goTextfsm">Go to TextFSM Parsers</button></p>`}
- ${overviewCoverage()}
+ ${overviewCoverage()}${interfacesCoverage()}${suggestedCommands(g)}
  ${rows||'<p class="muted">No command yet — add one below.</p>'}
  <div class="row"><button type="button" class="btn" id="gAddCmd">+ Add command</button></div>`}
 function validateLinking(){for(const m of editingGroup.commands){if(!m.parser_id||!m.command)continue;
  const parser=parserById(m.parser_id);
  if(!DEVICE_TABS.some(([t])=>t===m.device_tab))
-  return 'Parser '+(parser?.name||m.parser_id)+' is mapped to "'+m.command+'" but no device tab is linked — pick which tab it fills (Overview / Neighbours / ARP / Routes / Config / Firewall), or set No parser. SoT record cannot be picked: a parser never fills it.';
+  return 'Parser '+(parser?.name||m.parser_id)+' is mapped to "'+m.command+'" but no device tab is linked — pick which tab it fills (Overview / Interfaces / Neighbours / ARP / MAC / Routes / Config / Firewall), or set No parser. SoT record cannot be picked: a parser never fills it.';
  const targets=Object.values(m.field_map||{}).filter(Boolean);
  if(!targets.length)return 'All parser fields for "'+m.command+'" are set to don\'t store — link at least one field to a '+m.device_tab+' column, otherwise nothing lands on the device page.';
  const seen=new Set();for(const t of targets){
@@ -1447,7 +1540,13 @@ function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m
  <button type="button" class="btn" id="gCancel">Cancel</button>
  ${isNew?'':'<button type="button" class="btn" id="gDelete">Delete group</button>'}</div></form>`;
  $('gSave').disabled=false;$('gAddCmd').onclick=()=>{syncGroupEdit(true);editingGroup.commands.push({command:'',parser_id:'',device_tab:'',field_map:{}});editGroup(editingGroup)};
- $('groupEdit').onclick=e=>{const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit(true);editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
+ $('groupEdit').onclick=e=>{const sg=e.target.closest('[data-suggest]');
+  if(sg){syncGroupEdit(true);const parser=parserById(sg.dataset.suggestParser);
+   if(parser&&!parser.group_ids.includes(editingGroup.id))parser.group_ids.push(editingGroup.id);
+   editingGroup.commands.push({command:sg.dataset.suggest,parser_id:sg.dataset.suggestParser,
+     device_tab:sg.dataset.suggestTab,field_map:parser?suggestFieldMap(parser,sg.dataset.suggestTab):{},linking_saved:true});
+   editGroup(editingGroup);return}
+  const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit(true);editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
  $('groupEdit').onchange=e=>{const ps=e.target.closest('[data-gparser]'),tb=e.target.closest('[data-gtab]'),fd=e.target.closest('[data-gfield]');
   if(!ps&&!tb&&!fd)return;
   if(ps&&editingGroup.commands[+ps.dataset.gparser])editingGroup.commands[+ps.dataset.gparser].parser_id=ps.value;
@@ -1597,12 +1696,12 @@ function renderParsers(){$('parserSave').disabled=false;$('parserCount').textCon
  $('savedParsersTitle').textContent=`Saved TextFSM parsers (${collector.parsers.length})`;
  if(!collector.parsers.length){$('parserList').innerHTML='<p class="muted">No parser saved yet.</p>';$('parserDetail').innerHTML='';renderBulkControls();return}
  $('parserList').innerHTML=`<div class="scroll"><table><tr><th style="width:38px">Select</th><th>Saved parser</th><th>Vendor / command</th><th>Version</th><th class="hideS">Custom tag</th><th class="hideS">Created by</th><th>Device Group(s)</th><th></th></tr>
- ${collector.parsers.map(p=>{const mapped=mappedIn(p.id);return `<tr><td><input class="bulkcheck" type="checkbox" data-pselect="${p.id}" ${selectedDeleteParsers.has(p.id)?'checked':''} aria-label="Select parser ${esc(p.name)} for deletion"></td><td class="mono"><b>${esc(p.name)}</b><br><span class="muted">${(p.records||[]).length} record(s) in live test</span></td>
+ ${collector.parsers.map(p=>{const mapped=mappedIn(p.id);return `<tr><td>${p.builtin?'':'<input class="bulkcheck" type="checkbox" data-pselect="'+p.id+'" '+(selectedDeleteParsers.has(p.id)?'checked':'')+' aria-label="Select parser '+esc(p.name)+' for deletion">'}</td><td class="mono"><b>${esc(p.name)}</b>${p.builtin?' <span class="pill ok">built-in</span>':''}<br><span class="muted">${(p.records||[]).length} record(s) in live test</span></td>
  <td>${esc(p.vendor)}<br><code>${esc(p.command)}</code></td>
  <td><span class="pill ok">v${p.version}</span><br><span class="muted">system</span></td>
  <td class="hideS mono">${esc(p.custom_tag)}</td><td class="hideS mono">${esc(p.username)}</td>
  <td>${p.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join('<br>')||'—'}<br>${mapped.length?'<span class="pill ok">mapped 1 : 1</span><br><span class="muted mono">'+mapped.map(esc).join('<br>')+'</span>':'<span class="pill warn">not mapped yet</span><br><span class="muted">Click Edit on that group in Device Groups — mapping is inside Edit (it appears only in that group\'s dropdown)</span>'}</td>
- <td><button type="button" class="btn" data-pview="${p.id}">${parserViewId===p.id?'Hide':'View'}</button> <button type="button" class="btn" data-pload="${p.id}">Load as new version</button> <button type="button" class="btn" data-pcopy="${p.id}">Copy name</button> <button type="button" class="btn" data-pdel="${p.id}">Delete</button></td></tr>`}).join('')}
+ <td><button type="button" class="btn" data-pview="${p.id}">${parserViewId===p.id?'Hide':'View'}</button> <button type="button" class="btn" data-pload="${p.id}">Load as new version</button> <button type="button" class="btn" data-pcopy="${p.id}">Copy name</button>${p.builtin?'':' <button type="button" class="btn" data-pdel="'+p.id+'">Delete</button>'}</td></tr>`}).join('')}
  </table></div>`;
  renderBulkControls();
  const vp=collector.parsers.find(p=>p.id===parserViewId);
@@ -1616,7 +1715,7 @@ function renderParsers(){$('parserSave').disabled=false;$('parserCount').textCon
 $('parserList').onchange=e=>{const sel=e.target.closest('[data-pselect]');if(!sel)return;
  sel.checked?selectedDeleteParsers.add(sel.dataset.pselect):selectedDeleteParsers.delete(sel.dataset.pselect);
  renderBulkControls()};
-$('parserSelectAll').onchange=e=>{selectedDeleteParsers=e.target.checked?new Set(collector.parsers.map(p=>p.id)):new Set();
+$('parserSelectAll').onchange=e=>{selectedDeleteParsers=e.target.checked?new Set(collector.parsers.filter(p=>!p.builtin).map(p=>p.id)):new Set();
  renderParsers()};
 $('parserDeleteSelected').onclick=async()=>{const parsers=collector.parsers.filter(p=>selectedDeleteParsers.has(p.id));
  if(!parsers.length)return;
@@ -1648,6 +1747,12 @@ $('parserList').onclick=async e=>{const v=e.target.closest('[data-pview]'),load=
    selectedDeleteParsers.delete(d.dataset.pdel);
    if(parserViewId===d.dataset.pdel)parserViewId=null;
    renderParsers();await loadCollector()}catch(err){$('parserMsg').textContent=err.message}}};
+
+for(const id of['topoDevice','topoConf','topoConfirmed']){const el=$(id);if(el)el.oninput=renderTopology}
+{const b=$('topoRebuild');if(b)b.onclick=async()=>{try{b.disabled=true;
+ const d=await api('/api/topology/rebuild',{});topoData=d;renderTopology();
+ $('topoMsg').className='status ok';$('topoMsg').textContent='✓ resolution rebuilt from stored tabs (no SSH)'}
+ catch(e){$('topoMsg').className='status bad';$('topoMsg').textContent=e.message}finally{b.disabled=false}}}
 boot();
 </script>
 </body>

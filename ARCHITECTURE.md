@@ -21,7 +21,7 @@ flowchart LR
   Discovery -->|"Direct: ICMP / SSH / SNMP v2c+v3"| Devices["Devices<br/>Router / Switch / Server"]
   Discovery -->|"Jump host SSH (scan + nested collect)"| Jump["Jump host"] --> Devices
   Frontend --> IAM["IAM :8083 login/MFA/roles"]
-  Frontend --> Store[("Postgres devices+events+users+sessions<br/>+ collector_state")]
+  Frontend --> Store[("Postgres devices+events+users+sessions<br/>+ collector_state + device_identifiers")]
   IAM --> Store
   Vault --> VaultStore[("vault PVC<br/>vault.json, encrypted")]
   Store -->|"GET /api/events?after_seq="| Studio["Automation Studio (later)"]
@@ -35,7 +35,7 @@ flowchart LR
 | discovery | 8081 | hostNetwork / `network_mode: host` | ICMP + SSH + SNMP v2c/v3 probing and SSH command collection (`/internal/collect`), Direct or jump host | none, stateless |
 | vault | 8082, ClusterIP only | normal | encrypted credential profiles, seal/unseal, 60s leases to Discovery | PVC `vault-data` (`vault.json`) |
 | iam | 8083, ClusterIP only | normal | login, TOTP MFA, lockout, sessions, 8 roles | Postgres |
-| postgres | 5432, ClusterIP only | normal | devices, events, users, sessions, collector_state | PVC `postgres-data` |
+| postgres | 5432, ClusterIP only | normal | devices, events, users, sessions, collector_state, device_identifiers | PVC `postgres-data` |
 
 Discovery must run on a node labelled `molecule/discovery=true`
 (label first in prod, or the pod stays Pending). hostNetwork means
@@ -143,7 +143,8 @@ Parsers appears in its dropdown without clicking Edit again
   `column_sources` names the supplying command per key; the UI shows
   a key/value record with per-key source and unfilled-key hint) with
   POC normalization (ARP MAC colon form, route protocol codes,
-  permit→accept, CDP/LLDP/BGP/OSPF/IS-IS neighbour protocol and
+  permit→accept, CDP/LLDP-only neighbour protocol (BGP/OSPF/IS-IS
+  default to Routes) and
   Firewall state auto-columns); `collection.completed` lists filled
   tabs. Outputs pair to commands by name, not position (missing
   output = failed snapshot + `partial`); `/internal/collect` returns
@@ -159,7 +160,8 @@ Parsers appears in its dropdown without clicking Edit again
   + `last_good_collected_at` (banner + greyed tables in UI), cleared
   on next success. **Devices UI is the exact ForgeSoT-POC replica with real
   observed data**: summary boxes, click device → Overview /
-  Neighbours / ARP / Routes / Config / Firewall tabs, no intended/
+  Interfaces / Neighbours / ARP / MAC / Routes / Config / Firewall /
+  Identifiers tabs + Topology links page, no intended/
   SoT/Drift/History. Stuck devices never count as identified
   (`identity_status` + not stuck); list shows missing-field chips,
   no-group label + first rejection, `identify_error` under the pill;
@@ -240,3 +242,40 @@ and packet capture are still owed, switch3 SSH reachability is
 unresolved, ntc-templates files copied verbatim are unverified
 beyond sample fixtures, and production has not received the
 collector slice yet.
+
+## Identifier index and topology
+
+- `src/builtin.rs`: built-in TextFSM parsers (`builtin: true`,
+  read-only, copyable) + default Device Groups for every Identify
+  vendor (IOS-XE, NX-OS, Junos, EOS, VRP, FortiOS, PAN-OS, SR OS,
+  SR Linux, EXOS, VOSS, Linux). Fresh installs fill Interfaces / ARP /
+  MAC / Neighbours / Routes with no manual mapping; existing saved
+  groups are unchanged and the editor offers the commands as
+  suggestions. Templates are fixture-tested against stored sample
+  output only — not real-device verified.
+- `src/identifiers.rs` (pure): MAC/IP/interface/hostname
+  normalization, virtual-MAC and excluded-IP rules, IP classification,
+  identifier extraction from Interfaces/ARP/Overview/Config tabs,
+  conflict annotation, CDP/LLDP resolver (IP/chassis-MAC high,
+  hostname medium, ARP corroboration, ambiguous on disagreement), and
+  topology building. Neighbours is CDP/LLDP only; ARP + MAC-table +
+  route evidence infers direct links (`inferred-*`, medium/low) when
+  CDP/LLDP is disabled.
+- Storage: Postgres `device_identifiers(device_ip, kind, value, scope,
+  interface, source, identity, class, collected_at, raw, stale,
+  conflict, ambiguous)` with `(kind,value)` and `device_ip` indexes;
+  `identifiers.json` file fallback. Rebuilt atomically per device
+  after a successful collection under `IDENT_LOCK`; failed/partial
+  keeps previous rows stale; device removal deletes rows and
+  re-resolves neighbours. Derived Neighbours columns
+  (Resolved device/port/Match) are recomputed locally, no SSH.
+- API: `GET /api/identifiers?device=`,
+  `GET /api/identifiers/lookup?ip=|mac=|name=`, `GET /api/topology`
+  (`{nodes,edges,unmanaged}`), `POST /api/topology/rebuild`
+  (`collector.run`). Rows gated by `collector.raw.view`; Viewer/L1
+  counts only. Events `identifiers.updated` / `identifiers.conflict`
+  / `topology.rebuilt`, counts only, no secrets.
+- IPv6 addresses are validated/stored and excluded rules cover
+  ::1/fe80::/multicast; neighbour resolution works for v6 IPs, but
+  builtin templates mostly capture IPv4 (v6 interface rows are a
+  follow-up, not claimed).

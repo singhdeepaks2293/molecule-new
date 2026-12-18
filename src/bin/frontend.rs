@@ -28,6 +28,7 @@ fn role() -> String { ROLE.with(|a| a.borrow().clone()) }
 static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 static COLLECTOR_LOCK: Mutex<()> = Mutex::new(());
 static EVENT_LOCK: Mutex<()> = Mutex::new(());
+static IDENT_LOCK: Mutex<()> = Mutex::new(());
 /// B1: at most 4 collections run at once, however many devices a group
 /// save/delete requeues. Queue holds (ip, actor); in_system is every ip
 /// queued or running (one in-flight collection per device); rerun maps
@@ -329,6 +330,7 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
         ("POST", p) if p.starts_with("/api/collector/") => Some("collector.write"),
         ("DELETE", p) if p.starts_with("/api/collector/") => Some("collector.write"),
         ("POST", p) if p.starts_with("/api/devices/") && p.ends_with("/collect") => Some("collector.run"),
+        ("POST", "/api/topology/rebuild") => Some("collector.run"),
         ("DELETE", p) if p.starts_with("/api/devices/") => Some("device.remove"),
         ("POST", "/api/scan") | ("POST", "/api/jump/test") => Some("discovery.run"),
         ("POST", p) if p.starts_with("/api/scan/") => Some("discovery.run"),
@@ -431,16 +433,149 @@ fn delete_groups(st:&mut Value,ids:&[String])->Vec<String>{
 /// Returns ids that actually existed.
 fn delete_parsers(st:&mut Value,ids:&[String])->Vec<String>{
  let before=st["parsers"].as_array().cloned().unwrap_or_default();
+ // Built-in parsers are read-only: never deleted (copy via Load as
+ // new version instead). They are also not reported as deleted.
  let deleted:Vec<String>=before.iter()
+  .filter(|x|x["builtin"].as_bool()!=Some(true))
   .filter_map(|x|x["id"].as_str()).filter(|id|ids.iter().any(|x|x==id))
   .map(str::to_string).collect();
  st["parsers"]=json!(before.into_iter()
-  .filter(|x|!ids.iter().any(|id|x["id"].as_str()==Some(id))).collect::<Vec<_>>());
+  .filter(|x|!deleted.iter().any(|id|x["id"].as_str()==Some(id))).collect::<Vec<_>>());
  if let Some(groups)=st["groups"].as_array_mut(){
   for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
    for m in cmds{if ids.iter().any(|id|m["parser_id"].as_str()==Some(id)){
     m["parser_id"]=json!("");m["device_tab"]=json!("");m["field_map"]=json!({})}}}}}
  deleted}
+
+// ---- Identifier index storage ---------------------------------------
+// Postgres device_identifiers table, JSON file fallback identifiers.json
+// (same style as devices/collector stores). Rows are rebuilt atomically
+// per device after a successful collection; failed/partial keeps the
+// previous rows marked stale. No secrets in rows or events.
+fn identifiers_file()->std::path::PathBuf{data_dir().join("identifiers.json")}
+fn load_identifiers()->Vec<Value>{
+ if molecule_new::database_url().is_some(){
+  if let Ok(mut c)=molecule_new::db(){
+   if let Ok(rows)=c.query("SELECT device_ip,kind,value,scope,interface,source,identity,class,collected_at,raw,stale,conflict,ambiguous FROM device_identifiers ORDER BY device_ip,kind,value",&[]){
+    return rows.iter().map(|r|json!({"device_ip":r.get::<_,String>(0),
+      "kind":r.get::<_,String>(1),"value":r.get::<_,String>(2),
+      "scope":r.get::<_,String>(3),"interface":r.get::<_,String>(4),
+      "source":r.get::<_,String>(5),"identity":r.get::<_,bool>(6),
+      "class":r.get::<_,String>(7),"collected_at":r.get::<_,i64>(8),
+      "raw":r.get::<_,String>(9),"stale":r.get::<_,bool>(10),
+      "conflict":r.get::<_,bool>(11),"ambiguous":r.get::<_,bool>(12)})).collect()}}}
+ std::fs::read_to_string(identifiers_file()).ok()
+  .and_then(|x|serde_json::from_str(&x).ok()).unwrap_or_default()}
+fn save_identifiers(rows:&[Value])->Result<(),String>{
+ if molecule_new::database_url().is_some(){
+  let mut c=molecule_new::db()?;
+  let mut tx=c.transaction().map_err(|e|e.to_string())?;
+  tx.execute("DELETE FROM device_identifiers",&[]).map_err(|e|e.to_string())?;
+  for r in rows{
+   tx.execute("INSERT INTO device_identifiers(device_ip,kind,value,scope,interface,source,identity,class,collected_at,raw,stale,conflict,ambiguous) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)",
+    &[&r["device_ip"].as_str().unwrap_or(""),&r["kind"].as_str().unwrap_or(""),
+      &r["value"].as_str().unwrap_or(""),&r["scope"].as_str().unwrap_or(""),
+      &r["interface"].as_str().unwrap_or(""),&r["source"].as_str().unwrap_or(""),
+      &r["identity"].as_bool().unwrap_or(true),&r["class"].as_str().unwrap_or(""),
+      &(r["collected_at"].as_u64().unwrap_or(0) as i64),
+      &r["raw"].as_str().unwrap_or(""),&r["stale"].as_bool().unwrap_or(false),
+      &r["conflict"].as_bool().unwrap_or(false),
+      &r["ambiguous"].as_bool().unwrap_or(false)]).map_err(|e|e.to_string())?;}
+  return tx.commit().map_err(|e|e.to_string())}
+ let f=identifiers_file();let tmp=f.with_extension(format!("json.tmp-{}",new_id("w")));
+ std::fs::write(&tmp,serde_json::to_string(rows).unwrap()).map_err(|e|e.to_string())?;
+ std::fs::rename(&tmp,&f).map_err(|e|e.to_string())}
+/// Rebuild one device's rows atomically (delete+insert in one save),
+/// flag conflicts across the whole index, emit one event per run.
+fn rebuild_identifiers(dev:&Value,corr:&str){
+ let ip=dev["ip"].as_str().unwrap_or("").to_string();
+ let at=molecule_new::now_secs();
+ let fresh=molecule_new::identifiers::build_identifiers(dev,at);
+ let (count,conflicts)={
+  let _g=IDENT_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+  let mut rows:Vec<Value>=load_identifiers().into_iter()
+   .filter(|r|r["device_ip"].as_str()!=Some(ip.as_str())).collect();
+  // reset flags before re-annotating the whole index
+  for r in &mut rows{r["conflict"]=json!(false);r["ambiguous"]=json!(false)}
+  rows.extend(fresh.clone());
+  let conflicts=molecule_new::identifiers::annotate_conflicts(&mut rows);
+  let mine=rows.iter().filter(|r|r["device_ip"].as_str()==Some(ip.as_str())
+    &&r["conflict"].as_bool()==Some(true)).count();
+  let _=save_identifiers(&rows);
+  (fresh.len(),if mine>0{conflicts}else{0})};
+ emit("identifiers.updated",corr,json!({"ip":ip,"count":count,
+   "ips":fresh.iter().filter(|r|r["kind"]=="ip").count(),
+   "macs":fresh.iter().filter(|r|r["kind"]=="mac").count(),
+   "names":fresh.iter().filter(|r|r["kind"]=="name").count()}));
+ if conflicts>0{
+  emit("identifiers.conflict",corr,json!({"ip":ip,"conflicts":conflicts}));}
+ recompute_neighbour_resolution();}
+fn mark_identifiers_stale(ip:&str){
+ if ip.is_empty(){return}
+ let _g=IDENT_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+ let mut rows=load_identifiers();let mut changed=false;
+ for r in &mut rows{if r["device_ip"].as_str()==Some(ip)
+   &&r["stale"].as_bool()!=Some(true){r["stale"]=json!(true);changed=true}}
+ if changed{let _=save_identifiers(&rows);}}
+fn delete_identifiers(ip:&str){
+ let _g=IDENT_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+ let rows:Vec<Value>=load_identifiers().into_iter()
+  .filter(|r|r["device_ip"].as_str()!=Some(ip)).collect();
+ let _=save_identifiers(&rows);}
+/// Recompute derived Neighbours columns (Resolved device/port/Match)
+/// for every device with neighbour rows. Local recompute, no SSH;
+/// a newly imported device can resolve earlier unresolved rows.
+fn recompute_neighbour_resolution(){
+ let devs=load();let rows=load_identifiers();
+ let arp:Vec<Value>=devs.iter()
+  .flat_map(molecule_new::identifiers::arp_evidence).collect();
+ for dev in &devs{
+  let Some(tab)=dev["device_tabs"].get("Neighbours") else{continue};
+  let cols:Vec<String>=tab["columns"].as_array().cloned().unwrap_or_default()
+   .iter().filter_map(|c|c[0].as_str().map(str::to_string)).collect();
+  let base_cols:Vec<String>=cols.iter()
+   .filter(|c|!["resolved_device","resolved_port","match"].contains(&c.as_str()))
+   .cloned().collect();
+  if base_cols.is_empty(){continue}
+  let mut new_rows:Vec<Value>=vec![];
+  for r in tab["rows"].as_array().cloned().unwrap_or_default(){
+   let mut rec:HashMap<String,String>=HashMap::new();
+   for (i,c) in base_cols.iter().enumerate(){
+    rec.insert(c.clone(),r.get(i).and_then(|v|v.as_str()).unwrap_or("").to_string());}
+   let res=molecule_new::identifiers::resolve_neighbour(&rec,&rows,&arp);
+   let mut row:Vec<Value>=base_cols.iter().enumerate()
+    .map(|(i,_)|r.get(i).cloned().unwrap_or(json!("—"))).collect();
+   row.push(if res["resolved_device"].as_str().unwrap_or("").is_empty()
+     {json!("—")}else{res["resolved_device"].clone()});
+   row.push(if res["resolved_port"].as_str().unwrap_or("").is_empty()
+     {json!("—")}else{res["resolved_port"].clone()});
+   row.push(json!(format!("{} · {}",
+     res["method"].as_str().unwrap_or(""),res["confidence"].as_str().unwrap_or(""))));
+   new_rows.push(json!(row));}
+  let ip=dev["ip"].as_str().unwrap_or("").to_string();
+  let labels:HashMap<&str,&str>=[("local_interface","Local interface"),
+    ("protocol","Protocol"),("remote_device","Remote device"),
+    ("remote_port","Remote port"),("remote_ip","Remote IP"),
+    ("chassis_id","Chassis ID")].into_iter().collect();
+  let mut new_cols:Vec<Value>=base_cols.iter()
+   .map(|c|json!([c,labels.get(c.as_str()).copied().unwrap_or(c.as_str())]))
+   .collect();
+  new_cols.push(json!(["resolved_device","Resolved device"]));
+  new_cols.push(json!(["resolved_port","Resolved port"]));
+  new_cols.push(json!(["match","Match"]));
+  update_device(&ip,|d|{
+   d["device_tabs"]["Neighbours"]["columns"]=json!(new_cols);
+   d["device_tabs"]["Neighbours"]["rows"]=json!(new_rows);});}}
+fn topology_json(raw_ok:bool)->Value{
+ let devs=load();let rows=load_identifiers();
+ let topo=molecule_new::identifiers::build_topology(
+   &devs,&rows,molecule_new::now_secs());
+ if raw_ok{topo}else{
+  // Viewer/L1: counts only, same gate as device-tab rows.
+  json!({"nodes":topo["nodes"].as_array().map(|a|a.len()).unwrap_or(0),
+    "edges":topo["edges"].as_array().map(|a|a.len()).unwrap_or(0),
+    "unmanaged":topo["unmanaged"].as_array().map(|a|a.len()).unwrap_or(0),
+    "counts_only":true})}}
 fn run_commands(dev:&Value,commands:&[String])->Result<Vec<Value>,String>{
  let body=json!({"ip":dev["ip"],"profile_id":dev["credential_profile_id"],
   "via":dev["via"],"jump_ip":dev["jump_ip"],"jump_port":dev["jump_port"],
@@ -505,6 +640,8 @@ fn auth_failed(outs:&[Value])->bool{
 /// B2: a re-collection ending stuck/no_group/error keeps the last good
 /// snapshots/device_tabs, flagged stale with when they were collected.
 fn mark_data_stale(d:&mut Value){
+ // Failed/stuck/no-group: previous identifiers stay, marked stale.
+ mark_identifiers_stale(d["ip"].as_str().unwrap_or(""));
  let has_good=d["snapshots"].as_array().map(|a|!a.is_empty()).unwrap_or(false)
    ||d["device_tabs"].as_object().map(|o|!o.is_empty()).unwrap_or(false);
  if has_good{
@@ -622,6 +759,13 @@ fn collect_device(ip:String,actor_name:String){
   d["identify_error"]=json!("");clear_data_stale(d,collected_at)});
  emit("collection.completed",&corr,json!({"ip":ip,"group_id":group["id"],"status":status,
   "commands":cmds.len(),"device_tabs":filled_tabs}));
+ // Identifier index: successful collection rebuilds this device's
+ // rows and re-resolves neighbours everywhere; partial keeps the
+ // previous rows marked stale.
+ if status=="done"{
+  if let Some(dev)=load().into_iter().find(|d|d["ip"].as_str()==Some(ip.as_str())){
+   rebuild_identifiers(&dev,&corr);}}
+ else{mark_identifiers_stale(&ip);}
 }
 fn spawn_collect(ip:String){spawn_collect_many(vec![ip])}
 fn spawn_collect_many(ips:Vec<String>){
@@ -824,11 +968,17 @@ fn handle(mut stream: TcpStream, store: Store) {
     if method == "DELETE" && path.starts_with("/api/devices/") {
         let ip = path.trim_start_matches("/api/devices/").to_string();
         let _g = store.lock().unwrap_or_else(|e|e.into_inner());
-        let _dg = DEVICE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-        let before = load();
-        let existed = before.iter().any(|d| d["ip"].as_str() == Some(&ip));
-        let vals: Vec<Value> = before.into_iter().filter(|d| d["ip"].as_str() != Some(&ip)).collect();
-        let _ = save(&vals);
+        // Scope DEVICE_LOCK: recompute below re-locks it per device.
+        let (existed, vals) = {
+            let _dg = DEVICE_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+            let before = load();
+            let existed = before.iter().any(|d| d["ip"].as_str() == Some(&ip));
+            let vals: Vec<Value> = before.into_iter()
+                .filter(|d| d["ip"].as_str() != Some(&ip)).collect();
+            let _ = save(&vals);
+            (existed, vals)
+        };
+        if existed { delete_identifiers(&ip); recompute_neighbour_resolution(); }
         if existed {
             let corr = new_id("remove");
             emit("device.removed", &corr, json!({"ip": ip, "total": vals.len()}));
@@ -839,6 +989,67 @@ fn handle(mut stream: TcpStream, store: Store) {
         return respond_json(&mut stream, 200, &json!({"ok": true, "total": vals.len()}));
     }
 
+
+    if path.starts_with("/api/identifiers") || path.starts_with("/api/topology") {
+        let _g = store.lock().unwrap_or_else(|e|e.into_inner());
+        let raw_ok = molecule_new::can(&role(), "collector.raw.view");
+        if method == "GET" && path == "/api/identifiers" {
+            let device = query_param(&query, "device").unwrap_or("");
+            let rows: Vec<Value> = load_identifiers().into_iter()
+                .filter(|r| device.is_empty()
+                    || r["device_ip"].as_str() == Some(device)).collect();
+            if !raw_ok {
+                return respond_json(&mut stream, 200,
+                    &json!({"count": rows.len(), "counts_only": true}));
+            }
+            return respond_json(&mut stream, 200,
+                &json!({"device": device, "identifiers": rows}));
+        }
+        if method == "GET" && path == "/api/identifiers/lookup" {
+            let (kind, value) = if let Some(v) = query_param(&query, "ip") {
+                ("ip", v.to_string())
+            } else if let Some(v) = query_param(&query, "mac") {
+                ("mac", v.to_string())
+            } else if let Some(v) = query_param(&query, "name") {
+                ("name", v.to_string())
+            } else {
+                return respond_json(&mut stream, 400,
+                    &json!({"error": "give ?ip= or ?mac= or ?name="}));
+            };
+            let arp: Vec<Value> = load().iter()
+                .flat_map(molecule_new::identifiers::arp_evidence).collect();
+            let result = molecule_new::identifiers::lookup(
+                &load_identifiers(), &arp, kind, &value);
+            if !raw_ok {
+                return respond_json(&mut stream, 200, &json!({
+                    "kind": kind, "owners": result["owners"],
+                    "confidence": result["confidence"],
+                    "conflict": result["conflict"], "counts_only": true}));
+            }
+            return respond_json(&mut stream, 200, &result);
+        }
+        if method == "GET" && path == "/api/topology" {
+            return respond_json(&mut stream, 200, &topology_json(raw_ok));
+        }
+        if method == "POST" && path == "/api/topology/rebuild" {
+            // Rebuild identifiers from stored tabs (no SSH), then
+            // re-resolve every neighbour. collector.run gated above.
+            let corr = new_id("topology");
+            for dev in load() {
+                if dev["collection_status"].as_str() == Some("done") {
+                    rebuild_identifiers(&dev, &corr);
+                }
+            }
+            recompute_neighbour_resolution();
+            let topo = topology_json(true);
+            emit("topology.rebuilt", &corr, json!({
+                "nodes": topo["nodes"].as_array().map(|a| a.len()).unwrap_or(0),
+                "edges": topo["edges"].as_array().map(|a| a.len()).unwrap_or(0),
+                "unmanaged": topo["unmanaged"].as_array().map(|a| a.len()).unwrap_or(0)}));
+            return respond_json(&mut stream, 200, &topology_json(raw_ok));
+        }
+        return respond_json(&mut stream, 404, &json!({"error": "not found"}));
+    }
     if path.starts_with("/api/collector/") || (method=="POST" && path.starts_with("/api/devices/") && path.ends_with("/collect")) {
         let _g=store.lock().unwrap_or_else(|e|e.into_inner());
         if method=="GET" && path=="/api/collector/state" {
@@ -848,7 +1059,11 @@ fn handle(mut stream: TcpStream, store: Store) {
               .cloned().map(|d|sanitize_device(d,raw_ok)).collect();
             let parsers:Vec<Value>=st["parsers"].as_array().cloned().unwrap_or_default()
               .into_iter().map(|p|sanitize_parser(p,raw_ok)).collect();
-            return respond_json(&mut stream,200,&json!({"identify":st["identify"],"groups":st["groups"],"parsers":parsers,"unidentified":un,"username":actor(),"raw_visible":raw_ok}));
+            let suggested:serde_json::Map<String,Value>=
+              ["ios-xe","nx-os","junos","eos","vrp","fortios","pan-os","sr-os","sr-linux","exos","voss","linux"]
+              .iter().map(|t|(t.to_string(),
+                json!(molecule_new::builtin::suggested_commands(t)))).collect();
+            return respond_json(&mut stream,200,&json!({"identify":st["identify"],"groups":st["groups"],"parsers":parsers,"unidentified":un,"username":actor(),"raw_visible":raw_ok,"suggested_commands":suggested}));
         }
         if method=="POST" && path=="/api/collector/identify" {
             let mut st=load_collector();st["identify"]=body["identify"].clone();
@@ -868,6 +1083,20 @@ fn handle(mut stream: TcpStream, store: Store) {
              for m in cmds{if let Some(o)=m.as_object_mut(){
               o.insert("linking_saved".into(),json!(true));
               o.remove("legacy_linking");o.remove("tab_manual");}}}
+            // Mapping a built-in parser into any group assigns it to
+            // that group (builtin parsers are read-only but shareable).
+            {
+             let gid=g["id"].as_str().unwrap_or("").to_string();
+             let mapped:Vec<String>=g["commands"].as_array().cloned().unwrap_or_default()
+              .iter().filter_map(|m|m["parser_id"].as_str().map(str::to_string))
+              .filter(|x|!x.is_empty()).collect();
+             if let Some(parsers)=st["parsers"].as_array_mut(){
+              for p in parsers{
+               if p["builtin"].as_bool()==Some(true)
+                 &&mapped.iter().any(|id|p["id"].as_str()==Some(id.as_str())){
+                if let Some(ids)=p["group_ids"].as_array_mut(){
+                 if !ids.iter().any(|x|x.as_str()==Some(gid.as_str())){
+                  ids.push(json!(gid));}}}}}}
             let mut groups=st["groups"].as_array().cloned().unwrap_or_default();
             if let Some(x)=groups.iter_mut().find(|x|x["id"]==g["id"]){*x=g.clone()}else{groups.push(g.clone())}
             st["groups"]=json!(groups);

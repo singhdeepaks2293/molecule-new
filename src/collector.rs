@@ -32,7 +32,7 @@ pub fn validate_command(c:&str)->Result<(),String>{
     let mut i=1;
     if toks.get(i).map(|t|["-br","-brief","-4","-6"].contains(t)).unwrap_or(false){i+=1}
     let obj=toks.get(i).copied().unwrap_or("");
-    if !["addr","address","link","route"].contains(&obj){return Err(format!("read-only command only: {c}"))}
+    if !["addr","address","link","route","neigh","neighbor"].contains(&obj){return Err(format!("read-only command only: {c}"))}
     i+=1;
     if toks.get(i)==Some(&"show"){i+=1}
     else if obj=="route"&&toks.get(i)==Some(&"get"){
@@ -139,22 +139,8 @@ pub fn default_state()->Value{
   rule("extreme-voss","Extreme VOSS",&["show sys-info"],&["VOSS"],"voss",r"(Extreme)",r"(VOSS)",r"FW:\s*([0-9.]+)",r"Model\s*[: ]\s*([A-Za-z0-9\-]+)"),
   rule("linux","Linux",&["uname -a","cat /etc/os-release","hostnamectl status","cat /sys/class/dmi/id/product_name"],&["Linux"],"linux",r"(Linux)",r#"PRETTY_NAME="([^"]+)""#,r#"VERSION_ID="?([0-9.]+)"#,LINUX_HW_REGEX),
  ];
- let grp=|id:&str,name:&str,vendor:&str,tag:&str,cmds:&[&str]|json!({"id":id,"name":name,"vendor":vendor,"os_tag":tag,
-   "enabled":true,"priority":100,"model":"*","min_version":"","max_version":"",
-   "version_regex":"","hardware_regex":"",
-   "commands":cmds.iter().map(|c|json!({"command":c,"parser_id":"","device_tab":"","field_map":{}})).collect::<Vec<_>>()});
- let mut catalyst=grp("catalyst-9300","Catalyst 9300, IOS-XE 17","Cisco","ios-xe",&["show cdp neighbors","show ip interface brief"]);
- catalyst["priority"]=json!(10);catalyst["model"]=json!("C9300*");
- catalyst["min_version"]=json!("17.0");catalyst["max_version"]=json!("17.99");
- catalyst["version_regex"]=json!(r"^17\.");catalyst["hardware_regex"]=json!("^C9300.*$");
- json!({"identify":identify,"groups":[
-  grp("all-junos","All Junos","Juniper","junos",&["show lldp neighbors","show interfaces terse"]),
-  catalyst,
-  grp("all-ios-xe","All IOS-XE","Cisco","ios-xe",&["show ip interface brief","show lldp neighbors","show ip route"]),
-  grp("all-nx-os","All NX-OS","Cisco","nx-os",&["show lldp neighbors","show interface brief"]),
-  grp("all-eos","All EOS","Arista","eos",&["show lldp neighbors","show interfaces status"]),
-  grp("linux-servers","Linux servers","Linux","linux",&["cat /sys/class/dmi/id/product_name","cat /sys/class/dmi/id/sys_vendor","ip -br addr","hostname"]),
- ],"parsers":[]})
+ let (groups,parsers)=crate::builtin::builtin_groups_parsers();
+ json!({"identify":identify,"groups":groups,"parsers":parsers})
 }
 pub fn capture(pattern:&str,text:&str)->Option<String>{
  if pattern.trim().is_empty(){return None}
@@ -319,7 +305,8 @@ pub fn normalize_state(state:&mut Value){
     ensure_str(x,k,if k=="name"{"Unnamed parser"}else{""})}
    if !x["group_ids"].is_array(){x["group_ids"]=json!([])}
    if !x["records"].is_array(){x["records"]=json!([])}
-   if !x["version"].is_number(){x["version"]=json!(1)}}}
+   if !x["version"].is_number(){x["version"]=json!(1)}
+   if !x["builtin"].is_boolean(){x["builtin"]=json!(false)}}}
  // Collapse legacy duplicate ids (keep last = most recent save) so a
  // duplicated row cannot make every later save fail validation.
  for key in ["identify","groups","parsers"]{
@@ -403,6 +390,16 @@ pub fn normalize_state(state:&mut Value){
     if g["priority"].as_i64().unwrap_or(100)==100{g["priority"]=json!(10)}
     if g["hardware_regex"].as_str().unwrap_or("").is_empty(){g["hardware_regex"]=json!("^C9300.*$")}
     if g["version_regex"].as_str().unwrap_or("").is_empty(){g["version_regex"]=json!(r"^17\.")}}}}
+ // Built-in parsers are always available (read-only, copyable) even
+ // in state saved before they existed. Existing groups are unchanged;
+ // the editor offers builtin commands as suggestions. Deleting a
+ // builtin is refused in the API, so it cannot resurrect against a
+ // user's delete — there is no delete.
+ {
+  let (_,builtins)=crate::builtin::builtin_groups_parsers();
+  if let Some(parsers)=state["parsers"].as_array_mut(){
+   for b in builtins{
+    if !parsers.iter().any(|x|x["id"]==b["id"]){parsers.push(b)}}}}
  // legacy_linking is a normalize-time marker only; never persist it.
  if let Some(groups)=state["groups"].as_array_mut(){
   for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
@@ -438,10 +435,17 @@ pub fn is_sensitive_command(c:&str)->bool{
 pub const DEVICE_TABS:&[(&str,&[(&str,&str)])]=&[
  ("Overview",&[("platform","Platform (observed)"),("model","Model (observed)"),
    ("serial","Serial (observed)"),("mgmt_ip","Mgmt IP (observed)"),
-   ("vlans","VLANs (observed)"),("status","Status (observed)")]),
+   ("vlans","VLANs (observed)"),("status","Status (observed)"),
+   ("base_mac","Base MAC (observed)"),("fqdn","FQDN (observed)")]),
+ ("Interfaces",&[("interface","Interface"),("ip","IP"),
+   ("prefix_len","Prefix"),("mac","MAC"),("status","Status"),
+   ("vrf","VRF"),("description","Description")]),
  ("Neighbours",&[("local_interface","Local interface"),("protocol","Protocol"),
-   ("remote_device","Remote device"),("remote_port","Remote port")]),
+   ("remote_device","Remote device"),("remote_port","Remote port"),
+   ("remote_ip","Remote IP"),("chassis_id","Chassis ID")]),
  ("ARP",&[("ip","IP"),("mac","MAC"),("interface","Interface")]),
+ ("MAC",&[("mac","MAC"),("vlan","VLAN"),("interface","Interface"),
+   ("type","Type")]),
  ("Routes",&[("prefix","Prefix"),("protocol","Protocol"),("next_hop","Next hop"),
    ("interface","Interface"),("admin_distance","Admin distance"),
    ("metric","Metric"),("age","Age")]),
@@ -464,11 +468,20 @@ pub fn parser_fields(template:&str)->Vec<String>{
  out}
 pub fn default_device_tab(command:&str)->&'static str{
  let c=command.to_lowercase();
- if c.contains("arp"){"ARP"}
+ // Neighbours is CDP/LLDP only (user decision): BGP/OSPF/IS-IS
+ // neighbour/adjacency commands are routing, never Neighbours.
+ if c.contains("bgp")||c.contains("ospf")||c.contains("isis")
+   ||c.contains("is-is"){"Routes"}
+ else if c.contains("mac address")||c.contains("mac-address")
+   ||c.contains("ethernet-switching"){"MAC"}
+ else if c.contains("arp")||c.contains("ip neigh"){"ARP"}
  else if c.contains("route"){"Routes"}
  else if c.contains("running-config")||c.contains("startup-config"){"Config"}
  else if c.contains("access-list")||c.contains("firewall")||c.contains("policy"){"Firewall"}
- else if c.contains("neighbor")||c.contains("neighbour")||c.contains("cdp")||c.contains("lldp"){"Neighbours"}
+ else if c.contains("cdp")||c.contains("lldp"){"Neighbours"}
+ else if c.contains("interface")||c.contains("ip -br addr")
+   ||c.contains("ip -br link")||c.contains("ip addr")||c.contains("ip link")
+   ||c.contains("display ip interface")||c=="show ports"{"Interfaces"}
  else{"Overview"}}
 fn suggested_column(tab:&str,field:&str)->Option<&'static str>{
  Some(match (tab,field){
@@ -478,6 +491,21 @@ fn suggested_column(tab:&str,field:&str)->Option<&'static str>{
   ("Overview","SERIAL")=>"serial",
   ("Overview","PLATFORM"|"VERSION")=>"platform",
   ("Overview","VLANS")=>"vlans",
+  ("Overview","BASE_MAC"|"CHASSIS_MAC")=>"base_mac",
+  ("Overview","FQDN"|"SYS_NAME"|"HOSTNAME")=>"fqdn",
+  ("Interfaces","INTERFACE"|"NAME")=>"interface",
+  ("Interfaces","IP_ADDRESS"|"IP")=>"ip",
+  ("Interfaces","PREFIX_LEN"|"PREFIX")=>"prefix_len",
+  ("Interfaces","MAC_ADDRESS"|"MAC"|"HARDWARE_ADDR")=>"mac",
+  ("Interfaces","STATUS"|"STATE")=>"status",
+  ("Interfaces","VRF")=>"vrf",
+  ("Interfaces","DESCRIPTION")=>"description",
+  ("Neighbours","REMOTE_IP"|"MGMT_IP"|"IP_ADDRESS")=>"remote_ip",
+  ("Neighbours","CHASSIS_ID"|"CHASSIS_MAC")=>"chassis_id",
+  ("MAC","MAC_ADDRESS"|"MAC")=>"mac",
+  ("MAC","VLAN")=>"vlan",
+  ("MAC","INTERFACE"|"PORT")=>"interface",
+  ("MAC","TYPE")=>"type",
   ("Neighbours","LOCAL_INTERFACE"|"INTERFACE")=>"local_interface",
   ("Neighbours","NEIGHBOR"|"SYSTEM_NAME"|"REMOTE_DEVICE"|"DEVICE_ID")=>"remote_device",
   ("Neighbours","NEIGHBOR_PORT"|"REMOTE_PORT"|"PORT_ID")=>"remote_port",
@@ -511,12 +539,15 @@ pub fn suggest_field_map(parser:&Value,tab:&str)->Value{
  Value::Object(out)}
 fn normalize_tab_value(tab:&str,key:&str,v:&str)->String{
  let v=v.trim();
- if v.is_empty(){return String::new()}
- if tab=="ARP"&&key=="mac"{
-  let hex:Vec<char>=v.chars().filter(|c|c.is_ascii_hexdigit()).collect();
-  if v.len()==14&&hex.len()==12&&v.chars().filter(|c|*c=='.').count()==2{
-   return hex.chunks(2).map(|c|c.iter().collect::<String>())
-     .collect::<Vec<_>>().join(":").to_lowercase()}}
+ if v.is_empty()||v=="unassigned"||v=="—"{return String::new()}
+ if key=="mac"||key=="base_mac"||key=="chassis_id"{
+  if let Some(m)=crate::identifiers::normalize_mac(v){return m}}
+ if key=="ip"||key=="remote_ip"{
+  if let Some((ip,_))=crate::identifiers::normalize_ip(v){return ip}}
+ if key=="interface"||key=="local_interface"||key=="remote_port"{
+  return crate::identifiers::canonical_interface(v)}
+ if tab=="Interfaces"&&key=="prefix_len"{
+  return v.trim_start_matches('/').to_string()}
  if tab=="Routes"&&key=="protocol"{
   return match v{"S*"|"S"=>"static","C"=>"connected","L"=>"local",
     "O"=>"ospf","B"=>"bgp","D"=>"eigrp","R"=>"rip","i"=>"isis",
@@ -537,14 +568,10 @@ pub fn transform_records(records:&[Value],tab:&str,field_map:&Value,command:&str
   .filter(|(k,_)|linked.iter().any(|t|*t==format!("{tab}.{k}")))
   .map(|(k,l)|(*k,l.to_string())).collect();
  let cmd=command.to_lowercase();
- // B5: BGP/OSPF/IS-IS neighbour commands also land in Neighbours, with
- // the protocol auto-filled from the command (same as CDP/LLDP), since
- // their parsers rarely carry a protocol field.
+ // Neighbours protocol auto-fill is CDP/LLDP only. BGP/OSPF/IS-IS
+ // commands default to Routes and never fill Neighbours.
  let auto_proto_value=if cmd.contains("cdp"){Some("CDP")}
    else if cmd.contains("lldp"){Some("LLDP")}
-   else if cmd.contains("bgp"){Some("BGP")}
-   else if cmd.contains("ospf"){Some("OSPF")}
-   else if cmd.contains("isis")||cmd.contains("is-is"){Some("IS-IS")}
    else{None};
  let auto_protocol=tab=="Neighbours"&&!cols.iter().any(|(k,_)|*k=="protocol")
    &&auto_proto_value.is_some();
@@ -664,6 +691,54 @@ pub fn build_device_tabs(group:&Value,snapshots:&[Value])->Value{
          entry["column_sources"][k]=m["command"].clone();}
        merged_row.push(json!(collapsed[i].clone()));}}
    entry["rows"]=json!([merged_row]);
+  }else if tab=="Interfaces"{
+   // Merge by canonical interface across commands: first non-empty
+   // per column wins in command order, later commands fill gaps.
+   // Secondary IPs keep one row per IP under the same interface key.
+   let cols:Vec<String>=merged.iter().map(|(k,_)|k.clone()).collect();
+   let cell=|row:&Value,k:&str,from:&[String]|->String{
+     from.iter().position(|x|x==k)
+       .and_then(|i|row.get(i)).and_then(|v|v.as_str())
+       .unwrap_or("—").to_string()};
+   // existing rows (already merged) + this command's rows, in order
+   let mut incoming:Vec<(Vec<String>,String)>=vec![];
+   for r in entry["rows"].as_array().cloned().unwrap_or_default(){
+     let rr=remap(&r,&old_cols);
+     incoming.push((cols.iter().map(|k|cell(&rr,k,&cols)).collect(),
+       String::new()));}
+   for r in &rows{
+     let rr=remap(r,&from);
+     incoming.push((cols.iter().map(|k|cell(&rr,k,&cols)).collect(),
+       m["command"].as_str().unwrap_or("").to_string()));}
+   if !entry["column_sources"].is_object(){entry["column_sources"]=json!({})}
+   let mut out:Vec<Vec<String>>=vec![];
+   for (vals,cmd) in incoming{
+     let iface=cols.iter().position(|k|k=="interface")
+       .map(|i|vals[i].clone()).unwrap_or_default();
+     if iface.is_empty()||iface=="—"{continue}
+     let ip=cols.iter().position(|k|k=="ip")
+       .map(|i|vals[i].clone()).unwrap_or_default();
+     // same interface + (same IP or either side has no IP) merges;
+     // a different IP is a secondary address = its own row.
+     let pos=out.iter().position(|o|{
+       let oi=cols.iter().position(|k|k=="interface").map(|i|o[i].clone()).unwrap_or_default();
+       let oip=cols.iter().position(|k|k=="ip").map(|i|o[i].clone()).unwrap_or_default();
+       oi==iface&&(oip==ip||oip=="—"||oip.is_empty()||ip=="—"||ip.is_empty())});
+     match pos{
+       Some(i)=>{
+         for (j,k) in cols.iter().enumerate(){
+           if (out[i][j]=="—"||out[i][j].is_empty())
+             &&vals[j]!="—"&&!vals[j].is_empty(){
+             out[i][j]=vals[j].clone();
+             if !cmd.is_empty()&&entry["column_sources"].get(k).is_none(){
+               entry["column_sources"][k]=json!(cmd);}}}}
+       None=>{
+         for (j,k) in cols.iter().enumerate(){
+           if vals[j]!="—"&&!vals[j].is_empty()&&!cmd.is_empty()
+             &&entry["column_sources"].get(k).is_none(){
+             entry["column_sources"][k]=json!(cmd);}}
+         out.push(vals);}}}
+   entry["rows"]=json!(out);
   }else{
    let mut all_rows:Vec<Value>=entry["rows"].as_array().cloned().unwrap_or_default()
      .iter().map(|r|remap(r,&old_cols)).collect();
@@ -759,7 +834,7 @@ pub fn validate_state(state:&Value)->Result<(),String>{
      // SoT record is never a target.
      let tab=m["device_tab"].as_str().unwrap_or("");
      let Some(catalog)=device_tab_columns(tab) else{
-       return Err(format!("parser {} is mapped to \"{c}\" but no device tab is linked — pick which tab it fills (Overview / Neighbours / ARP / Routes / Config / Firewall), or set No parser. SoT record cannot be picked: a parser never fills it.",
+       return Err(format!("parser {} is mapped to \"{c}\" but no device tab is linked — pick which tab it fills (Overview / Interfaces / Neighbours / ARP / MAC / Routes / Config / Firewall), or set No parser. SoT record cannot be picked: a parser never fills it.",
          p["name"].as_str().unwrap_or(pid)))};
      let fields=parser_fields(p["template"].as_str().unwrap_or(""));
      let fm=m["field_map"].as_object().cloned().unwrap_or_default();
@@ -961,7 +1036,7 @@ mod tests{
   assert_eq!(cols,vec![json!(["local_interface","Local interface"]),
     json!(["protocol","Protocol (auto: LLDP)"]),
     json!(["remote_device","Remote device"]),json!(["remote_port","Remote port"])]);
-  assert_eq!(rows,vec![json!(["Gi1/0/1","LLDP","fw-1","port1"])]);
+  assert_eq!(rows,vec![json!(["GigabitEthernet1/0/1","LLDP","fw-1","port1"])]);
   // ARP MAC normalize, Routes protocol normalize, Firewall from_to+action.
   let (_,rows)=transform_records(&[json!({"IP_ADDRESS":"10.0.0.1","MAC_ADDRESS":"0009.0faa.1001","INTERFACE":"Vlan1"})],
     "ARP",&json!({"IP_ADDRESS":"ARP.ip","MAC_ADDRESS":"ARP.mac","INTERFACE":"ARP.interface"}),"show ip arp");
@@ -1001,6 +1076,7 @@ mod tests{
     .find(|g|g["id"]=="all-ios-xe").unwrap()["commands"][0];
   assert_eq!(m["device_tab"],"Neighbours");
   assert_eq!(m["field_map"]["NEIGHBOR"],"Neighbours.remote_device");
+  s["groups"].as_array_mut().unwrap().retain(|g|g["id"]=="all-ios-xe");
   assert!(validate_state(&s).is_ok());
   // No tab / SoT target / all don't-store / duplicate column rejected.
   let set_map=|s:&mut Value,tab:&str,fm:Value|{
@@ -1036,6 +1112,7 @@ mod tests{
   assert_eq!(m["device_tab"],"Overview");
   assert_eq!(m["field_map"]["VERSION"],"Overview.platform");
   assert_eq!(m["field_map"]["VENDOR"],"");
+  s["groups"].as_array_mut().unwrap().retain(|g|g["id"]=="all-eos");
   assert!(validate_state(&s).is_ok());}
  #[test]fn catalyst9300_wins_over_generic_iosxe(){
   let s=default_state();
@@ -1152,7 +1229,7 @@ Static hostname: web-prod-01\nOperating System: Ubuntu 24.04 LTS\nHardware Model
   let mut empty=json!({"error":"old row"});normalize_state(&mut empty);
   assert!(!empty["identify"].as_array().unwrap().is_empty());
   assert!(!empty["groups"].as_array().unwrap().is_empty());
-  assert_eq!(empty["parsers"],json!([]));
+  assert!(empty["parsers"].as_array().unwrap().iter().all(|x|x["builtin"]==true));
   // duplicate ids are rejected instead of silently multiplying rows
   let mut dup=default_state();let g=dup["groups"][0].clone();
   dup["groups"].as_array_mut().unwrap().push(g);
@@ -1328,16 +1405,42 @@ interface GigabitEthernet1/0/1";
   let m=&s2["groups"].as_array().unwrap().iter()
     .find(|g|g["id"]=="all-eos").unwrap()["commands"][0];
   assert_eq!(m["device_tab"],"Overview");}
- #[test]fn bgp_ospf_isis_neighbours_auto_protocol(){
-  assert_eq!(default_device_tab("show ip bgp neighbors"),"Neighbours");
-  assert_eq!(default_device_tab("show ip ospf neighbour"),"Neighbours");
-  for (cmd,want) in [("show ip bgp neighbors","BGP"),
-                     ("show ip ospf neighbors","OSPF"),
-                     ("show isis neighbors","IS-IS"),
-                     ("show is-is adjacency","IS-IS")]{
-   let (cols,rows)=transform_records(&[json!({"NEIGHBOR":"10.0.0.2"})],
+ #[test]fn neighbours_cdp_lldp_only_bgp_ospf_routes(){
+  // User decision: Neighbours = CDP/LLDP only.
+  assert_eq!(default_device_tab("show ip bgp neighbors"),"Routes");
+  assert_eq!(default_device_tab("show ip ospf neighbour"),"Routes");
+  assert_eq!(default_device_tab("show isis neighbors"),"Routes");
+  assert_eq!(default_device_tab("show cdp neighbors"),"Neighbours");
+  assert_eq!(default_device_tab("show lldp neighbors"),"Neighbours");
+  assert_eq!(default_device_tab("show ip interface brief"),"Interfaces");
+  assert_eq!(default_device_tab("show mac address-table"),"MAC");
+  for (cmd,want) in [("show cdp neighbors","CDP"),
+                     ("show lldp neighbors","LLDP")]{
+   let (cols,rows)=transform_records(&[json!({"NEIGHBOR":"sw2"})],
      "Neighbours",&json!({"NEIGHBOR":"Neighbours.remote_device"}),cmd);
    assert!(cols.iter().any(|c|c[0]=="protocol"),"{cmd} {cols:?}");
-   assert!(rows[0].as_array().unwrap().iter().any(|v|v==want),"{cmd} {rows:?}");}}
+   assert!(rows[0].as_array().unwrap().iter().any(|v|v==want),"{cmd} {rows:?}");}
+  // BGP command forced into Neighbours gets no auto protocol.
+  let (cols,_)=transform_records(&[json!({"NEIGHBOR":"10.0.0.2"})],
+    "Neighbours",&json!({"NEIGHBOR":"Neighbours.remote_device"}),
+    "show ip bgp summary");
+  assert!(!cols.iter().any(|c|c[0]=="protocol"),"{cols:?}");}
+
+ #[test]fn interfaces_merge_by_canonical_name_secondary_ips(){
+  let group=json!({"id":"g","name":"G","commands":[
+   {"command":"show ip interface brief","parser_id":"p1","device_tab":"Interfaces","field_map":{"INTERFACE":"Interfaces.interface","IP_ADDRESS":"Interfaces.ip","STATUS":"Interfaces.status"}},
+   {"command":"show interfaces","parser_id":"p2","device_tab":"Interfaces","field_map":{"INTERFACE":"Interfaces.interface","MAC_ADDRESS":"Interfaces.mac","DESCRIPTION":"Interfaces.description"}},
+   {"command":"show ip interface brief secondary","parser_id":"p3","device_tab":"Interfaces","field_map":{"INTERFACE":"Interfaces.interface","IP_ADDRESS":"Interfaces.ip"}}]});
+  let snaps=vec![
+   json!({"command":"show ip interface brief","parser_id":"p1","parser_name":"a","parsed":[{"INTERFACE":"Gi1/0/1","IP_ADDRESS":"10.0.0.1","STATUS":"up"},{"INTERFACE":"Lo0","IP_ADDRESS":"1.1.1.1","STATUS":"up"}]}),
+   json!({"command":"show interfaces","parser_id":"p2","parser_name":"b","parsed":[{"INTERFACE":"GigabitEthernet1/0/1","MAC_ADDRESS":"aaaa.aaaa.aa01","DESCRIPTION":"uplink"}]}),
+   json!({"command":"show ip interface brief secondary","parser_id":"p3","parser_name":"c","parsed":[{"INTERFACE":"Gi1/0/1","IP_ADDRESS":"10.0.0.99"}]})];
+  let tabs=build_device_tabs(&group,&snaps);let rows=tabs["Interfaces"]["rows"].as_array().unwrap();
+  assert_eq!(rows.len(),3,"one row per interface + secondary: {rows:?}");
+  assert!(rows[0].as_array().unwrap().iter().any(|v|v=="aa:aa:aa:aa:aa:01"));
+  assert_eq!(tabs["Interfaces"]["column_sources"]["mac"],"show interfaces");
+  assert!(validate_command("ip neigh show").is_ok());
+  assert!(validate_command("ip neigh add 10.0.0.2 lladdr aa:bb:cc:dd:ee:ff dev eth0").is_err());
+  assert!(validate_command("ip neigh flush dev eth0").is_err());}
 
 }

@@ -143,6 +143,25 @@ const fetch = async (path, opts) => {
     return { ok: true, status: 200,
       json: async () => JSON.parse(JSON.stringify({ devices: deviceServer })) };
   }
+  if (path.startsWith('/api/identifiers')) {
+    return { ok: true, status: 200, json: async () => ({ device: '172.24.23.6', identifiers: [
+      { kind: 'ip', value: '172.24.23.6', interface: '', source: 'import', identity: true, class: 'management' },
+      { kind: 'ip', value: '127.0.0.1', interface: 'lo', source: 'interfaces', identity: false, class: 'loopback' },
+      { kind: 'mac', value: 'aa:aa:aa:aa:aa:01', interface: 'Ethernet1', source: 'interfaces', identity: true, class: 'interface' },
+      { kind: 'name', value: 'switch1', interface: '', source: 'hostname', identity: true, class: 'hostname' }] }) };
+  }
+  if (path === '/api/topology') {
+    return { ok: true, status: 200, json: async () => ({ nodes: [{ ip: '10.0.0.1' }, { ip: '10.0.0.2' }],
+      edges: [{ a_device: '10.0.0.1', a_port: 'GigabitEthernet1/0/1', b_device: '10.0.0.2',
+        b_port: 'GigabitEthernet1/0/2', protocol: 'LLDP', kind: 'neighbour', confidence: 'high',
+        confirmed: true, evidence: 'hostname sw2 matches' },
+        { a_device: '10.0.0.1', a_port: 'GigabitEthernet1/0/1', b_device: '10.0.0.2',
+        b_port: '', protocol: 'ARP', kind: 'inferred-arp', confidence: 'medium',
+        confirmed: false, evidence: 'ARP direct' }],
+      unmanaged: [{ seen_by: '10.0.0.1', local_interface: 'Gi1/0/3', protocol: 'LLDP',
+        remote_device: 'unknown-sw', remote_port: 'Gi0/1', confidence: 'unresolved',
+        evidence: 'no match' }] }) };
+  }
   assert.equal(path, '/api/collector/state');
   assert.equal(opts?.cache, 'no-store', 'collector state bypasses cache');
   stateFetches++;
@@ -499,14 +518,14 @@ code += `
   // Click device -> detail with POC tabs, no SoT/History tab.
   await $('devList').onclick(evt({ '[data-devview]': { dataset: { devview: '172.24.23.6' } } }));
   assert.equal($('devList').innerHTML, '', 'detail replaces list like POC');
-  for (const t of ['Overview', 'Neighbours', 'ARP', 'Routes', 'Config', 'Firewall'])
+  for (const t of ['Overview', 'Interfaces', 'Neighbours', 'ARP', 'MAC', 'Routes', 'Config', 'Firewall', 'Identifiers'])
     assert.ok($('devDetail').innerHTML.includes('data-devtab="' + t + '"'), t + ' tab exists');
   assert.ok(!$('devDetail').innerHTML.includes('data-devtab="SoT'), 'no SoT record tab');
   assert.ok(!$('devDetail').innerHTML.includes('data-devtab="History"'), 'no History tab');
   assert.ok($('devDetail').innerHTML.includes('Overview <small'), 'Overview observed frame');
   assert.match($('devDetail').innerHTML, /Overview record/, 'merged Overview record');
   assert.match($('devDetail').innerHTML, /from <code>show version/, 'Overview per-key source');
-  assert.match($('devDetail').innerHTML, /Not filled: model, serial, mgmt_ip, vlans, status/, 'Overview unfilled hint');
+  assert.match($('devDetail').innerHTML, /Not filled: model, serial, mgmt_ip, vlans, status, base_mac, fqdn/, 'Overview unfilled hint');
   assert.match($('devDetail').innerHTML, /arista_show_version_v1_lab_eos_admin/,
     'Overview source chain parser');
   assert.match($('devDetail').innerHTML, /Collection: running/, 'device detail shows running');
@@ -649,16 +668,46 @@ code += `
   assert.match($('groupEdit').innerHTML,
     /mgmt_ip. is linked by both .show ip interface brief. and .show version.; the first command wins/,
     'duplicate Overview column warning in editor');
-  // B5 JS mirror: BGP neighbour command defaults Neighbours + auto protocol.
-  assert.equal(defaultDeviceTab('show ip bgp neighbors'), 'Neighbours', 'bgp neighbours tab');
+  // Neighbours is CDP/LLDP only: BGP/OSPF default to Routes, no auto protocol.
+  assert.equal(defaultDeviceTab('show ip bgp neighbors'), 'Routes', 'bgp not neighbours');
+  assert.equal(defaultDeviceTab('show ip ospf neighbors'), 'Routes', 'ospf not neighbours');
+  assert.equal(defaultDeviceTab('show cdp neighbors'), 'Neighbours', 'cdp neighbours');
+  assert.equal(defaultDeviceTab('show ip interface brief'), 'Interfaces', 'interfaces tab');
+  assert.equal(defaultDeviceTab('show mac address-table'), 'MAC', 'mac tab');
   const bgp = transformRecords([{ NEIGHBOR: '10.0.0.2' }], 'Neighbours',
     { NEIGHBOR: 'Neighbours.remote_device' }, 'show ip bgp neighbors');
-  assert.ok(bgp.rows[0].includes('BGP'), 'bgp auto protocol in preview');
-  const ospf = transformRecords([{ NEIGHBOR: '10.0.0.2' }], 'Neighbours',
-    { NEIGHBOR: 'Neighbours.remote_device' }, 'show ip ospf neighbors');
-  assert.ok(ospf.rows[0].includes('OSPF'), 'ospf auto protocol in preview');
+  assert.ok(!bgp.rows[0].includes('BGP'), 'no bgp auto protocol');
+  // Interfaces coverage + suggested identity commands in editor.
+  collector.suggested_commands = { 'ios-xe': [
+    { command: 'show interfaces', device_tab: 'Interfaces', parser_id: 'builtin-ios_xe-show_interfaces' }] };
+  editGroup(editingGroup);
+  assert.match($('groupEdit').innerHTML, /Interfaces coverage:/, 'interfaces coverage line');
+  assert.match($('groupEdit').innerHTML, /Suggested identity commands/, 'suggested commands offered');
+  // Identifiers sub-tab renders grouped rows + not-used marker.
+  openDevice = '172.24.23.6'; openDeviceTab = 'Identifiers';
+  deviceServer = [{ ip: '172.24.23.6', hostname: 'switch1', collection_status: 'done',
+    identity: { vendor: 'Drones', os: 'EOS', version: '0.1.0', os_tag: 'eos', hardware: 'DRN' },
+    snapshots: [], device_tabs: {} }];
+  lastDevicesJson = ''; await loadDevices(); await sleep(10);
+  assert.match($('identBody').innerHTML, /IP addresses/, 'identifiers IPs grouped');
+  assert.match($('identBody').innerHTML, /not used for matching/, 'excluded identifier marked');
+  assert.match($('identBody').innerHTML, /aa:aa:aa:aa:aa:01/, 'identifier MAC shown');
+  // Topology links page: confirmed + inferred + unmanaged, filters.
+  await loadTopology();
+  assert.match($('topoBody').innerHTML, /Links/, 'topology links render');
+  assert.match($('topoBody').innerHTML, /inferred-arp/, 'inferred ARP link labelled');
+  assert.match($('topoBody').innerHTML, /unknown-sw/, 'unmanaged neighbour listed');
+  $('topoConf').value = 'high'; renderTopology();
+  assert.ok($('topoBody').innerHTML.includes('Links (1 of 2)'), 'confidence filter');
+  $('topoConf').value = ''; $('topoConfirmed').checked = true; renderTopology();
+  assert.ok($('topoBody').innerHTML.includes('Links (1 of 2)'), 'confirmed filter');
+  // Resolved device cell is a link opening that device.
+  const resolvedHtml = tabTable('Neighbours', { columns: [['remote_device','Remote device'],
+    ['resolved_device','Resolved device'], ['match','Match']],
+    rows: [['sw2', '10.0.0.2', 'hostname · medium']], sources: [] });
+  assert.match(resolvedHtml, /data-devview="10.0.0.2"/, 'resolved device link');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

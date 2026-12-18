@@ -6,7 +6,9 @@ use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::sync::Once;
+pub mod builtin;
 pub mod collector;
+pub mod identifiers;
 
 pub const ROLES: [&str; 8] = ["admin", "operator", "viewer", "provisioning",
     "operations", "l1", "l2", "l3"];
@@ -206,6 +208,17 @@ CREATE TABLE IF NOT EXISTS sessions (
   last_seen BIGINT NOT NULL, ip TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS collector_state (
   id INT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS device_identifiers (
+  device_ip TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT '', interface TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT '', identity BOOLEAN NOT NULL DEFAULT true,
+  class TEXT NOT NULL DEFAULT '', collected_at BIGINT NOT NULL DEFAULT 0,
+  raw TEXT NOT NULL DEFAULT '', stale BOOLEAN NOT NULL DEFAULT false,
+  conflict BOOLEAN NOT NULL DEFAULT false, ambiguous BOOLEAN NOT NULL DEFAULT false);
+CREATE INDEX IF NOT EXISTS device_identifiers_kind_value_idx
+  ON device_identifiers(kind, value);
+CREATE INDEX IF NOT EXISTS device_identifiers_device_idx
+  ON device_identifiers(device_ip);
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');
