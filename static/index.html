@@ -845,7 +845,7 @@ $('logsRefresh').onclick=loadLogs;
 $('logsDownload').onclick=async()=>{try{await api('/api/logs/exported',{count:lastLogs.length,category:logCat||'all'})}catch(e){}const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lastLogs,null,2)],{type:'application/json'}));a.download='molecule-logs.json';a.click()};
 // ---- Collector UI ----
 // Exact Molecule SSH Collector POC fields/colors/layout, wired to real APIs.
-let collector={identify:[],groups:[],parsers:[],unidentified:[],username:''},selectedGroups=new Set(),editingGroup=null,collectorLoadSeq=0;
+let collector={identify:[],groups:[],parsers:[],unidentified:[],username:''},selectedGroups=new Set(),editingGroup=null,editingGroupParserSig='',collectorLoadSeq=0;
 let groupTab='groups',editingIdentify=null,identifyDraft=null,groupMsgText='',parserViewId=null,parserPreview={records:[],errors:[]},parserTestSeq=0,importedDevices=[],openDevice=null;
 const asArr=x=>Array.isArray(x)?x:[],asObj=x=>x&&typeof x==='object'&&!Array.isArray(x)?x:{},asStr=x=>x==null?'':String(x);
 const OS_TAGS=[['junos','Junos'],['ios-xe','IOS-XE'],['nx-os','NX-OS'],['eos','Arista EOS'],['vrp','Huawei VRP'],['fortios','FortiOS'],['pan-os','PAN-OS'],['sr-os','Nokia SR OS'],['sr-linux','Nokia SR Linux'],['exos','Extreme EXOS'],['voss','Extreme VOSS'],['linux','Linux']];
@@ -859,7 +859,9 @@ function normalizeCollector(d){d=asObj(d);const out={identify:[],groups:[],parse
  out.unidentified=asArr(d.unidentified).map(asObj);return out}
 function renderCollector(){$('identifyPane').classList.toggle('hidden',groupTab!=='identify');$('groupsPane').classList.toggle('hidden',groupTab!=='groups');
  $('gtabIdentify').setAttribute('aria-pressed',groupTab==='identify');$('gtabGroups').setAttribute('aria-pressed',groupTab==='groups');
- renderIdentify();renderGroups();renderUnidentified();renderParsers();renderGroupPicker();updateParserSave()}
+ renderIdentify();renderGroups();renderUnidentified();renderParsers();renderGroupPicker();updateParserSave();
+ // Open Edit form must not go stale: a parser saved in TextFSM Parsers appears in its dropdown on return, no second Edit click.
+ if(editingGroup&&$('groupEdit').innerHTML.includes('id="gf"')&&parsersForGroup(editingGroup.id).map(x=>x.id).join(',')!==editingGroupParserSig){syncGroupEdit();editGroup(editingGroup)}}
 async function loadCollector(){const seq=++collectorLoadSeq;try{const r=await fetch('/api/collector/state');const d=await r.json().catch(()=>({}));
  if(!r.ok)throw new Error(d.error||('collector state HTTP '+r.status));
  if(seq!==collectorLoadSeq)return collector;
@@ -964,11 +966,12 @@ function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidd
    <div><button type="button" class="btn" data-cmdel="${i}" aria-label="Remove command ${i+1}">Remove</button></div></div>`}).join('');
  return `<h3>Command ↔ Parser mapping (one-to-one)</h3>
  <p class="muted">Type each command <b>once, here</b> — there is no separate commands box and no separate mapping panel, so nothing is typed twice and no space is wasted. Example: <code>show lldp neighbors</code> → pick its saved parser from the dropdown. <b>Only parsers saved to ${isNew?'this group':('“'+esc(g.name)+'”')} are visible in the dropdown</b> (${avail.length} parser(s)); ${hidden} parser(s) saved to other group(s) do not appear here. A parser already mapped to one command is disabled in the other dropdowns, so the same parser cannot be mapped twice in this group. No parser = raw output saved, not parsed.</p>
- ${avail.length?'':`<p class="note">${isNew?'Save this group first, then create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving. After that, click <b>Edit</b> on the group and the parser appears in this dropdown.':'No parser is saved to “'+esc(g.name)+'” yet, so the dropdown has nothing to pick. First create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving — then click <b>Edit</b> here again and it appears in this dropdown.'} <button type="button" class="btn" id="goTextfsm">Go to TextFSM Parsers</button></p>`}
+ ${avail.length?'':`<p class="note">${isNew?'Save this group first, then create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving. After that, come back here and the parser appears in this dropdown automatically.':'No parser is saved to “'+esc(g.name)+'” yet, so the dropdown has nothing to pick. First create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving — then come back here and it appears in this dropdown automatically.'} <button type="button" class="btn" id="goTextfsm">Go to TextFSM Parsers</button></p>`}
  ${rows||'<p class="muted">No command yet — add one below.</p>'}
  <div class="row"><button type="button" class="btn" id="gAddCmd">+ Add command</button></div>`}
 function editGroup(g){if(!g)return;g=normalizeCollector({groups:[g]}).groups[0];if(!g.id)g.id=newClientId('grp');
  editingGroup=JSON.parse(JSON.stringify(g));if(!editingGroup.commands.length)editingGroup.commands=[{command:'',parser_id:''}];
+ editingGroupParserSig=parsersForGroup(editingGroup.id).map(x=>x.id).join(',');
  const isNew=!collector.groups.some(x=>x.id===g.id);renderGroups();
  $('groupEdit').innerHTML=`<form class="frame" id="gf"><h2>${isNew?'New group':'Edit group — '+esc(g.name)}</h2><div class="grid">
  <label>Name<input type="text" id="gName" value="${esc(g.name)}"></label>
@@ -990,7 +993,7 @@ function editGroup(g){if(!g)return;g=normalizeCollector({groups:[g]}).groups[0];
  $('groupEdit').onclick=e=>{const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit();editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
  const go=$('goTextfsm');if(go)go.onclick=()=>show('parsers');
  $('gDiscard').onclick=()=>{const orig=collector.groups.find(x=>x.id===editingGroup.id);orig?editGroup(orig):$('newGroup').onclick()};
- $('gCancel').onclick=()=>{editingGroup=null;$('groupEdit').innerHTML='';renderGroups()};
+ $('gCancel').onclick=()=>{editingGroup=null;editingGroupParserSig='';$('groupEdit').innerHTML='';renderGroups()};
  const del=$('gDelete');if(del)del.onclick=async()=>{if(!confirm('Delete group?'))return;
   try{const r=await fetch('/api/collector/groups/'+encodeURIComponent(editingGroup.id),{method:'DELETE'});
    if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
@@ -1008,8 +1011,8 @@ function syncGroupEdit(){if(!editingGroup)return;editingGroup.name=$('gName').va
  editingGroup.priority=+$('gPriority').value||100;
  editingGroup.hardware_regex=globRegex(editingGroup.model);editingGroup.version_regex='';
  editingGroup.sensitive_commands_acknowledged=$('gSensitiveAck')?.checked||false;
- editingGroup.commands=editingGroup.commands.map((m,i)=>({command:document.querySelector(`[data-gcmd="${i}"]`)?.value.trim()||'',
-  parser_id:document.querySelector(`[data-gparser="${i}"]`)?.value||''})).filter(m=>m.command)}
+ editingGroup.commands=editingGroup.commands.map((m,i)=>({command:document.querySelector(`[data-gcmd="${i}"]`)?.value.trim()??m.command,
+  parser_id:document.querySelector(`[data-gparser="${i}"]`)?.value??m.parser_id})).filter(m=>m.command)}
 // Unidentified Devices — POC stuck form
 function rawBlocks(outputs){return (outputs||[]).map((o,i)=>`<div class="rawhead"><b>Command ${i+1}: ${esc(o.command)}</b><button type="button" class="btn" data-copyraw="${i}">Copy raw</button></div><pre class="rawout" data-rawblock="${i}">${esc(o.raw||o.error||'')}</pre>`).join('')||'<p class="muted">No raw output.</p>'}
 function renderUnidentified(){$('unCount').textContent=collector.unidentified.length?'('+collector.unidentified.length+')':'';

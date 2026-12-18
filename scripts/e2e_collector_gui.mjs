@@ -104,6 +104,19 @@ code += `
   assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v1_e2e_admin/,
     'group parser in dropdown');
 
+  // Parser saved while Edit form is open appears on return, no second Edit click,
+  // and unsaved edits in the open form survive the refresh
+  $('gName').value = 'Unsaved Name'; $('gTag').value = 'ios-xe';
+  $('gModel').value = '*'; $('gMin').value = ''; $('gMax').value = ''; $('gPriority').value = '100';
+  server.parsers.push({ id: 'p9', name: 'cisco_show_lldp_neighbors_v9_e2e_admin',
+    vendor: 'Cisco', command: 'show lldp neighbors', custom_tag: 'e2e',
+    username: 'admin', version: 9, group_ids: ['g1'], template: null });
+  await loadCollector();
+  assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v9_e2e_admin/,
+    'new parser auto-appears in open Edit dropdown');
+  assert.equal(editingGroup.name, 'Unsaved Name', 'unsaved edit preserved on auto-refresh');
+  assert.match($('groupEdit').innerHTML, /value="Unsaved Name"/, 'unsaved name still in form');
+
   // New group: save twice -> one group, stable id (update, not duplicate)
   $('newGroup').onclick();
   const clientId = editingGroup.id;
@@ -126,7 +139,7 @@ code += `
     'new parser visible in saved list');
   assert.match($('parserMsg').textContent, /Added/, 'parser save message');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, group update');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, group update');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);
