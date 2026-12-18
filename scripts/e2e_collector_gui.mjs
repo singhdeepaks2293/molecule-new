@@ -15,7 +15,11 @@ assert(start >= 0 && end > start, 'collector UI section found');
 const viewsStart = html.indexOf("const UI_VERSION=");
 const viewsEnd = html.indexOf("for(const g of['Network'", viewsStart);
 assert(viewsStart >= 0 && viewsEnd > viewsStart, 'navigation section found');
-let code = html.slice(viewsStart, viewsEnd) + html.slice(start, end);
+const confirmStart = html.indexOf('let confirmResolve=');
+const confirmEnd = html.indexOf('function parsedTargets()', confirmStart);
+assert(confirmStart >= 0 && confirmEnd > confirmStart, 'in-page confirm helper found');
+let code = html.slice(confirmStart, confirmEnd) +
+  html.slice(viewsStart, viewsEnd) + html.slice(start, end);
 
 // ---- fake DOM ----
 class El {
@@ -23,7 +27,14 @@ class El {
     this.id = id; this.innerHTML = ''; this.textContent = ''; this.value = '';
     this.checked = false; this.disabled = false; this.dataset = {};
     this.style = {}; this.children = []; this.options = [];
-    this.classList = { add() {}, remove() {}, toggle(c,force) { return !!force; }, contains() { return false; } };
+    this._classes = new Set();
+    this.classList = {
+      add: c => this._classes.add(c),
+      remove: c => this._classes.delete(c),
+      toggle: (c, force) => { const on = force === undefined ? !this._classes.has(c) : !!force;
+        on ? this._classes.add(c) : this._classes.delete(c); return on; },
+      contains: c => this._classes.has(c),
+    };
   }
   setAttribute() {} getAttribute() { return null; } focus() {}
   querySelector() { return null; } querySelectorAll() { return []; }
@@ -40,6 +51,7 @@ $('parserTemplate').value = 'Value NEIGHBOR (\\S+)\n\nStart\n  ^neighbor ${NEIGH
 $('groupSearch').value = '';
 
 const document = {
+  activeElement: null,
   querySelectorAll: () => [],
   querySelector: () => null,
 };
@@ -50,7 +62,6 @@ const loadDevices = () => {};
 const loadVault = () => {}, loadUsers = () => {}, loadRoles = () => {};
 const loadSessions = () => {}, loadMfa = () => {}, loadLogs = () => {};
 const loadEvents = () => {}, loadProfiles = () => {};
-const confirm = () => true;
 
 // ---- fake API state: deliberately partial/legacy-shaped ----
 let server = {
@@ -73,6 +84,19 @@ const api = async (path, body) => {
     ix >= 0 ? server.groups[ix] = g : server.groups.push(g);
     return { ok: true, group: g };
   }
+  if (path === '/api/collector/groups/delete') {
+    const deleted = server.groups.filter(g => body.ids.includes(g.id)).map(g => g.id);
+    server.groups = server.groups.filter(g => !body.ids.includes(g.id));
+    server.parsers.forEach(x => { x.group_ids = (x.group_ids || []).filter(id => !body.ids.includes(id)); });
+    return { ok: true, deleted: deleted.length, deleted_ids: deleted };
+  }
+  if (path === '/api/collector/parsers/delete') {
+    const deleted = server.parsers.filter(x => body.ids.includes(x.id)).map(x => x.id);
+    server.parsers = server.parsers.filter(x => !body.ids.includes(x.id));
+    server.groups.forEach(g => (g.commands || []).forEach(m => {
+      if (body.ids.includes(m.parser_id)) m.parser_id = ''; }));
+    return { ok: true, deleted: deleted.length, deleted_ids: deleted };
+  }
   if (path === '/api/collector/parsers') {
     const p = { id: 'p' + (server.parsers.length + 1), name: 'cisco_show_lldp_neighbors_v2_e2e_admin',
                 version: 2, records: [{ NEIGHBOR: 'switch2' }], ...body };
@@ -85,6 +109,20 @@ const fetch = async (path, opts) => {
   if (path === '/health') {
     assert.equal(opts?.cache, 'no-store', 'version check bypasses cache');
     return { ok: true, status: 200, json: async () => ({ ui_version: 'test-version' }) };
+  }
+  if (opts?.method === 'DELETE') {
+    if (path.startsWith('/api/collector/groups/')) {
+      const id = decodeURIComponent(path.slice('/api/collector/groups/'.length));
+      server.groups = server.groups.filter(g => g.id !== id);
+      server.parsers.forEach(x => { x.group_ids = (x.group_ids || []).filter(g => g !== id); });
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (path.startsWith('/api/collector/parsers/')) {
+      const id = decodeURIComponent(path.slice('/api/collector/parsers/'.length));
+      server.parsers = server.parsers.filter(x => x.id !== id);
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    throw new Error('unexpected DELETE ' + path);
   }
   assert.equal(path, '/api/collector/state');
   assert.equal(opts?.cache, 'no-store', 'collector state bypasses cache');
@@ -100,6 +138,15 @@ assert.ok(html.includes('id="uiStale"'), 'stale UI banner exists');
 const frontendRs = fs.readFileSync(new URL('../src/bin/frontend.rs', import.meta.url), 'utf8');
 assert.ok(frontendRs.includes('Cache-Control: no-store'), 'server sends no-store');
 assert.ok(frontendRs.includes('"ui_version": ui_version()'), 'health reports ui_version');
+// Deletes use the in-page modal, never browser dialogs.
+assert.ok(html.includes('id="confirmOverlay"'), 'in-page confirm modal exists');
+assert.ok(html.includes('role="alertdialog"'), 'confirm modal is an alertdialog');
+assert.ok(!html.includes("confirm('"), 'no window.confirm delete dialogs');
+assert.ok(!html.includes('alert('), 'no alert dialogs');
+assert.ok(html.includes('id="groupDeleteSelected"'), 'bulk group delete button');
+assert.ok(html.includes('id="parserDeleteSelected"'), 'bulk parser delete button');
+assert.ok(frontendRs.includes('"/api/collector/groups/delete"'), 'bulk group delete API');
+assert.ok(frontendRs.includes('"/api/collector/parsers/delete"'), 'bulk parser delete API');
 
 // ---- drive the real GUI code ----
 code += `
@@ -232,7 +279,90 @@ code += `
   assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v2_e2e_admin/,
     'exact seq: saved parser in dropdown on tab return');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update');
+  // In-page confirm + bulk delete: tick groups/parsers, Cancel deletes
+  // nothing, Delete removes only ticked items (keep the lab-tested ones).
+  const evt = map => ({ target: { closest: sel => map[sel] || null } });
+  server.groups.push(
+    { id: 'bulk-keep', name: 'Lab Tested Keep', os_tag: 'eos', commands: [] },
+    { id: 'bulk-drop1', name: 'Bulk Drop 1', os_tag: 'eos', commands: [] },
+    { id: 'bulk-drop2', name: 'Bulk Drop 2', os_tag: 'eos', commands: [] });
+  server.parsers.push(
+    { id: 'p-bulk-keep', name: 'lab_tested_keep_parser', vendor: 'Arista',
+      command: 'show version', custom_tag: 'lab', username: 'admin', version: 1,
+      group_ids: ['bulk-keep', 'bulk-drop1'], template: null },
+    { id: 'p-bulk-drop', name: 'bulk_drop_parser', vendor: 'Arista',
+      command: 'show version', custom_tag: 'lab', username: 'admin', version: 1,
+      group_ids: ['bulk-drop1'], template: null });
+  await loadCollector();
+  assert.match($('groupList').innerHTML, /data-gselect="bulk-drop1"/, 'group delete checkbox');
+  assert.match($('parserList').innerHTML, /data-pselect="p-bulk-drop"/, 'parser delete checkbox');
+  for (const id of ['bulk-drop1', 'bulk-drop2'])
+    await $('groupList').onchange(evt({ '[data-gselect]': { dataset: { gselect: id }, checked: true } }));
+  assert.equal(selectedDeleteGroups.size, 2, 'two groups ticked');
+  assert.equal($('groupDeleteSelected').disabled, false, 'bulk group delete enabled');
+  assert.match($('groupDeleteSelected').textContent, /\(2\)/, 'bulk group count');
+  let pending = $('groupDeleteSelected').onclick(); await flush();
+  assert.equal($('confirmOverlay').classList.contains('hidden'), false, 'confirm modal opens');
+  assert.match($('confirmTitle').textContent, /Delete 2 Device Group/, 'modal title');
+  assert.match($('confirmList').innerHTML, /Bulk Drop 1/, 'modal lists ticked group');
+  assert.ok(!$('confirmList').innerHTML.includes('Lab Tested Keep'), 'modal excludes keeper');
+  $('confirmCancel').onclick(); await pending;
+  assert.ok(server.groups.some(g => g.id === 'bulk-drop1'), 'cancel deletes nothing');
+  pending = $('groupDeleteSelected').onclick(); await flush();
+  $('confirmOk').onclick(); await pending;
+  assert.ok(!server.groups.some(g => g.id.startsWith('bulk-drop')), 'bulk groups deleted');
+  assert.ok(server.groups.some(g => g.id === 'bulk-keep'), 'unticked group kept');
+  assert.equal(selectedDeleteGroups.size, 0, 'group selection cleared');
+  assert.deepEqual(server.parsers.find(x => x.id === 'p-bulk-keep').group_ids, ['bulk-keep'],
+    'parser assignment to deleted group cleaned');
+
+  $('parserList').onchange(evt({ '[data-pselect]': { dataset: { pselect: 'p-bulk-drop' }, checked: true } }));
+  assert.equal(selectedDeleteParsers.size, 1, 'one parser ticked');
+  pending = $('parserDeleteSelected').onclick(); await flush();
+  assert.match($('confirmList').innerHTML, /bulk_drop_parser/, 'modal lists ticked parser');
+  $('confirmCancel').onclick(); await pending;
+  assert.ok(server.parsers.some(x => x.id === 'p-bulk-drop'), 'parser cancel deletes nothing');
+  pending = $('parserDeleteSelected').onclick(); await flush();
+  $('confirmOk').onclick(); await pending;
+  assert.ok(!server.parsers.some(x => x.id === 'p-bulk-drop'), 'bulk parser deleted');
+  assert.ok(server.parsers.some(x => x.id === 'p-bulk-keep'), 'unticked parser kept');
+  assert.equal(selectedDeleteParsers.size, 0, 'parser selection cleared');
+
+  // Select-all ticks everything; unticking the keeper leaves the rest.
+  $('groupSelectAll').onchange({ target: { checked: true } });
+  assert.equal(selectedDeleteGroups.size, collector.groups.length, 'select all groups');
+  await $('groupList').onchange(evt({ '[data-gselect]': { dataset: { gselect: 'bulk-keep' }, checked: false } }));
+  assert.ok(!selectedDeleteGroups.has('bulk-keep'), 'keeper unticked after select all');
+  $('groupSelectAll').onchange({ target: { checked: false } });
+  assert.equal(selectedDeleteGroups.size, 0, 'select-all off clears groups');
+
+  // Single deletes also go through the modal: parser, group, identify rule.
+  pending = $('parserList').onclick(evt({ '[data-pdel]': { dataset: { pdel: 'p-bulk-keep' } } }));
+  await flush(); $('confirmCancel').onclick(); await pending;
+  assert.ok(server.parsers.some(x => x.id === 'p-bulk-keep'), 'single parser cancel keeps');
+  pending = $('parserList').onclick(evt({ '[data-pdel]': { dataset: { pdel: 'p-bulk-keep' } } }));
+  await flush(); $('confirmOk').onclick(); await pending;
+  assert.ok(!server.parsers.some(x => x.id === 'p-bulk-keep'), 'single parser deleted');
+
+  editGroup(collector.groups.find(g => g.id === 'bulk-keep'));
+  pending = $('gDelete').onclick(); await flush();
+  assert.match($('confirmList').innerHTML, /Lab Tested Keep/, 'single group modal lists group');
+  $('confirmCancel').onclick(); await pending;
+  assert.ok(server.groups.some(g => g.id === 'bulk-keep'), 'single group cancel keeps');
+  pending = $('gDelete').onclick(); await flush();
+  $('confirmOk').onclick(); await pending;
+  assert.ok(!server.groups.some(g => g.id === 'bulk-keep'), 'single group deleted');
+  assert.equal(editingGroup, null, 'edit form closed after group delete');
+
+  const rulesBefore = collector.identify.length;
+  pending = $('identifyList').onclick(evt({ '[data-iddel]': { dataset: { iddel: String(rulesBefore - 1) } } }));
+  await flush(); $('confirmCancel').onclick(); await pending;
+  assert.equal(collector.identify.length, rulesBefore, 'identify cancel keeps rule');
+  pending = $('identifyList').onclick(evt({ '[data-iddel]': { dataset: { iddel: String(rulesBefore - 1) } } }));
+  await flush(); $('confirmOk').onclick(); await pending; await flush();
+  assert.equal(collector.identify.length, rulesBefore - 1, 'identify rule deleted via modal');
+
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

@@ -255,6 +255,43 @@ try:
     check("command-parser mapping persisted",
           [g for g in st["groups"] if g["id"]=="grp-e2e-gui"][0]["commands"][0]["parser_id"]==pid,
           st["groups"])
+    # bulk delete groups/parsers: one call, references cleaned, keeper stays
+    for gid,name in [("grp-bulk-keep","Bulk Keep"),("grp-bulk-drop","Bulk Drop")]:
+        c,v=req("POST",FE+"/api/collector/groups",
+          {"id":gid,"name":name,"vendor":"Cisco","os_tag":"ios-xe",
+           "version_regex":"","hardware_regex":"",
+           "commands":[{"command":"show lldp neighbors","parser_id":""}]})
+        assert c==200,v
+    c,v=req("POST",FE+"/api/collector/parsers/delete",{"ids":[]})
+    check("bulk delete empty ids rejected", c==400, v)
+    c,v=req("POST",FE+"/api/collector/parsers/delete",{"ids":[pid]},token="viewer-token")
+    check("bulk delete viewer forbidden", c==403, v)
+    c,v=req("POST",FE+"/api/collector/parsers/delete",{"ids":[pid,"missing-parser"]})
+    check("bulk delete parser counts existing only", c==200 and v.get("deleted")==1, v)
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    check("bulk parser delete clears mappings",
+          not any(p["id"]==pid for p in st["parsers"])
+          and all(m.get("parser_id")!=pid for g in st["groups"] for m in g.get("commands",[])),
+          st["groups"])
+    c,v=req("POST",FE+"/api/collector/parsers",
+      {"vendor":"Cisco","command":"show lldp neighbors","custom_tag":"bulk-keep",
+       "template":"Value NEIGHBOR (\\S+)\n\nStart\n  ^neighbor ${NEIGHBOR}$$ -> Record",
+       "raw":"neighbor switch2","group_ids":["grp-bulk-keep","grp-bulk-drop"]})
+    assert c==200,v
+    keep_pid=v["parser"]["id"]
+    c,v=req("POST",FE+"/api/collector/groups/delete",{"ids":["grp-bulk-drop","grp-e2e-gui"]})
+    check("bulk delete groups", c==200 and v.get("deleted")==2, v)
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    check("bulk group delete keeps keeper and cleans parser assignment",
+          any(g["id"]=="grp-bulk-keep" for g in st["groups"])
+          and not any(g["id"] in ("grp-bulk-drop","grp-e2e-gui") for g in st["groups"])
+          and [p for p in st["parsers"] if p["id"]==keep_pid][0]["group_ids"]==["grp-bulk-keep"],
+          st)
+    c,v=req("GET",FE+"/api/events?limit=100"); assert c==200
+    check("bulk delete events emitted",
+          any(e["type"]=="parser.deleted" and e["data"].get("bulk") for e in v["events"])
+          and sum(e["type"]=="device_group.deleted" and e["data"].get("bulk") for e in v["events"])>=2,
+          v["events"][-10:])
     # retry error+skipped on identify save: bad gets exactly one more login
     before=sum("admin@10.0.0.12" in l for l in loglines())
     c,st=req("GET",FE+"/api/collector/state")

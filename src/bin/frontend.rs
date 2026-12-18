@@ -336,6 +336,43 @@ fn save_collector(v:&Value)->Result<(),String>{
  let f=collector_file();let tmp=f.with_extension(format!("json.tmp-{}",new_id("w")));
  std::fs::write(&tmp,serde_json::to_string_pretty(v).unwrap()).map_err(|e|e.to_string())?;
  std::fs::rename(&tmp,&f).map_err(|e|e.to_string())}
+/// Bulk-delete request ids: non-empty array of non-empty strings, deduped.
+fn delete_ids(body:&Value)->Result<Vec<String>,String>{
+ let arr=body["ids"].as_array().ok_or("ids array required")?;
+ let mut ids:Vec<String>=Vec::new();
+ for v in arr{let id=v.as_str().map(str::trim).filter(|x|!x.is_empty())
+   .ok_or("ids must be non-empty strings")?;
+  if !ids.iter().any(|x|x==id){ids.push(id.to_string())}}
+ if ids.is_empty(){return Err("select at least one item to delete".into())}
+ Ok(ids)}
+/// Delete groups in one state save; parsers keep existing but lose the
+/// assignment to deleted groups. Returns ids that actually existed.
+fn delete_groups(st:&mut Value,ids:&[String])->Vec<String>{
+ let before=st["groups"].as_array().cloned().unwrap_or_default();
+ let deleted:Vec<String>=before.iter()
+  .filter_map(|g|g["id"].as_str()).filter(|id|ids.iter().any(|x|x==id))
+  .map(str::to_string).collect();
+ st["groups"]=json!(before.into_iter()
+  .filter(|g|!ids.iter().any(|id|g["id"].as_str()==Some(id))).collect::<Vec<_>>());
+ if let Some(parsers)=st["parsers"].as_array_mut(){
+  for parser in parsers{
+   if let Some(group_ids)=parser["group_ids"].as_array_mut(){
+    group_ids.retain(|id|!ids.iter().any(|x|id.as_str()==Some(x)))}}}
+ deleted}
+/// Delete parsers in one state save; command mappings to them become raw-only.
+/// Returns ids that actually existed.
+fn delete_parsers(st:&mut Value,ids:&[String])->Vec<String>{
+ let before=st["parsers"].as_array().cloned().unwrap_or_default();
+ let deleted:Vec<String>=before.iter()
+  .filter_map(|x|x["id"].as_str()).filter(|id|ids.iter().any(|x|x==id))
+  .map(str::to_string).collect();
+ st["parsers"]=json!(before.into_iter()
+  .filter(|x|!ids.iter().any(|id|x["id"].as_str()==Some(id))).collect::<Vec<_>>());
+ if let Some(groups)=st["groups"].as_array_mut(){
+  for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
+   for m in cmds{if ids.iter().any(|id|m["parser_id"].as_str()==Some(id)){
+    m["parser_id"]=json!("")}}}}}
+ deleted}
 fn run_commands(dev:&Value,commands:&[String])->Result<Vec<Value>,String>{
  let body=json!({"ip":dev["ip"],"profile_id":dev["credential_profile_id"],
   "via":dev["via"],"jump_ip":dev["jump_ip"],"jump_port":dev["jump_port"],
@@ -685,10 +722,19 @@ fn handle(mut stream: TcpStream, store: Store) {
               respond_json(&mut stream,200,&json!({"ok":true,"group":g}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
+        if method=="POST" && path=="/api/collector/groups/delete" {
+            let ids=match delete_ids(&body){Ok(x)=>x,Err(e)=>
+              return respond_json(&mut stream,400,&json!({"error":e}))};
+            let mut st=load_collector();let deleted=delete_groups(&mut st,&ids);
+            return match save_collector(&st){Ok(())=>{
+              for id in &deleted{emit("device_group.deleted",&new_id("group"),
+                json!({"group_id":id,"bulk":true,"bulk_count":deleted.len()}))}
+              respond_json(&mut stream,200,&json!({"ok":true,"deleted":deleted.len(),"deleted_ids":deleted}))}
+             Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
         if method=="DELETE" && path.starts_with("/api/collector/groups/") {
             let id=path.trim_start_matches("/api/collector/groups/").to_string();
-            let mut st=load_collector();
-            st["groups"]=json!(st["groups"].as_array().cloned().unwrap_or_default().into_iter().filter(|g|g["id"].as_str()!=Some(&id)).collect::<Vec<_>>());
+            let mut st=load_collector();delete_groups(&mut st,std::slice::from_ref(&id));
             return match save_collector(&st){Ok(())=>{emit("device_group.deleted",&new_id("group"),json!({"group_id":id}));
               respond_json(&mut stream,200,&json!({"ok":true}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
@@ -720,13 +766,19 @@ fn handle(mut stream: TcpStream, store: Store) {
               respond_json(&mut stream,200,&json!({"ok":true,"parser":parser}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
+        if method=="POST" && path=="/api/collector/parsers/delete" {
+            let ids=match delete_ids(&body){Ok(x)=>x,Err(e)=>
+              return respond_json(&mut stream,400,&json!({"error":e}))};
+            let mut st=load_collector();let deleted=delete_parsers(&mut st,&ids);
+            return match save_collector(&st){Ok(())=>{
+              for id in &deleted{emit("parser.deleted",&new_id("parser"),
+                json!({"parser_id":id,"bulk":true,"bulk_count":deleted.len()}))}
+              respond_json(&mut stream,200,&json!({"ok":true,"deleted":deleted.len(),"deleted_ids":deleted}))}
+             Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
         if method=="DELETE" && path.starts_with("/api/collector/parsers/") {
             let id=path.trim_start_matches("/api/collector/parsers/").to_string();
-            let mut st=load_collector();
-            st["parsers"]=json!(st["parsers"].as_array().cloned().unwrap_or_default().into_iter().filter(|p|p["id"].as_str()!=Some(&id)).collect::<Vec<_>>());
-            // clear mappings to deleted parser
-            if let Some(groups)=st["groups"].as_array_mut(){for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
-              for m in cmds{if m["parser_id"].as_str()==Some(&id){m["parser_id"]=json!("")}}}}}
+            let mut st=load_collector();delete_parsers(&mut st,std::slice::from_ref(&id));
             return match save_collector(&st){Ok(())=>{emit("parser.deleted",&new_id("parser"),json!({"parser_id":id}));
               respond_json(&mut stream,200,&json!({"ok":true}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
@@ -942,6 +994,25 @@ mod tests {
         assert!(page.contains(&ui_version()), "served page shows its version");
         assert_eq!(ui_version(), ui_version());
         assert_eq!(ui_version().len(), 12);
+    }
+    #[test]
+    fn bulk_delete_groups_parsers_cleans_references() {
+        let mut st = json!({
+          "groups":[
+            {"id":"g1","name":"keep","commands":[{"command":"show version","parser_id":"p1"}]},
+            {"id":"g2","name":"drop","commands":[{"command":"show version","parser_id":"p2"}]}],
+          "parsers":[
+            {"id":"p1","name":"keep-parser","group_ids":["g1","g2"]},
+            {"id":"p2","name":"drop-parser","group_ids":["g2"]}]});
+        assert_eq!(delete_ids(&json!({"ids":["g2","g2"]})).unwrap(), vec!["g2"]);
+        assert!(delete_ids(&json!({"ids":[]})).is_err());
+        assert!(delete_ids(&json!({"ids":[""]})).is_err());
+        assert_eq!(delete_groups(&mut st, &["g2".into(), "missing".into()]), vec!["g2"]);
+        assert_eq!(st["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(st["parsers"][0]["group_ids"], json!(["g1"]));
+        assert_eq!(delete_parsers(&mut st, &["p1".into()]), vec!["p1"]);
+        assert_eq!(st["groups"][0]["commands"][0]["parser_id"], "");
+        assert_eq!(st["parsers"].as_array().unwrap().len(), 1);
     }
     #[test]
     fn iso_utc_known_dates() {

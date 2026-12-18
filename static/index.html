@@ -96,6 +96,16 @@ input.invalid{border-color:var(--bad)}
 @media (prefers-color-scheme:dark){.btn.primary{color:#0d1b24}}
 .btn.primary:hover{filter:brightness(1.08)}
 .btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.danger{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:600}
+@media (prefers-color-scheme:dark){.btn.danger{color:#2b0d10}}
+.confirm-overlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:grid;place-items:center;padding:18px;z-index:50}
+.confirm-card{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);padding:18px;width:min(520px,100%);max-height:calc(100vh - 36px);overflow:auto}
+.confirm-card h2{margin:0 0 8px;font-size:17px}.confirm-card p{margin:0;color:var(--muted)}
+.confirm-list{margin:12px 0 0;padding-left:20px;max-height:220px;overflow:auto}
+.confirm-list li{overflow-wrap:anywhere;margin:3px 0}
+.bulkbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.bulkbar label{display:flex;gap:7px;align-items:center;color:var(--text);font-size:13px;font-weight:600}
+.bulkbar input,.bulkcheck{width:17px;height:17px;accent-color:var(--highlight);margin:0;vertical-align:middle}
 .status{color:var(--muted);font-size:13px}
 .status.ok{color:var(--ok)} .status.bad{color:var(--bad)}
 
@@ -524,7 +534,10 @@ pre.rawout{user-select:text;cursor:text;border:1px solid var(--border);margin-to
     <div id="groupsPane">
       <div id="groupMsgBox"></div>
       <div class="frame"><h2>Device groups</h2><p class="muted">A device joins a group only after Identify regex has filled vendor, OS, version and hardware — if any one is missing it stays stuck and never reaches these groups. <b>Click Edit on a group:</b> the group rule <b>and</b> its Command ↔ Parser mapping open together in one form below the list — commands are typed once there, and the list stays compact with no separate mapping panel taking space.</p>
-      <div class="scroll"><table><thead><tr><th style="width:38px">On</th><th>Group</th><th class="hideS">Rule</th><th class="hideS">Commands → parser (one-to-one)</th><th class="hideS">Matches now</th><th style="width:76px"></th></tr></thead><tbody id="groupList"></tbody></table></div>
+      <div class="bulkbar"><label><input type="checkbox" id="groupSelectAll"> Select all groups</label>
+      <button type="button" class="btn danger" id="groupDeleteSelected" disabled>Delete selected groups (0)</button>
+      <span class="status" id="groupBulkMsg" role="status"></span></div>
+      <div class="scroll"><table><thead><tr><th style="width:38px">Select</th><th style="width:38px">On</th><th>Group</th><th class="hideS">Rule</th><th class="hideS">Commands → parser (one-to-one)</th><th class="hideS">Matches now</th><th style="width:76px"></th></tr></thead><tbody id="groupList"></tbody></table></div>
       <p><button class="btn p" id="newGroup">New group</button> <span class="status" id="groupMsg"></span></p></div>
       <div id="groupEdit"></div>
     </div>
@@ -573,7 +586,11 @@ Start
     <div class="err" id="parserMsg" role="alert"></div>
     <p><button type="submit" class="btn p" id="parserSave">Save parser as</button></p>
     </form>
-    <div class="frame"><h2 id="savedParsersTitle">Saved TextFSM parsers (0)</h2><div id="parserList"></div><div id="parserDetail"></div></div>
+    <div class="frame"><h2 id="savedParsersTitle">Saved TextFSM parsers (0)</h2>
+    <div class="bulkbar"><label><input type="checkbox" id="parserSelectAll"> Select all parsers</label>
+    <button type="button" class="btn danger" id="parserDeleteSelected" disabled>Delete selected parsers (0)</button>
+    <span class="status" id="parserBulkMsg" role="status"></span></div>
+    <div id="parserList"></div><div id="parserDetail"></div></div>
    </section>
    <section id="viewUsers" class="hidden">
     <h1>Users</h1><p class="sub">Identity accounts and roles. Admin only.</p>
@@ -626,6 +643,17 @@ Start
    </section>
   </main>
 </div>
+<div class="confirm-overlay hidden" id="confirmOverlay">
+ <div class="confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
+  <h2 id="confirmTitle">Delete?</h2>
+  <p id="confirmBody"></p>
+  <ul class="confirm-list hidden" id="confirmList"></ul>
+  <div class="row">
+   <button type="button" class="btn" id="confirmCancel">Cancel</button>
+   <button type="button" class="btn danger" id="confirmOk">Delete</button>
+  </div>
+ </div>
+</div>
 
 <script>
 const $=id=>document.getElementById(id);let mode='direct',devices=[],filter='all',expanded=null,job=null,poll=null;
@@ -641,6 +669,30 @@ function targetAddrs(tok){const m=tok.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)(?:\/(\d
  const[start,end]=prefix<31?[net+1,net+count-1]:[net,net+count];
  const out=[];for(let a=start;a<end;a++)out.push(a>>>0);return out}
 function esc(x){return String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+// In-page delete confirmation (never window.confirm): one reusable modal,
+// Cancel is focused first so Enter/Space cannot delete by accident.
+let confirmResolve=null,confirmReturnFocus=null;
+function closeConfirm(v){$('confirmOverlay').classList.add('hidden');
+ const r=confirmResolve;confirmResolve=null;
+ if(confirmReturnFocus?.focus)confirmReturnFocus.focus();confirmReturnFocus=null;
+ if(r)r(v)}
+function askConfirm({title='Delete?',body='',items=[],confirmLabel='Delete'}={}){
+ if(confirmResolve)closeConfirm(false);
+ $('confirmTitle').textContent=title;$('confirmBody').textContent=body;
+ $('confirmList').innerHTML=items.map(x=>`<li>${esc(x)}</li>`).join('');
+ $('confirmList').classList.toggle('hidden',!items.length);
+ $('confirmOk').textContent=confirmLabel;
+ confirmReturnFocus=document.activeElement||null;
+ $('confirmOverlay').classList.remove('hidden');
+ $('confirmCancel').focus();
+ return new Promise(r=>{confirmResolve=r})}
+$('confirmCancel').onclick=()=>closeConfirm(false);
+$('confirmOk').onclick=()=>closeConfirm(true);
+$('confirmOverlay').onclick=e=>{if(e.target===$('confirmOverlay'))closeConfirm(false)};
+$('confirmOverlay').onkeydown=e=>{if(e.key==='Escape')closeConfirm(false);
+ if(e.key==='Tab'){const first=$('confirmCancel'),last=$('confirmOk');
+  if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}
+  else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}}};
 function parsedTargets(){const t=$('targets').value.split(/[,;\s]+/).filter(Boolean);
  const seenTok=new Set(),seenAddr=new Set();let sub=0,single=0,invalid=0,dup=0,over=false,chips='';
  for(const tok of t){const addrs=targetAddrs(tok);
@@ -682,7 +734,7 @@ $('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList
  }catch(e){$('scanBtn').disabled=false;$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
 $('cancelBtn').onclick=async()=>{if(job)await api('/api/scan/'+job+'/cancel',{})};
 $('selectReady').onclick=()=>{devices.forEach(d=>d.selected=!!d.ssh);render()};
-$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents()}catch(e){alert(e.message)}};
+$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents()}catch(e){$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
 const UI_VERSION='__UI_VERSION__';
 async function checkUiVersion(){try{const h=await(await fetch('/health',{cache:'no-store'})).json();
  if(h.ui_version&&UI_VERSION!=='__UI_VERSION__'&&h.ui_version!==UI_VERSION)$('uiStale').classList.remove('hidden')}catch(e){}}
@@ -724,7 +776,10 @@ $('devBody').onclick=async e=>{const v=e.target.closest('[data-devview]'),c=e.ta
  if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});setTimeout(loadDevices,1000)}};
 $('devDetail').onclick=async e=>{const c=e.target.closest('[data-collect]'),b=e.target.closest('[data-del]');
  if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});setTimeout(loadDevices,1000);return}
- if(b){await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});openDevice=null;loadDevices()}};
+ if(b){const d=importedDevices.find(x=>x.ip===b.dataset.del);
+  if(!await askConfirm({title:'Remove device?',body:'Remove this device from Molecule? Discovery can import it again later.',
+   items:[(d?.hostname?d.hostname+' · ':'')+b.dataset.del],confirmLabel:'Remove device'}))return;
+  await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});openDevice=null;loadDevices()}};
 async function loadEvents(){try{const r=await fetch('/api/events?limit=20');const d=await r.json();
  $('events').textContent=(d.events||[]).slice().reverse().map(e=>`#${e.seq} ${e.ts} ${e.type}`+(e.data&&e.data.ip?' '+e.data.ip:'')+(e.data&&e.data.found!=null?' found='+e.data.found:'')+(e.data&&e.data.error?' — '+e.data.error:'')).join('\n')||'No events yet.'}catch(e){}}
 
@@ -769,9 +824,14 @@ $('profAdd').onclick=async()=>{const m=$('profMsg');const t=$('profType').value;
   loadVault();loadEvents()}
  catch(e){m.className='status bad';m.textContent=e.message}};
 $('profBody').onclick=async e=>{const b=e.target.closest('[data-profdel]');if(!b)return;
- if(!confirm('Delete this credential profile?'))return;
+ const p=profiles.find(x=>x.id===b.dataset.profdel);
+ if(!await askConfirm({title:'Delete credential profile?',
+  body:'Devices and jump hosts using this profile will no longer be able to lease it.',
+  items:[(p?.name||b.dataset.profdel)+(p?.type?' ('+p.type+')':'')],confirmLabel:'Delete profile'}))return;
  const r=await fetch('/api/vault/profiles/'+b.dataset.profdel,{method:'DELETE'});
- const d=await r.json();if(!r.ok){alert(d.error||r.status);return}loadVault();loadEvents()};
+ const d=await r.json().catch(()=>({}));
+ if(!r.ok){$('profMsg').className='status bad';$('profMsg').textContent=d.error||r.status;return}
+ loadVault();loadEvents()};
 
 // ---- login / identity ----
 let me=null,perms=[],mfaToken=null,logCat='',lastLogs=[];
@@ -825,7 +885,12 @@ $('usersBody').onclick=async e=>{const b=e.target.closest('button');if(!b)return
  if(b.dataset.disable!==undefined&&b.hasAttribute('data-disable'))await fetch('/api/iam/users/'+b.dataset.disable,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({disabled:b.dataset.v==='1'})});
  else if(b.dataset.mfareset)await api('/api/iam/users/'+b.dataset.mfareset+'/mfa-reset',{});
  else if(b.dataset.unlock)await api('/api/iam/users/'+b.dataset.unlock+'/unlock',{});
- else if(b.dataset.deluser){if(!confirm('Delete user '+b.dataset.deluser+'?'))return;await fetch('/api/iam/users/'+b.dataset.deluser,{method:'DELETE'})}
+ else if(b.dataset.deluser){
+  if(!await askConfirm({title:'Delete user?',body:'This removes the account and its sessions.',
+   items:[b.dataset.deluser],confirmLabel:'Delete user'}))return;
+  const r=await fetch('/api/iam/users/'+b.dataset.deluser,{method:'DELETE'});
+  if(!r.ok){const d=await r.json().catch(()=>({}));$('userMsg').className='status bad';
+   $('userMsg').textContent=d.error||r.status;return}}
  else return;loadUsers()};
 async function loadSessions(){try{const d=await(await fetch('/api/iam/sessions')).json();
  const t=x=>new Date(x*1000).toLocaleString();
@@ -849,7 +914,7 @@ $('logsRefresh').onclick=loadLogs;
 $('logsDownload').onclick=async()=>{try{await api('/api/logs/exported',{count:lastLogs.length,category:logCat||'all'})}catch(e){}const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lastLogs,null,2)],{type:'application/json'}));a.download='molecule-logs.json';a.click()};
 // ---- Collector UI ----
 // Exact Molecule SSH Collector POC fields/colors/layout, wired to real APIs.
-let collector={identify:[],groups:[],parsers:[],unidentified:[],username:''},selectedGroups=new Set(),editingGroup=null,editingGroupParserSig='',collectorLoadSeq=0;
+let collector={identify:[],groups:[],parsers:[],unidentified:[],username:''},selectedGroups=new Set(),selectedDeleteGroups=new Set(),selectedDeleteParsers=new Set(),editingGroup=null,editingGroupParserSig='',collectorLoadSeq=0;
 $('uiVersion').textContent='UI '+UI_VERSION;$('uiReload').onclick=()=>location.reload();
 let groupTab='groups',editingIdentify=null,identifyDraft=null,groupMsgText='',parserViewId=null,parserPreview={records:[],errors:[]},parserTestSeq=0,importedDevices=[],openDevice=null;
 const asArr=x=>Array.isArray(x)?x:[],asObj=x=>x&&typeof x==='object'&&!Array.isArray(x)?x:{},asStr=x=>x==null?'':String(x);
@@ -876,6 +941,8 @@ async function loadCollector(forceEditRefresh=false){const seq=++collectorLoadSe
  if(!r.ok)throw new Error(d.error||('collector state HTTP '+r.status));
  if(seq!==collectorLoadSeq)return collector;
  collector=normalizeCollector(d);selectedGroups=new Set([...selectedGroups].filter(id=>collector.groups.some(g=>g.id===id)));
+ selectedDeleteGroups=new Set([...selectedDeleteGroups].filter(id=>collector.groups.some(g=>g.id===id)));
+ selectedDeleteParsers=new Set([...selectedDeleteParsers].filter(id=>collector.parsers.some(x=>x.id===id)));
  $('parserUser').value=collector.username||me?.username||'';renderCollector(forceEditRefresh);testParserPreview();return collector}
  catch(e){if(seq===collectorLoadSeq){const msg='Collector load failed: '+e.message;$('groupMsg').textContent=msg;$('identifyMsg').textContent=msg;$('parserMsg').textContent=msg}return collector}}
 $('gtabIdentify').onclick=()=>{groupTab='identify';renderCollector()};
@@ -931,13 +998,18 @@ function renderIdentifyEdit(){const box=$('identifyEdit');if(editingIdentify===n
   catch(err){$('idErr').textContent=err.message;btn.disabled=false}}}
 async function saveIdentifyRules(msg){try{await api('/api/collector/identify',{identify:collector.identify});await loadCollector();$('identifyMsg').textContent=msg}
  catch(e){$('identifyMsg').textContent=e.message;await loadCollector()}}
-$('identifyList').onclick=e=>{const ed=e.target.closest('[data-idedit]'),up=e.target.closest('[data-idup]'),dn=e.target.closest('[data-iddown]'),del=e.target.closest('[data-iddel]');
+$('identifyList').onclick=async e=>{const ed=e.target.closest('[data-idedit]'),up=e.target.closest('[data-idup]'),dn=e.target.closest('[data-iddown]'),del=e.target.closest('[data-iddel]');
  if(ed){editingIdentify=+ed.dataset.idedit;identifyDraft=JSON.parse(JSON.stringify(collector.identify[editingIdentify]));
   const stuck=collector.unidentified.find(d=>d.identity?.rule_id===identifyDraft.id);
   identifyDraft.test_output=stuck?(stuck.identify_outputs||[]).map(o=>o.raw||'').join('\n'):'';renderIdentify();$('idCmds')?.focus();return}
  if(up&&+up.dataset.idup>0){const i=+up.dataset.idup;[collector.identify[i-1],collector.identify[i]]=[collector.identify[i],collector.identify[i-1]];saveIdentifyRules('✓ rule moved')}
  else if(dn&&+dn.dataset.iddown<collector.identify.length-1){const i=+dn.dataset.iddown;[collector.identify[i+1],collector.identify[i]]=[collector.identify[i],collector.identify[i+1]];saveIdentifyRules('✓ rule moved')}
- else if(del&&confirm('Delete Identify rule?')){collector.identify.splice(+del.dataset.iddel,1);editingIdentify=null;identifyDraft=null;saveIdentifyRules('✓ rule deleted')}};
+ else if(del){const i=+del.dataset.iddel,r=collector.identify[i];
+  if(!await askConfirm({title:'Delete Identify rule?',
+   body:'Devices matching only this rule will stay Unidentified until another rule fills vendor, OS, version and hardware.',
+   items:[(r?.name||'Rule '+(i+1))+' · '+(r?.os_tag||'')+' · '+((r?.commands||[]).join(', '))],
+   confirmLabel:'Delete rule'}))return;
+  collector.identify.splice(i,1);editingIdentify=null;identifyDraft=null;saveIdentifyRules('✓ rule deleted')}};
 $('identifyList').onchange=e=>{const t=e.target.closest('[data-iton]');if(t){collector.identify[+t.dataset.iton].enabled=t.checked;saveIdentifyRules('✓ saved')}};
 $('addIdentify').onclick=()=>{editingIdentify=-1;identifyDraft={id:'rule-'+Date.now(),name:'New rule',commands:['show version',''],match_words:[],os_tag:'junos',enabled:true,regex:{vendor:'',os:'',version:'',hardware:''},test_output:''};
  renderIdentify();$('identifyMsg').textContent='';$('idCmds')?.focus()};
@@ -945,19 +1017,49 @@ $('addIdentify').onclick=()=>{editingIdentify=-1;identifyDraft={id:'rule-'+Date.
 const parsersForGroup=id=>collector.parsers.filter(p=>p.group_ids.map(String).includes(String(id)));
 const parserById=id=>collector.parsers.find(p=>p.id===id);
 function mappedIn(parserId){const out=[];collector.groups.forEach(g=>g.commands.forEach(m=>{if(m.parser_id===parserId)out.push(g.name+': '+m.command)}));return out}
+function renderBulkControls(){
+ const gAll=$('groupSelectAll'),gBtn=$('groupDeleteSelected');
+ if(gAll){gAll.checked=collector.groups.length>0&&selectedDeleteGroups.size===collector.groups.length;
+  gAll.indeterminate=selectedDeleteGroups.size>0&&selectedDeleteGroups.size<collector.groups.length;
+  gAll.disabled=!collector.groups.length}
+ if(gBtn){gBtn.disabled=!selectedDeleteGroups.size;
+  gBtn.textContent='Delete selected groups ('+selectedDeleteGroups.size+')'}
+ const pAll=$('parserSelectAll'),pBtn=$('parserDeleteSelected');
+ if(pAll){pAll.checked=collector.parsers.length>0&&selectedDeleteParsers.size===collector.parsers.length;
+  pAll.indeterminate=selectedDeleteParsers.size>0&&selectedDeleteParsers.size<collector.parsers.length;
+  pAll.disabled=!collector.parsers.length}
+ if(pBtn){pBtn.disabled=!selectedDeleteParsers.size;
+  pBtn.textContent='Delete selected parsers ('+selectedDeleteParsers.size+')'}}
 function renderGroups(){
  $('groupMsgBox').innerHTML=groupMsgText&&!editingGroup?`<p class="note" ${groupMsgText.startsWith('✓')?'style="background:var(--okbg);color:var(--ok)"':''}>${esc(groupMsgText)}</p>`:'';
  $('groupList').innerHTML=collector.groups.map(g=>{const matches=importedDevices.filter(d=>d.group_id===g.id||d.group_name===g.name);
   return `<tr${editingGroup&&editingGroup.id===g.id?' style="background:var(--soft)"':''}>
+  <td><input class="bulkcheck" type="checkbox" data-gselect="${g.id}" ${selectedDeleteGroups.has(g.id)?'checked':''} aria-label="Select group ${esc(g.name)} for deletion"></td>
   <td><input type="checkbox" data-gon="${g.id}" ${g.enabled?'checked':''} aria-label="Enable group"></td>
   <td>${esc(g.name)}${editingGroup&&editingGroup.id===g.id?' <span class="pill ok">editing — mapping in form below</span>':''}<br><span class="muted">priority ${g.priority} · ${parsersForGroup(g.id).length} saved parser(s) for this group</span></td>
   <td class="mono hideS">${esc(osName(g.os_tag))} <span class="pill">${esc(g.os_tag)}</span><br>model ${esc(g.model||'*')}${g.min_version||g.max_version?`<br>${esc(g.min_version||'any')} to ${esc(g.max_version||'any')}`:''}</td>
   <td class="mono hideS">${g.commands.map(m=>esc(m.command)+' → '+(m.parser_id?esc(parserById(m.parser_id)?.name||m.parser_id):'<span class="pill warn">no parser (raw only)</span>')).join('<br>')||'—'}</td>
   <td class="hideS">${matches.map(d=>esc(d.hostname||d.ip)).join('<br>')||'—'}</td>
-  <td><button class="btn p editbtn" data-gedit="${g.id}">Edit</button></td></tr>`}).join('')||'<tr><td colspan="6"><div class="empty">No groups.</div></td></tr>'}
+  <td><button class="btn p editbtn" data-gedit="${g.id}">Edit</button></td></tr>`}).join('')||'<tr><td colspan="7"><div class="empty">No groups.</div></td></tr>';renderBulkControls()}
 $('groupList').onclick=e=>{const ed=e.target.closest('[data-gedit]');if(ed)editGroup(collector.groups.find(g=>g.id===ed.dataset.gedit))};
-$('groupList').onchange=async e=>{const t=e.target.closest('[data-gon]');if(!t)return;const g=collector.groups.find(x=>x.id===t.dataset.gon);if(!g)return;
+$('groupList').onchange=async e=>{const sel=e.target.closest('[data-gselect]');
+ if(sel){sel.checked?selectedDeleteGroups.add(sel.dataset.gselect):selectedDeleteGroups.delete(sel.dataset.gselect);
+  renderBulkControls();return}
+ const t=e.target.closest('[data-gon]');if(!t)return;const g=collector.groups.find(x=>x.id===t.dataset.gon);if(!g)return;
  g.enabled=t.checked;try{await api('/api/collector/groups',g);groupMsgText='✓ saved '+g.name;await loadCollector()}catch(err){groupMsgText=err.message;await loadCollector()}};
+$('groupSelectAll').onchange=e=>{selectedDeleteGroups=e.target.checked?new Set(collector.groups.map(g=>g.id)):new Set();
+ renderGroups()};
+$('groupDeleteSelected').onclick=async()=>{const groups=collector.groups.filter(g=>selectedDeleteGroups.has(g.id));
+ if(!groups.length)return;
+ if(!await askConfirm({title:'Delete '+groups.length+' Device Group(s)?',
+  body:'Only the ticked groups are deleted. Parsers stay saved, but their assignment to these groups is removed. Devices in these groups will need another matching group on recollect.',
+  items:groups.map(g=>g.name+' · '+g.os_tag),confirmLabel:'Delete '+groups.length+' group(s)'}))return;
+ const btn=$('groupDeleteSelected');btn.disabled=true;
+ try{const d=await api('/api/collector/groups/delete',{ids:groups.map(g=>g.id)});
+  if(editingGroup&&groups.some(g=>g.id===editingGroup.id)){editingGroup=null;editingGroupParserSig='';$('groupEdit').innerHTML=''}
+  selectedDeleteGroups.clear();groupMsgText='✓ deleted '+(d.deleted??groups.length)+' group(s)';
+  $('groupBulkMsg').textContent=groupMsgText;await loadCollector()}
+ catch(err){$('groupBulkMsg').textContent=err.message;renderBulkControls()}};
 const newClientId=p=>p+'-'+(globalThis.crypto?.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(16).slice(2));
 $('newGroup').onclick=()=>editGroup({id:newClientId('grp'),name:'',vendor:'',os_tag:'junos',enabled:true,priority:100,model:'*',min_version:'',max_version:'',version_regex:'',hardware_regex:'',commands:[{command:'',parser_id:''}],sensitive_commands_acknowledged:false});
 function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidden=collector.parsers.length-avail.length;
@@ -1011,10 +1113,14 @@ function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m
  const go=$('goTextfsm');if(go)go.onclick=()=>show('parsers');
  $('gDiscard').onclick=()=>{const orig=collector.groups.find(x=>x.id===editingGroup.id);orig?editGroup(orig):$('newGroup').onclick()};
  $('gCancel').onclick=()=>{editingGroup=null;editingGroupParserSig='';$('groupEdit').innerHTML='';renderGroups()};
- const del=$('gDelete');if(del)del.onclick=async()=>{if(!confirm('Delete group?'))return;
+ const del=$('gDelete');if(del)del.onclick=async()=>{
+  if(!await askConfirm({title:'Delete Device Group?',
+   body:'Parsers stay saved, but their assignment to this group is removed. Devices in this group will need another matching group on recollect.',
+   items:[editingGroup.name+' · '+editingGroup.os_tag],confirmLabel:'Delete group'}))return;
   try{const r=await fetch('/api/collector/groups/'+encodeURIComponent(editingGroup.id),{method:'DELETE'});
    if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
-   editingGroup=null;$('groupEdit').innerHTML='';groupMsgText='✓ group deleted';await loadCollector()}catch(err){$('gMsg').textContent=err.message}};
+   selectedDeleteGroups.delete(editingGroup.id);
+   editingGroup=null;editingGroupParserSig='';$('groupEdit').innerHTML='';groupMsgText='✓ group deleted';await loadCollector()}catch(err){$('gMsg').textContent=err.message}};
  $('gf').onsubmit=async e=>{e.preventDefault();syncGroupEdit();const btn=$('gSave');if(btn.disabled)return;btn.disabled=true;
   try{const d=await api('/api/collector/groups',editingGroup);const saved=normalizeCollector({groups:[d.group||editingGroup]}).groups[0];
    const ix=collector.groups.findIndex(x=>x.id===saved.id);ix>=0?collector.groups[ix]=saved:collector.groups.push(saved);
@@ -1121,15 +1227,16 @@ $('tff').onsubmit=async e=>{e.preventDefault();const btn=$('parserSave');if(btn.
  catch(err){$('parserMsg').style.color='';$('parserMsg').textContent=err.message}finally{btn.disabled=false;updateParserSave()}};
 function renderParsers(){$('parserSave').disabled=false;$('parserCount').textContent=collector.parsers.length?'('+collector.parsers.length+')':'';
  $('savedParsersTitle').textContent=`Saved TextFSM parsers (${collector.parsers.length})`;
- if(!collector.parsers.length){$('parserList').innerHTML='<p class="muted">No parser saved yet.</p>';$('parserDetail').innerHTML='';return}
- $('parserList').innerHTML=`<div class="scroll"><table><tr><th>Saved parser</th><th>Vendor / command</th><th>Version</th><th class="hideS">Custom tag</th><th class="hideS">Created by</th><th>Device Group(s)</th><th></th></tr>
- ${collector.parsers.map(p=>{const mapped=mappedIn(p.id);return `<tr><td class="mono"><b>${esc(p.name)}</b><br><span class="muted">${(p.records||[]).length} record(s) in live test</span></td>
+ if(!collector.parsers.length){$('parserList').innerHTML='<p class="muted">No parser saved yet.</p>';$('parserDetail').innerHTML='';renderBulkControls();return}
+ $('parserList').innerHTML=`<div class="scroll"><table><tr><th style="width:38px">Select</th><th>Saved parser</th><th>Vendor / command</th><th>Version</th><th class="hideS">Custom tag</th><th class="hideS">Created by</th><th>Device Group(s)</th><th></th></tr>
+ ${collector.parsers.map(p=>{const mapped=mappedIn(p.id);return `<tr><td><input class="bulkcheck" type="checkbox" data-pselect="${p.id}" ${selectedDeleteParsers.has(p.id)?'checked':''} aria-label="Select parser ${esc(p.name)} for deletion"></td><td class="mono"><b>${esc(p.name)}</b><br><span class="muted">${(p.records||[]).length} record(s) in live test</span></td>
  <td>${esc(p.vendor)}<br><code>${esc(p.command)}</code></td>
  <td><span class="pill ok">v${p.version}</span><br><span class="muted">system</span></td>
  <td class="hideS mono">${esc(p.custom_tag)}</td><td class="hideS mono">${esc(p.username)}</td>
  <td>${p.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join('<br>')||'—'}<br>${mapped.length?'<span class="pill ok">mapped 1 : 1</span><br><span class="muted mono">'+mapped.map(esc).join('<br>')+'</span>':'<span class="pill warn">not mapped yet</span><br><span class="muted">Click Edit on that group in Device Groups — mapping is inside Edit (it appears only in that group\'s dropdown)</span>'}</td>
  <td><button type="button" class="btn" data-pview="${p.id}">${parserViewId===p.id?'Hide':'View'}</button> <button type="button" class="btn" data-pload="${p.id}">Load as new version</button> <button type="button" class="btn" data-pcopy="${p.id}">Copy name</button> <button type="button" class="btn" data-pdel="${p.id}">Delete</button></td></tr>`}).join('')}
  </table></div>`;
+ renderBulkControls();
  const vp=collector.parsers.find(p=>p.id===parserViewId);
  $('parserDetail').innerHTML=vp?`<h3 class="mono">${esc(vp.name)}</h3><p class="muted">Vendor <b>${esc(vp.vendor)}</b> · command <code>${esc(vp.command)}</code> · version <b>v${vp.version}</b> (system) · custom tag <b>${esc(vp.custom_tag)}</b> · created by <b>${esc(vp.username)}</b> · Device Group(s): <b>${vp.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join(', ')}</b> · Command ↔ parser mapping: <b>${mappedIn(vp.id).length?mappedIn(vp.id).map(esc).join('; '):'not mapped yet — map it one-to-one in Device Groups'}</b></p>
  <div class="two"><div><h3>TextFSM template</h3><pre>${esc(vp.template)}</pre></div><div><h3>Sample raw output</h3><pre>${esc(vp.raw)}</pre></div></div>
@@ -1138,6 +1245,23 @@ function renderParsers(){$('parserSave').disabled=false;$('parserCount').textCon
   $('parserViewPreview').innerHTML=`<h3>Live test — records parsed from sample raw output</h3><p><span class="pill ok">✓ ${(vp.records||[]).length} record(s)</span> <span class="muted">columns: ${cols.map(esc).join(', ')}</span></p>
   <div class="scroll"><table><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr>${(vp.records||[]).map(r=>`<tr>${cols.map(c=>`<td class="mono">${esc(Array.isArray(r[c])?r[c].join(', '):r[c]??'')}</td>`).join('')}</tr>`).join('')}</table></div>
   <details><summary>Records as JSON</summary><pre>${esc(JSON.stringify(vp.records||[],null,2))}</pre></details>`}}
+$('parserList').onchange=e=>{const sel=e.target.closest('[data-pselect]');if(!sel)return;
+ sel.checked?selectedDeleteParsers.add(sel.dataset.pselect):selectedDeleteParsers.delete(sel.dataset.pselect);
+ renderBulkControls()};
+$('parserSelectAll').onchange=e=>{selectedDeleteParsers=e.target.checked?new Set(collector.parsers.map(p=>p.id)):new Set();
+ renderParsers()};
+$('parserDeleteSelected').onclick=async()=>{const parsers=collector.parsers.filter(p=>selectedDeleteParsers.has(p.id));
+ if(!parsers.length)return;
+ if(!await askConfirm({title:'Delete '+parsers.length+' TextFSM parser(s)?',
+  body:'Only the ticked parsers are deleted. Any Command ↔ Parser mapping using them becomes raw-only.',
+  items:parsers.map(p=>p.name),confirmLabel:'Delete '+parsers.length+' parser(s)'}))return;
+ const btn=$('parserDeleteSelected');btn.disabled=true;
+ try{const d=await api('/api/collector/parsers/delete',{ids:parsers.map(p=>p.id)});
+  if(parsers.some(p=>p.id===parserViewId))parserViewId=null;
+  selectedDeleteParsers.clear();
+  $('parserBulkMsg').textContent='✓ deleted '+(d.deleted??parsers.length)+' parser(s)';
+  await loadCollector()}
+ catch(err){$('parserBulkMsg').textContent=err.message;renderBulkControls()}};
 $('parserList').onclick=async e=>{const v=e.target.closest('[data-pview]'),load=e.target.closest('[data-pload]'),copy=e.target.closest('[data-pcopy]'),d=e.target.closest('[data-pdel]');
  if(v){parserViewId=parserViewId===v.dataset.pview?null:v.dataset.pview;renderParsers();return}
  if(load){const p=collector.parsers.find(x=>x.id===load.dataset.pload);if(!p)return;
@@ -1146,10 +1270,16 @@ $('parserList').onclick=async e=>{const v=e.target.closest('[data-pview]'),load=
   renderGroupPicker();updateParserSave();testParserPreview();window.scrollTo({top:0,behavior:'smooth'});return}
  if(copy){const p=collector.parsers.find(x=>x.id===copy.dataset.pcopy);
   try{await navigator.clipboard.writeText(p.name);copy.textContent='Copied'}catch(_){$('parserMsg').textContent=p.name}return}
- if(d&&confirm('Delete parser?')){try{const r=await fetch('/api/collector/parsers/'+encodeURIComponent(d.dataset.pdel),{method:'DELETE'});
-  if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
-  collector.parsers=collector.parsers.filter(p=>p.id!==d.dataset.pdel);if(parserViewId===d.dataset.pdel)parserViewId=null;
-  renderParsers();await loadCollector()}catch(err){$('parserMsg').textContent=err.message}}};
+ if(d){const p=collector.parsers.find(x=>x.id===d.dataset.pdel);
+  if(!await askConfirm({title:'Delete TextFSM parser?',
+   body:'Any Command ↔ Parser mapping using it becomes raw-only.',
+   items:[p?.name||d.dataset.pdel],confirmLabel:'Delete parser'}))return;
+  try{const r=await fetch('/api/collector/parsers/'+encodeURIComponent(d.dataset.pdel),{method:'DELETE'});
+   if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
+   collector.parsers=collector.parsers.filter(x=>x.id!==d.dataset.pdel);
+   selectedDeleteParsers.delete(d.dataset.pdel);
+   if(parserViewId===d.dataset.pdel)parserViewId=null;
+   renderParsers();await loadCollector()}catch(err){$('parserMsg').textContent=err.message}}};
 boot();
 </script>
 </body>
