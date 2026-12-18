@@ -440,9 +440,14 @@ fn collect_device(ip:String,actor_name:String){
   "version":identity["version"],"hardware":identity["hardware"],"os_tag":identity["os_tag"]}));
  let group=molecule_new::collector::match_group(&state,&identity).cloned();
  let Some(group)=group else{
+  // Logs must say WHY each group rejected the device, not just os_tag.
+  let rejections=molecule_new::collector::group_rejections(&state,&identity);
   update_device(&ip,|d|{d["collection_status"]=json!("stuck");d["identity_status"]=json!("identified");
-   d["identity"]=identity.clone();d["identify_missing"]=json!(["device_group"])});
-  emit("device.no_group",&corr,json!({"ip":ip,"os_tag":identity["os_tag"]}));return};
+   d["identity"]=identity.clone();d["identify_missing"]=json!(["device_group"]);
+   d["group_rejections"]=rejections.clone()});
+  emit("device.no_group",&corr,json!({"ip":ip,"vendor":identity["vendor"],"os":identity["os"],
+   "os_tag":identity["os_tag"],"version":identity["version"],"hardware":identity["hardware"],
+   "rejections":rejections}));return};
  let mappings=group["commands"].as_array().cloned().unwrap_or_default();
  let cmds:Vec<String>=mappings.iter().filter_map(|m|m["command"].as_str().map(|x|x.to_string())).collect();
  let outs=match run_commands(&dev,&cmds){Ok(o)=>o,Err(e)=>{
@@ -473,7 +478,7 @@ fn collect_device(ip:String,actor_name:String){
   d["identity"]=identity.clone();d["vendor"]=identity["vendor"].clone();d["os"]=identity["os"].clone();
   d["os_version"]=identity["version"].clone();d["hardware"]=identity["hardware"].clone();
   d["group_id"]=group["id"].clone();d["group_name"]=group["name"].clone();
-  d["identify_missing"]=json!([]);d["snapshots"]=json!(snapshots)});
+  d["identify_missing"]=json!([]);d["group_rejections"]=json!([]);d["snapshots"]=json!(snapshots)});
  emit("collection.completed",&corr,json!({"ip":ip,"group_id":group["id"],"status":status,
   "commands":cmds.len()}));
 }

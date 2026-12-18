@@ -264,10 +264,19 @@ device.unidentified, device.no_group, identify.updated,
 device_group.saved/deleted, parser.created/deleted.
 
 Collector safety (bug-fix round):
-- Group match is by specificity (hardware regex > version regex > OS tag
-  > vendor): Catalyst 9300 (`C9300` + `17.x`) beats generic All IOS-XE
-  regardless of group order; already-seeded empty Catalyst regexes are
-  repaired on load (user edits kept).
+- Group match is by specificity (hardware regex > exact/glob model >
+  version regex > bounded version range > OS tag > vendor): Catalyst
+  9300 (`C9300` + `17.x`) beats generic All IOS-XE and an exact-model
+  group beats a generic `model *` group, regardless of group order;
+  already-seeded empty Catalyst regexes are repaired on load (user
+  edits kept). OS tag is the authoritative gate — the group form has
+  no vendor field (vendor is derived from the tag), so a Drones EOS
+  lab router (vendor `Drones`, os_tag `eos`, model `DRN-7050X`,
+  version `0.1`) matches the EOS group despite its stored vendor
+  `Arista`; vendor only gates groups with no OS tag. When nothing
+  matches, `device.no_group` carries the identity plus per-group
+  rejection `reasons` (disabled/model/version/os_tag/vendor/regex),
+  also stored on the device as `group_rejections`.
 - Device-store mutations are serialized (lock + single-row Postgres
   upsert, unique temp files); one in-flight collection per device, so
   parallel imports cannot overwrite each other's identity/snapshots.

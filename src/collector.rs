@@ -174,11 +174,18 @@ pub fn evaluate_rule(rule:&Value,raw:&str)->(bool,Value,Vec<String>){
      _ if !(f=="hardware"&&rule["id"].as_str()==Some("linux"))=>missing.push(f.to_string()),
      _=>{}}}
  (matched,id,missing)}
-pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
- let groups=state["groups"].as_array()?;
- // Specificity tuple: hardware regex > version regex > os_tag > vendor.
- // A group that pins hardware/version always beats a generic group, so
- // Catalyst 9300 (C9300 + 17.x) wins over All IOS-XE regardless of order.
+/// Evaluate one group against an identity: (rejection reasons, specificity).
+/// Empty reasons = eligible. Specificity (higher wins at equal priority):
+/// hardware regex > exact/glob model > version regex > bounded version
+/// range > OS tag > vendor.
+///
+/// OS tag is the authoritative gate: the GUI group form has no vendor
+/// field (vendor is derived from the OS tag, e.g. eos -> Arista), so a
+/// vendor mismatch must NOT reject a device whose OS tag matches exactly
+/// — a Drones EOS lab router (vendor Drones, os_tag eos) belongs in the
+/// EOS group. Vendor only gates groups with no OS tag, and otherwise is
+/// a specificity tie-breaker.
+fn evaluate_group(g:&Value,identity:&Value)->(Vec<String>,(i32,i32,i32,i32,i32,i32)){
  let ver_cmp=|a:&str,b:&str|{let n=|x:&str|x.split(|c:char|!c.is_ascii_digit())
    .filter(|p|!p.is_empty()).filter_map(|p|p.parse::<u64>().ok()).collect::<Vec<_>>();
   let (x,y)=(n(a),n(b));for i in 0..x.len().max(y.len()){
@@ -188,22 +195,61 @@ pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
   let re=pat.split('*').map(regex::escape).collect::<Vec<_>>().join(".*");
   regex::RegexBuilder::new(&format!("^{re}$")).case_insensitive(true).build()
    .map(|r|r.is_match(val)).unwrap_or(false)};
- let mut best:Option<(&Value,i64,(i32,i32,i32,i32))>=None;
+ let field=|k:&str|identity[k].as_str().unwrap_or("").trim();
+ let (vendor_id,hardware,ver)=(field("vendor"),field("hardware"),field("version"));
+ // Identity os_tag wins; fall back to the raw OS string ("eos").
+ let tag_id=if field("os_tag").is_empty(){field("os")}else{field("os_tag")};
+ let mut reasons=vec![];let mut spec=(0,0,0,0,0,0);
+ if g["enabled"].as_bool()==Some(false){reasons.push("group disabled".into())}
+ let model=g["model"].as_str().unwrap_or("*").trim();
+ if !glob_match(model,hardware){
+  reasons.push(format!("model '{model}' does not match hardware '{hardware}'"))}
+ else{spec.1=if model.is_empty()||model=="*"{0}else if model.contains('*'){1}else{2}}
+ let min=g["min_version"].as_str().unwrap_or("").trim();
+ let max=g["max_version"].as_str().unwrap_or("").trim();
+ if !min.is_empty()&&ver_cmp(ver,min)==std::cmp::Ordering::Less{
+  reasons.push(format!("version {ver} below minimum {min}"))}
+ if !max.is_empty()&&ver_cmp(ver,max)==std::cmp::Ordering::Greater{
+  reasons.push(format!("version {ver} above maximum {max}"))}
+ spec.3=(!min.is_empty() as i32)+(!max.is_empty() as i32);
+ let vendor=g["vendor"].as_str().unwrap_or("").trim();
+ let tag=g["os_tag"].as_str().unwrap_or("").trim();
+ if !tag.is_empty(){
+  if tag.eq_ignore_ascii_case(tag_id){spec.4=1}
+  else{reasons.push(format!("os_tag '{tag}' != device os_tag '{tag_id}'"))}}
+ if !vendor.is_empty(){
+  if vendor.eq_ignore_ascii_case(vendor_id){spec.5=1}
+  else if tag.is_empty(){
+   reasons.push(format!("vendor '{vendor}' != device vendor '{vendor_id}'"))}}
+ // else: vendor mismatch with an OS-tag gate is not a rejection (above).
+ let vr=g["version_regex"].as_str().unwrap_or("").trim();
+ if !vr.is_empty(){
+  if capture(vr,ver).is_some(){spec.2=1}
+  else{reasons.push(format!("version_regex '{vr}' does not match version '{ver}'"))}}
+ let hr=g["hardware_regex"].as_str().unwrap_or("").trim();
+ if !hr.is_empty(){
+  if capture(hr,hardware).is_some(){spec.0=1}
+  else{reasons.push(format!("hardware_regex '{hr}' does not match hardware '{hardware}'"))}}
+ (reasons,spec)}
+/// Why every group rejected this identity (eligible groups omitted).
+/// Emitted with device.no_group so Logs explain the stuck device instead
+/// of only naming its OS tag.
+pub fn group_rejections(state:&Value,identity:&Value)->Value{
+ let mut out=vec![];
+ for g in state["groups"].as_array().cloned().unwrap_or_default(){
+  let (reasons,_)=evaluate_group(&g,identity);
+  if !reasons.is_empty(){
+   out.push(json!({"group_id":g["id"],"group_name":g["name"],"reasons":reasons}))}}
+ json!(out)}
+pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
+ let groups=state["groups"].as_array()?;
+ // Lowest priority number wins; at equal priority the most specific
+ // group wins (exact model DRN-7050X beats generic All EOS model *,
+ // Catalyst 9300 beats All IOS-XE) regardless of group order.
+ let mut best:Option<(&Value,i64,(i32,i32,i32,i32,i32,i32))>=None;
  for g in groups{
-  if g["enabled"].as_bool()==Some(false){continue}
-  if !glob_match(g["model"].as_str().unwrap_or("*"),identity["hardware"].as_str().unwrap_or("")){continue}
-  let min=g["min_version"].as_str().unwrap_or("");let max=g["max_version"].as_str().unwrap_or("");
-  let ver=identity["version"].as_str().unwrap_or("");
-  if !min.is_empty()&&ver_cmp(ver,min)==std::cmp::Ordering::Less{continue}
-  if !max.is_empty()&&ver_cmp(ver,max)==std::cmp::Ordering::Greater{continue}
-  let vendor=g["vendor"].as_str().unwrap_or("");let tag=g["os_tag"].as_str().unwrap_or("");
-  let mut spec=(0,0,0,0);
-  if !vendor.is_empty(){if vendor.eq_ignore_ascii_case(identity["vendor"].as_str().unwrap_or("")){spec.3=1}else{continue}}
-  if !tag.is_empty(){if tag.eq_ignore_ascii_case(identity["os_tag"].as_str().unwrap_or("")){spec.2=1}else{continue}}
-  let vr=g["version_regex"].as_str().unwrap_or("");
-  if !vr.is_empty(){if capture(vr,identity["version"].as_str().unwrap_or("")).is_some(){spec.1=1}else{continue}}
-  let hr=g["hardware_regex"].as_str().unwrap_or("");
-  if !hr.is_empty(){if capture(hr,identity["hardware"].as_str().unwrap_or("")).is_some(){spec.0=1}else{continue}}
+  let (reasons,spec)=evaluate_group(g,identity);
+  if !reasons.is_empty(){continue}
   let priority=g["priority"].as_i64().unwrap_or(100);
   if best.map(|(_,p,s)|priority<p||(priority==p&&spec>s)).unwrap_or(true){
    best=Some((g,priority,spec))}}
@@ -532,6 +578,46 @@ mod tests{
   assert_eq!(old["groups"][1]["model"],"C9300*");assert_eq!(old["groups"][1]["priority"],10);
   old["groups"][1]["hardware_regex"]=json!("C9300X");normalize_state(&mut old);
   assert_eq!(old["groups"][1]["hardware_regex"],"C9300X");}
+ #[test]fn drones_eos_lab_matches_eos_group(){
+  // Lab drone: vendor Drones, os/os_tag eos, model DRN-7050X, v0.1.
+  // Seeded/GUI EOS groups carry vendor Arista (derived from os_tag, no
+  // vendor field in the group form) — that must not reject the device.
+  let s=default_state();
+  let id=json!({"vendor":"Drones","os":"eos","os_tag":"eos","version":"0.1","hardware":"DRN-7050X"});
+  assert_eq!(match_group(&s,&id).unwrap()["id"],"all-eos");
+  // os_tag missing but raw OS present still matches exactly.
+  let id2=json!({"vendor":"Drones","os":"EOS","os_tag":"","version":"0.1","hardware":"DRN-7050X"});
+  assert_eq!(match_group(&s,&id2).unwrap()["id"],"all-eos");
+  // Exact-model EOS group appended after generic All EOS wins at equal
+  // priority (specificity), even with GUI-derived vendor Arista.
+  let mut s=default_state();
+  s["groups"].as_array_mut().unwrap().push(json!({"id":"eos-drn","name":"eos",
+   "vendor":"Arista","os_tag":"eos","enabled":true,"priority":100,
+   "model":"DRN-7050X","min_version":"","max_version":"",
+   "version_regex":"","hardware_regex":"","commands":[]}));
+  assert_eq!(match_group(&s,&id).unwrap()["id"],"eos-drn");
+  // Rejections explain every non-matching group; the matching EOS group
+  // is absent and vendor mismatch alone is never a reason.
+  let r=group_rejections(&s,&id);
+  let rows=r.as_array().unwrap();
+  assert!(!rows.iter().any(|x|x["group_id"]=="eos-drn"||x["group_id"]=="all-eos"),"{r}");
+  assert!(rows.iter().all(|x|!x["reasons"].to_string().contains("vendor")),"{r}");
+  let junos=rows.iter().find(|x|x["group_id"]=="all-junos").unwrap();
+  assert!(junos["reasons"].to_string().contains("os_tag 'junos' != device os_tag 'eos'"),"{junos}");
+  // No group at all: reasons carry model/version/os_tag detail.
+  let mut s=default_state();
+  s["groups"]=json!([{"id":"g1","name":"EOS big","vendor":"Arista","os_tag":"eos",
+   "enabled":true,"priority":100,"model":"DCS-*","min_version":"4.0","max_version":"",
+   "version_regex":"","hardware_regex":"","commands":[]},
+   {"id":"g2","name":"Vendor only","vendor":"Arista","os_tag":"",
+   "enabled":false,"priority":100,"model":"*","min_version":"","max_version":"",
+   "version_regex":"","hardware_regex":"","commands":[]}]);
+  assert!(match_group(&s,&id).is_none());
+  let r=group_rejections(&s,&id).to_string();
+  for want in ["model 'DCS-*' does not match hardware 'DRN-7050X'",
+               "version 0.1 below minimum 4.0","group disabled",
+               "vendor 'Arista' != device vendor 'Drones'"]{
+   assert!(r.contains(want),"{want} missing in {r}")}}
  #[test]fn validate_command_exact_linux_allowlist(){
   for ok in ["show version","show running-config","show ip interface brief","display version",
     "get system status","info version","uname -a","cat /etc/os-release","hostname",
