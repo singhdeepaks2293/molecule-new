@@ -99,15 +99,21 @@ pub fn redact_secrets(raw:&str)->String{
   // bare `key <value>` at line end (radius/tacacs/isakmp/ntp forms)
   (r"(?i)^(\s*.*\b(?:radius|tacacs|isakmp|ntp|ospf|isis|vrrp|standby|key-chain).*?\bkey)\s+(?:\d+\s+)?\S+\s*$","$1 <redacted>"),
  ];
- let compiled:Vec<(regex::Regex,&str)>=pats.iter()
-   .filter_map(|(p,r)|regex::Regex::new(p).ok().map(|re|(re,*r))).collect();
+ // Compile once: redaction runs per snapshot on every Devices load,
+ // and recompiling 14 regexes per call stalls the page when a group
+ // save recollects many devices at once.
+ static COMPILED:std::sync::OnceLock<Vec<(regex::Regex,String)>>=
+   std::sync::OnceLock::new();
+ let compiled=COMPILED.get_or_init(||pats.iter()
+   .filter_map(|(p,r)|regex::Regex::new(p).ok()
+     .map(|re|(re,r.to_string()))).collect());
  let mut out=Vec::new();let mut in_key=false;
  for line in raw.lines(){
   let low=line.to_lowercase();
   if low.contains("begin")&&low.contains("private key"){in_key=true;out.push("<redacted private key>".into());continue}
   if in_key{if low.contains("end")&&low.contains("private key"){in_key=false}continue}
   let mut l=line.to_string();
-  for (re,repl) in &compiled{l=re.replace_all(&l,*repl).into_owned()}
+  for (re,repl) in compiled{l=re.replace_all(&l,repl.as_str()).into_owned()}
   out.push(l)}
  let mut s=out.join("\n");if raw.ends_with('\n'){s.push('\n')}s}
 fn rule(id:&str,name:&str,cmds:&[&str],words:&[&str],tag:&str,v:&str,o:&str,ver:&str,hw:&str)->Value{
@@ -295,7 +301,10 @@ pub fn normalize_state(state:&mut Value){
    if let Some(cmds)=g["commands"].as_array_mut(){
     for m in cmds{if !m.is_object(){*m=json!({})}
      ensure_str(m,"command","");ensure_str(m,"parser_id","");
+     // Legacy = no device_tab key stored at all; remember before filling.
+     if m.get("device_tab").is_none(){m["legacy_linking"]=json!(true)}
      ensure_str(m,"device_tab","");
+     if !m["linking_saved"].is_boolean(){m["linking_saved"]=json!(false)}
      if !m["field_map"].is_object(){m["field_map"]=json!({})}
      if let Some(fm)=m["field_map"].as_object_mut(){
       for (_,v) in fm.iter_mut(){if !v.is_string(){*v=json!("")}}}} }
@@ -349,7 +358,17 @@ pub fn normalize_state(state:&mut Value){
       // VERSION -> Platform (observed), VENDOR don't-store. An
       // explicit all-don't-store map on the suggested tab itself is
       // left alone so validation still rejects it.
-      if !linked&&suggested_links
+      // B6: never overwrite a mapping the user saved deliberately
+      // (linking_saved, stamped by the group-save handler). Repair is
+      // only for legacy mappings: no device_tab key stored, an unknown
+      // tab name, or a pre-marker stale suggestion (nothing linked and
+      // the stored tab is not where the fields belong — the lab
+      // show-version-on-Neighbours state, which was never user-saved
+      // with linking; an all-don't-store map cannot pass validation).
+      let deliberate=m["linking_saved"].as_bool()==Some(true)
+        &&m["legacy_linking"].as_bool()!=Some(true)
+        &&device_tab_columns(&tab).is_some();
+      if !deliberate&&!linked&&suggested_links
         &&(device_tab_columns(&tab).is_none()||tab!=suggested_tab||!has_map){
        m["device_tab"]=json!(suggested_tab);
        m["field_map"]=suggested_map;
@@ -357,7 +376,7 @@ pub fn normalize_state(state:&mut Value){
        if device_tab_columns(&tab).is_none(){
         m["device_tab"]=json!(suggested_tab)}
        let tab=m["device_tab"].as_str().unwrap_or("").to_string();
-       if !has_map&&device_tab_columns(&tab).is_some(){
+       if !deliberate&&!has_map&&device_tab_columns(&tab).is_some(){
         m["field_map"]=suggest_field_map(parser,&tab)}}}}}}}}
  // Repair seeded Linux rule: hardware was hostname from uname -a.
  if let Some(rules)=state["identify"].as_array_mut(){
@@ -383,8 +402,11 @@ pub fn normalize_state(state:&mut Value){
     if g["max_version"].as_str().unwrap_or("").is_empty(){g["max_version"]=json!("17.99")}
     if g["priority"].as_i64().unwrap_or(100)==100{g["priority"]=json!(10)}
     if g["hardware_regex"].as_str().unwrap_or("").is_empty(){g["hardware_regex"]=json!("^C9300.*$")}
-    if g["version_regex"].as_str().unwrap_or("").is_empty(){g["version_regex"]=json!(r"^17\.")}}}}}
-
+    if g["version_regex"].as_str().unwrap_or("").is_empty(){g["version_regex"]=json!(r"^17\.")}}}}
+ // legacy_linking is a normalize-time marker only; never persist it.
+ if let Some(groups)=state["groups"].as_array_mut(){
+  for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
+   for m in cmds{if let Some(o)=m.as_object_mut(){o.remove("legacy_linking");}}}}}}
 pub fn parser_name(vendor:&str,command:&str,version:u64,tag:&str,user:&str)->String{
  format!("{}_{}_v{}_{}_{}",slug(vendor),slug(command),version,slug(tag),slug(user))}
 pub fn next_version(state:&Value,vendor:&str,command:&str,tag:&str,user:&str)->u64{
@@ -446,7 +468,7 @@ pub fn default_device_tab(command:&str)->&'static str{
  else if c.contains("route"){"Routes"}
  else if c.contains("running-config")||c.contains("startup-config"){"Config"}
  else if c.contains("access-list")||c.contains("firewall")||c.contains("policy"){"Firewall"}
- else if c.contains("neighbor")||c.contains("cdp")||c.contains("lldp"){"Neighbours"}
+ else if c.contains("neighbor")||c.contains("neighbour")||c.contains("cdp")||c.contains("lldp"){"Neighbours"}
  else{"Overview"}}
 fn suggested_column(tab:&str,field:&str)->Option<&'static str>{
  Some(match (tab,field){
@@ -515,18 +537,27 @@ pub fn transform_records(records:&[Value],tab:&str,field_map:&Value,command:&str
   .filter(|(k,_)|linked.iter().any(|t|*t==format!("{tab}.{k}")))
   .map(|(k,l)|(*k,l.to_string())).collect();
  let cmd=command.to_lowercase();
+ // B5: BGP/OSPF/IS-IS neighbour commands also land in Neighbours, with
+ // the protocol auto-filled from the command (same as CDP/LLDP), since
+ // their parsers rarely carry a protocol field.
+ let auto_proto_value=if cmd.contains("cdp"){Some("CDP")}
+   else if cmd.contains("lldp"){Some("LLDP")}
+   else if cmd.contains("bgp"){Some("BGP")}
+   else if cmd.contains("ospf"){Some("OSPF")}
+   else if cmd.contains("isis")||cmd.contains("is-is"){Some("IS-IS")}
+   else{None};
  let auto_protocol=tab=="Neighbours"&&!cols.iter().any(|(k,_)|*k=="protocol")
-   &&(cmd.contains("cdp")||cmd.contains("lldp"));
+   &&auto_proto_value.is_some();
  if auto_protocol{
   cols.push(("protocol",format!("Protocol (auto: {})",
-    if cmd.contains("cdp"){"CDP"}else{"LLDP"})))}
+    auto_proto_value.unwrap())))}
  let auto_state=tab=="Firewall"&&!cols.iter().any(|(k,_)|*k=="state");
  if auto_state{cols.push(("state","State (auto)".into()))}
  cols.sort_by_key(|(k,_)|catalog.iter().position(|(ck,_)|ck==k).unwrap_or(usize::MAX));
  let rows=records.iter().map(|rec|{
   json!(cols.iter().map(|(k,_)|{
    if *k=="protocol"&&auto_protocol{
-     return json!(if cmd.contains("cdp"){"CDP"}else{"LLDP"})}
+     return json!(auto_proto_value.unwrap_or(""))}
    if *k=="state"&&auto_state{return json!("enabled")}
    let mut src_fields:Vec<(&String,&Value)>=fm.iter()
      .filter(|(_,t)|t.as_str()==Some(&format!("{tab}.{k}"))).collect();
@@ -564,7 +595,7 @@ pub fn build_device_tabs(group:&Value,snapshots:&[Value])->Value{
     "command":m["command"],"parser":snap["parser_name"],
     "parser_id":m["parser_id"],"field_map":m["field_map"]});
   let entry=tabs.entry(tab.to_string()).or_insert_with(||
-    json!({"columns":[],"rows":[],"sources":[]}));
+    json!({"columns":[],"rows":[],"sources":[],"column_sources":{}}));
   // Merge columns in catalog order, remapping existing rows.
   let catalog=device_tab_columns(tab).unwrap();
   let old_cols:Vec<String>=entry["columns"].as_array().cloned().unwrap_or_default()
@@ -585,14 +616,120 @@ pub fn build_device_tabs(group:&Value,snapshots:&[Value])->Value{
    json!(merged.iter().map(|(k,_)|from.iter().position(|x|x==k)
      .and_then(|i|row.get(i).cloned()).unwrap_or(json!("—")))
      .collect::<Vec<_>>())};
-  let mut all_rows:Vec<Value>=entry["rows"].as_array().cloned().unwrap_or_default()
-    .iter().map(|r|remap(r,&old_cols)).collect();
   let from:Vec<String>=new_cols.iter().map(|(k,_)|k.clone()).collect();
-  all_rows.extend(rows.iter().map(|r|remap(r,&from)));
+  if tab=="Overview"{
+   // B4: Overview is ONE merged record. Collapse this command's rows
+   // (first non-empty per column; vlans = union of unique values),
+   // then merge into the single stored row: first command in group
+   // order wins per column, later commands fill empty cells.
+   // column_sources records which command supplied each column.
+   let cell=|row:&Value,k:&str,cols:&[String]|->String{
+     cols.iter().position(|x|x==k)
+       .and_then(|i|row.get(i)).and_then(|v|v.as_str())
+       .unwrap_or("—").to_string()};
+   let mut collapsed:Vec<String>=vec![];
+   for (k,_) in &merged{
+     if k=="vlans"{
+       let mut vals:Vec<String>=vec![];
+       for r in &rows{for v in cell(r,k,&from).split(','){
+         let v=v.trim();if !v.is_empty()&&v!="—"&&!vals.iter().any(|x|x==v){
+           vals.push(v.to_string())}}}
+       collapsed.push(if vals.is_empty(){"—".into()}else{vals.join(", ")});
+     }else{
+       collapsed.push(rows.iter().map(|r|cell(r,k,&from))
+         .find(|v|!v.trim().is_empty()&&v!="—")
+         .unwrap_or_else(||"—".into()));}}
+   let existing:Vec<Value>=entry["rows"].as_array().cloned().unwrap_or_default()
+     .iter().map(|r|remap(r,&old_cols)).collect();
+   let mut merged_row:Vec<Value>=vec![];
+   if !entry["column_sources"].is_object(){entry["column_sources"]=json!({})}
+   for (i,(k,_)) in merged.iter().enumerate(){
+     let old=existing.first().map(|r|cell(r,k,&merged.iter().map(|(k,_)|k.clone()).collect::<Vec<_>>()))
+       .unwrap_or_else(||"—".into());
+     if k=="vlans"{
+       // Union across commands too, first-seen order.
+       let mut vals:Vec<String>=vec![];
+       for src in [&old,&collapsed[i]]{for v in src.split(','){
+         let v=v.trim();if !v.is_empty()&&v!="—"&&!vals.iter().any(|x|x==v){
+           vals.push(v.to_string())}}}
+       if vals.is_empty(){merged_row.push(json!("—"))}
+       else{
+         if old=="—"||old.trim().is_empty(){
+           entry["column_sources"][k]=m["command"].clone();}
+         merged_row.push(json!(vals.join(", ")))}
+     }else if old!="—"&&!old.trim().is_empty(){
+       merged_row.push(json!(old));
+     }else{
+       if collapsed[i]!="—"{
+         entry["column_sources"][k]=m["command"].clone();}
+       merged_row.push(json!(collapsed[i].clone()));}}
+   entry["rows"]=json!([merged_row]);
+  }else{
+   let mut all_rows:Vec<Value>=entry["rows"].as_array().cloned().unwrap_or_default()
+     .iter().map(|r|remap(r,&old_cols)).collect();
+   all_rows.extend(rows.iter().map(|r|remap(r,&from)));
+   entry["rows"]=json!(all_rows);
+  }
   entry["columns"]=json!(merged.iter().map(|(k,l)|json!([k,l])).collect::<Vec<_>>());
-  entry["rows"]=json!(all_rows);
   if let Some(src)=entry["sources"].as_array_mut(){src.push(source)}}
  Value::Object(tabs)}
+/// Non-blocking warnings for a collector state (B4): two commands in one
+/// group linking the same Overview column is allowed — first command
+/// wins — but the user should be told.
+pub fn state_warnings(state:&Value)->Vec<String>{
+ let mut out=vec![];
+ for g in state["groups"].as_array().cloned().unwrap_or_default(){
+  let mut seen:HashMap<String,String>=HashMap::new();
+  for m in g["commands"].as_array().cloned().unwrap_or_default(){
+   if m["device_tab"].as_str()!=Some("Overview"){continue}
+   let cmd=m["command"].as_str().unwrap_or("").to_string();
+   if let Some(fm)=m["field_map"].as_object(){
+    for target in fm.values().filter_map(|v|v.as_str()){
+     if let Some(col)=target.strip_prefix("Overview."){
+      match seen.get(col){
+       Some(first) if *first!=cmd=>out.push(format!(
+         "`{col}` is linked by both `{cmd}` and `{first}`; the first command wins")),
+       Some(_)=>{},
+       None=>{seen.insert(col.to_string(),cmd.clone());}}}}}}}
+ out}
+/// B3: pair each group mapping with its output by command string, not by
+/// position. A command with no output gets an explicit failed entry so
+/// the snapshot list always covers every command.
+pub fn pair_outputs(mappings:&[Value],outputs:&[Value])->Vec<(Value,Value)>{
+ mappings.iter().map(|m|{
+  let cmd=m["command"].as_str().unwrap_or("");
+  let out=outputs.iter().find(|o|o["command"].as_str()==Some(cmd)).cloned()
+    .unwrap_or_else(||json!({"command":cmd,"ok":false,"raw":"",
+      "auth_failed":false,"error":"no output returned"}));
+  (m.clone(),out)}).collect()}
+fn identity_os_tag(d:&Value)->&str{
+ let t=d["identity"]["os_tag"].as_str().unwrap_or("");
+ if t.is_empty(){d["identity"]["os"].as_str().unwrap_or("")}else{t}}
+/// B1: devices to recollect after a group save — its members, stuck
+/// no_group devices the new rules may now match, and any identified
+/// device with the group's OS tag (covers a device still collecting
+/// under old rules that would land in this group when it finishes).
+pub fn recollect_after_group_save(devices:&[Value],group:&Value)->Vec<String>{
+ let group_id=group["id"].as_str().unwrap_or("");
+ let tag=group["os_tag"].as_str().unwrap_or("");
+ devices.iter().filter(|d|
+   d["group_id"].as_str()==Some(group_id)
+   ||(!tag.is_empty()&&identity_os_tag(d).eq_ignore_ascii_case(tag))
+   ||(d["collection_status"].as_str()==Some("stuck")
+     &&d["identify_missing"].as_array().map(|a|
+       a.iter().any(|x|x.as_str()==Some("device_group"))).unwrap_or(false)))
+  .filter_map(|d|d["ip"].as_str().map(str::to_string)).collect()}
+/// B1: devices to recollect after group deletion — former members and
+/// identified devices with a deleted group's OS tag (in-flight
+/// collections may land in the deleted group when they finish), so
+/// they re-match another group or land in no_group with reasons.
+pub fn recollect_after_group_delete(devices:&[Value],deleted:&[String],
+  deleted_os_tags:&[String])->Vec<String>{
+ devices.iter().filter(|d|
+   d["group_id"].as_str().map(|g|deleted.iter().any(|x|x==g)).unwrap_or(false)
+   ||deleted_os_tags.iter().any(|t|!t.is_empty()
+     &&identity_os_tag(d).eq_ignore_ascii_case(t)))
+  .filter_map(|d|d["ip"].as_str().map(str::to_string)).collect()}
 pub fn validate_state(state:&Value)->Result<(),String>{
  for (label,key) in [("Identify rule","identify"),("Device Group","groups"),("parser","parsers")]{
   let mut seen=HashSet::new();
@@ -1090,4 +1227,123 @@ interface GigabitEthernet1/0/1";
   assert!(textfsm_parse("Value X (\\S+)\n\nStart\n  ^${X} -> Record Nope","a").is_err());
   assert!(textfsm_parse("Value X (\\S+)\n\nStart\n  ^${X} -> Frobnicate","a").is_err());
   assert!(textfsm_parse("Value X (\\S+)\n\nStart\n  ^${X} -> Continue Start","a").is_err());}
+ #[test]fn overview_merges_three_commands_one_row(){
+  let group=json!({"id":"g1","name":"Cat","commands":[
+   {"command":"show version","parser_id":"p1","device_tab":"Overview",
+    "field_map":{"VERSION":"Overview.platform","MGMT":"Overview.mgmt_ip"}},
+   {"command":"show inventory","parser_id":"p2","device_tab":"Overview",
+    "field_map":{"MODEL":"Overview.model","SERIAL":"Overview.serial"}},
+   {"command":"show vlan brief","parser_id":"p3","device_tab":"Overview",
+    "field_map":{"VLANS":"Overview.vlans"}},
+   {"command":"show ip interface brief","parser_id":"p4","device_tab":"Overview",
+    "field_map":{"IP_ADDRESS":"Overview.mgmt_ip"}}]});
+  let snaps=vec![
+   json!({"command":"show version","parser_id":"p1","parser_name":"v",
+     "parsed":[{"VERSION":"17.9.4","MGMT":"10.0.0.1/24"}]}),
+   json!({"command":"show inventory","parser_id":"p2","parser_name":"i",
+     "parsed":[{"MODEL":"","SERIAL":"FOC123"},{"MODEL":"C9300-48P","SERIAL":""}]}),
+   json!({"command":"show vlan brief","parser_id":"p3","parser_name":"vl",
+     "parsed":[{"VLANS":"1, 15"},{"VLANS":"15, 20"}]}),
+   json!({"command":"show ip interface brief","parser_id":"p4","parser_name":"ip",
+     "parsed":[{"IP_ADDRESS":"10.9.9.9"}]})];
+  let tabs=build_device_tabs(&group,&snaps);
+  let ov=&tabs["Overview"];
+  assert_eq!(ov["rows"].as_array().unwrap().len(),1,"exactly one Overview row: {ov}");
+  // catalog order platform, model, serial, mgmt_ip, vlans
+  assert_eq!(ov["rows"][0],json!(["17.9.4","C9300-48P","FOC123","10.0.0.1","1, 15, 20"]));
+  assert_eq!(ov["column_sources"]["platform"],"show version");
+  assert_eq!(ov["column_sources"]["model"],"show inventory");
+  assert_eq!(ov["column_sources"]["vlans"],"show vlan brief");
+  // duplicate mgmt_ip: first command wins + non-blocking warning
+  assert_eq!(ov["column_sources"]["mgmt_ip"],"show version");
+  let mut st=default_state();st["groups"]=json!([group]);
+  let w=state_warnings(&st);
+  assert_eq!(w.len(),1,"{w:?}");
+  assert!(w[0].contains("`mgmt_ip` is linked by both `show ip interface brief` and `show version`; the first command wins"),"{w:?}");
+  // Neighbours keeps row-append behaviour across commands
+  let group=json!({"id":"g1","name":"Cat","commands":[
+   {"command":"show cdp neighbors","parser_id":"p1","device_tab":"Neighbours",
+    "field_map":{"NEIGHBOR":"Neighbours.remote_device"}},
+   {"command":"show lldp neighbors","parser_id":"p2","device_tab":"Neighbours",
+    "field_map":{"NEIGHBOR":"Neighbours.remote_device"}}]});
+  let snaps=vec![
+   json!({"command":"show cdp neighbors","parser_id":"p1","parser_name":"c",
+     "parsed":[{"NEIGHBOR":"sw-a"}]}),
+   json!({"command":"show lldp neighbors","parser_id":"p2","parser_name":"l",
+     "parsed":[{"NEIGHBOR":"sw-b"},{"NEIGHBOR":"sw-c"}]})];
+  let tabs=build_device_tabs(&group,&snaps);
+  assert_eq!(tabs["Neighbours"]["rows"].as_array().unwrap().len(),3);}
+ #[test]fn pair_outputs_by_command_missing_is_partial_entry(){
+  let mappings=vec![json!({"command":"show version"}),
+    json!({"command":"show inventory"}),json!({"command":"show vlan brief"})];
+  // outputs out of order and one missing entirely
+  let outs=vec![json!({"command":"show vlan brief","ok":true,"raw":"v"}),
+    json!({"command":"show version","ok":true,"raw":"ver"})];
+  let paired=pair_outputs(&mappings,&outs);
+  assert_eq!(paired.len(),3);
+  assert_eq!(paired[0].1["raw"],"ver");
+  assert_eq!(paired[1].1["ok"],false);
+  assert_eq!(paired[1].1["error"],"no output returned");
+  assert_eq!(paired[2].1["raw"],"v");}
+ #[test]fn recollect_selection_group_save_and_delete(){
+  let devs=vec![
+   json!({"ip":"10.0.0.1","group_id":"g1","collection_status":"done"}),
+   json!({"ip":"10.0.0.2","group_id":"g2","collection_status":"done"}),
+   json!({"ip":"10.0.0.3","group_id":"","collection_status":"stuck",
+     "identify_missing":["device_group"]}),
+   json!({"ip":"10.0.0.4","group_id":"","collection_status":"stuck",
+     "identify_missing":["version"]}),
+   json!({"ip":"10.0.0.5","group_id":"g1","collection_status":"error"})];
+  assert_eq!(recollect_after_group_save(&devs,
+      &json!({"id":"g1","os_tag":"eos"})),
+    vec!["10.0.0.1","10.0.0.3","10.0.0.5"]);
+  // OS-tag match catches an in-flight device not yet in the group.
+  let devs2=vec![json!({"ip":"10.0.0.6","group_id":"other",
+    "collection_status":"running",
+    "identity":{"os_tag":"ios-xe"}})];
+  assert_eq!(recollect_after_group_save(&devs2,
+      &json!({"id":"g9","os_tag":"ios-xe"})),vec!["10.0.0.6"]);
+  assert_eq!(recollect_after_group_delete(&devs,&["g1".into(),"g2".into()],&[]),
+    vec!["10.0.0.1","10.0.0.2","10.0.0.5"]);
+  assert_eq!(recollect_after_group_delete(&devs2,&["g9".into()],
+      &["ios-xe".into()]),vec!["10.0.0.6"]);}
+ #[test]fn normalize_leaves_saved_mapping_alone(){
+  // Deliberately saved (linking_saved) mapping on a non-suggested tab
+  // with nothing linked must not be re-suggested on load (B6), while
+  // the legacy stale state still repairs (existing test above).
+  let mut s=default_state();
+  s["parsers"]=json!([{"id":"p-ver","name":"arista_show_version_v1_lab_eos_admin",
+    "command":"show version","group_ids":["all-eos"],
+    "template":"Value VENDOR (\\S+)\nValue VERSION (\\S+)\n\nStart\n  ^x ${VENDOR} ${VERSION} -> Record"}]);
+  let g=s["groups"].as_array_mut().unwrap().iter_mut()
+    .find(|g|g["id"]=="all-eos").unwrap();
+  g["commands"]=json!([{"command":"show version","parser_id":"p-ver",
+    "device_tab":"Neighbours","field_map":{"VENDOR":"","VERSION":""},
+    "linking_saved":true}]);
+  normalize_state(&mut s);
+  let m=&s["groups"].as_array().unwrap().iter()
+    .find(|g|g["id"]=="all-eos").unwrap()["commands"][0];
+  assert_eq!(m["device_tab"],"Neighbours","saved choice overwritten: {m}");
+  assert_eq!(m["field_map"]["VERSION"],"");
+  // Unknown tab name is legacy/invalid and still repairs.
+  let mut s2=s.clone();
+  let g=s2["groups"].as_array_mut().unwrap().iter_mut()
+    .find(|g|g["id"]=="all-eos").unwrap();
+  g["commands"][0]["device_tab"]=json!("Bogus tab");
+  normalize_state(&mut s2);
+  let m=&s2["groups"].as_array().unwrap().iter()
+    .find(|g|g["id"]=="all-eos").unwrap()["commands"][0];
+  assert_eq!(m["device_tab"],"Overview");}
+ #[test]fn bgp_ospf_isis_neighbours_auto_protocol(){
+  assert_eq!(default_device_tab("show ip bgp neighbors"),"Neighbours");
+  assert_eq!(default_device_tab("show ip ospf neighbour"),"Neighbours");
+  for (cmd,want) in [("show ip bgp neighbors","BGP"),
+                     ("show ip ospf neighbors","OSPF"),
+                     ("show isis neighbors","IS-IS"),
+                     ("show is-is adjacency","IS-IS")]{
+   let (cols,rows)=transform_records(&[json!({"NEIGHBOR":"10.0.0.2"})],
+     "Neighbours",&json!({"NEIGHBOR":"Neighbours.remote_device"}),cmd);
+   assert!(cols.iter().any(|c|c[0]=="protocol"),"{cmd} {cols:?}");
+   assert!(rows[0].as_array().unwrap().iter().any(|v|v==want),"{cmd} {rows:?}");}}
+
 }

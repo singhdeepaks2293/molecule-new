@@ -257,7 +257,16 @@ keeps the redacted backup snapshot (hash/size/time), and a stuck
 device keeps its raw Identify output + Fix-regex path. While any collection is
 running/queued the Devices list and open detail auto-refresh every
 second until it finishes (done/stuck/error), so a row never stays
-stuck on `running` after the backend completes.
+stuck on `running` after the backend completes; polling only
+re-renders when the visible data changed and preserves expanded
+command outputs, the selected sub-tab and scroll position. A stuck
+device never counts as identified: the list shows captured
+vendor/OS/hardware plus missing-field chips, a no-group device says
+"no matching Device Group" with the first rejection reason, and an
+error device shows its `identify_error` under the pill and as a
+detail banner. Stuck/error pills are red, partial/running amber.
+Re-run needs `collector.run`, Remove needs `device.remove`
+(Viewer/L1 see neither), and Devices API errors are shown in-page.
 
 Device Groups Edit contains the one-to-one
 **command → parser → device tab** mapping: under each mapped parser,
@@ -267,15 +276,55 @@ intended state) and every parser field gets a dropdown linking it to
 a column of that tab or "don't store", with a live preview from the
 parser's sample raw of what will land on the device page. Suggested
 tab/fields are pre-filled (e.g. `show lldp neighbors` → Neighbours,
-`NEIGHBOR` → Remote device; CDP/LLDP protocol and Firewall
-state=enabled auto-fill; ARP MAC, route protocol codes and
-permit→accept are normalized). One "Save group + mapping" saves
+`NEIGHBOR` → Remote device; CDP/LLDP **and BGP/OSPF/IS-IS neighbour**
+commands land in Neighbours with the Protocol column auto-filled from
+the command — chosen over routing them to Routes, since they are
+neighbour tables; Firewall state=enabled auto-fills; ARP MAC, route
+protocol codes and permit→accept are normalized). **Overview is one
+merged record**: several commands can fill it (e.g. `show version` →
+platform, `show inventory` → model/serial, `show ip interface brief`
+→ mgmt_ip, `show vlan brief` → vlans); each command's rows collapse
+to one (first non-empty per column, vlans = union of unique values),
+commands merge in group order (first wins, later fills gaps), and
+`column_sources` records which command supplied each key. The device
+Overview tab renders it as a key/value list (identity first, then the
+six keys with "from <command>" hints and a "Not filled: …" hint);
+the group editor shows an Overview coverage line. Two commands
+linking the same Overview column is allowed and returns a
+non-blocking `warnings:[...]` in the save response ("`mgmt_ip` is
+linked by both …; the first command wins"), also shown in the editor.
+All other tabs keep one row per record, appended across commands.
+A mapping saved deliberately (`linking_saved`, stamped on group save)
+is never re-suggested over on load; only legacy mappings (no
+`device_tab` stored, unknown tab, or a pre-marker stale suggestion
+with nothing linked) are repaired. One "Save group + mapping" saves
 group + command↔parser + field linking together; validation rejects
 no-tab, all-don't-store, wrong-tab columns and two fields on one
 column (only Firewall From → To takes SOURCE + DESTINATION).
-Collection stores `device_tabs` (columns/rows/source chain) on the
-device and `collection.completed` lists the filled tabs; tab rows
-are parsed data, so Viewer/L1 see columns/source only, rows hidden.
+Collection stores `device_tabs` (columns/rows/source chain, plus
+`column_sources` for Overview) on the device and
+`collection.completed` lists the filled tabs; tab rows are parsed
+data, so Viewer/L1 see columns/source only, rows hidden. Outputs are
+paired to commands **by command name**, not position: a command with
+no output gets a snapshot `ok:false, error:"no output returned"` and
+the collection is `partial`; `/internal/collect` returns exactly one
+entry per requested command on every path (direct, jump, mid-list
+failure, auth stop — remaining commands are marked not-run, never
+retried with more logins).
+**Saving or deleting a Device Group recollects its devices by
+itself** — members, plus stuck `no_group` devices on save (new rules
+may match them), former members on delete (they re-match or land in
+no-group with rejection reasons). At most **4 collections run at
+once** (the rest show `queued`); one in-flight collection per device,
+and a trigger arriving while a device is already collecting runs it
+once more afterwards instead of being dropped. Each bulk trigger
+emits one `collection.requeued` event (`reason`, `group_id`,
+`count`). A re-collection ending stuck/no-group/error keeps the last
+good snapshots/`device_tabs` but sets `data_stale:true` +
+`last_good_collected_at`; the device page banners "Showing data from
+the last successful collection on <date>" and greys the tables, and
+`no_group` clears the stale `group_id`/`group_name`. The next
+successful collection clears `data_stale`.
 Mappings saved before field linking existed auto-link with the
 suggested tab/fields on load. The parser dropdown only lists parsers saved to that group; a parser
 saved in TextFSM Parsers appears in the still-open Edit dropdown on
@@ -303,7 +352,8 @@ from parsers, and clears mappings to deleted parsers (raw-only).
 
 State persists in Postgres `collector_state` (or `collector.json` file
 fallback); snapshots/identity live on the device record. Events:
-collection.started/completed/failed/skipped, device.identified,
+collection.started/completed/failed/skipped, collection.requeued,
+device.identified,
 device.unidentified, device.no_group, identify.updated,
 device_group.saved/deleted, parser.created/deleted.
 
@@ -388,9 +438,12 @@ Collector safety (bug-fix round):
   over stdin, not argv.
 - Saving Identify rules retries stuck, error and skipped devices.
 
-Verified: `cargo test` (incl. 5 ntc-style TextFSM fixtures) + fake-SSH
-E2E (`scripts/e2e_collector_fixes.py`, evidence
-`evidence-collector-fixes.json`, 34 checks: token gate on
+Verified: `cargo test` 65/65 (incl. 5 ntc-style TextFSM fixtures,
+Overview merge/vlans-union/first-wins+warning, output pairing,
+recollect selection, saved-mapping preservation, BGP/OSPF/IS-IS
+auto-protocol, stale-flag set/clear, one-output-per-command) +
+fake-SSH E2E (`scripts/e2e_collector_fixes.py`, evidence
+`evidence-collector-fixes.json`, 53 checks: token gate on
 collect/scan/jump/status/cancel, no-token + placeholder fail-closed,
 explicit dev flag, running-config ack required, Catalyst wins, vendor
 redaction, Linux DMI hardware not hostname, >200KB output intact, bad
@@ -398,12 +451,21 @@ auth = exactly 1 login, jump nested collect, unique key files, 8
 concurrent imports, Viewer raw hidden, TextFSM Continue/Next.Record,
 identify-save retry, group re-save updates by id without duplicating,
 saved parser listed with its group, command-parser mapping persisted,
-bulk group/parser delete with reference cleanup + events).
+bulk group/parser delete with reference cleanup + events,
+one output per command on auth stop, duplicate-Overview warning,
+group save recollects members without manual Re-run, Overview one
+merged record + column sources, `collection.requeued` event,
+no-group clears group + flags stale data, stuck no-group device
+recollected on group save with stale cleared).
 GUI logic E2E: `node scripts/e2e_collector_gui.mjs` runs the real
 collector JS against partial legacy state — Add Identify rule, saved
 groups/parsers render, group Edit parser dropdown, group re-save
-update, in-page confirm Cancel/Delete, and bulk group/parser delete
-(keeper unticked stays) are covered. Collector state is normalized on load (missing/null
+update, in-page confirm Cancel/Delete, bulk group/parser delete
+(keeper unticked stays), stuck-not-identified + missing chips +
+no-group reason, error banner, Viewer Re-run/Remove hidden,
+expanded-output/sub-tab preservation across polls, Overview
+key/value record + unfilled hint, group-editor Overview coverage +
+duplicate warning, and BGP/OSPF auto-protocol preview are covered. Collector state is normalized on load (missing/null
 fields cannot blank the lists) and new groups get a client id before
 first save so retries update instead of duplicating.
 **Lab-router test PASS (2026-12-18, lab k3s `192.168.1.18:30880`,

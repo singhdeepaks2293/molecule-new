@@ -2,7 +2,7 @@
 // proxies scans to discovery and profile management to vault. Secrets
 // never pass through here: browser sends profile IDs, discovery leases.
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,12 @@ fn role() -> String { ROLE.with(|a| a.borrow().clone()) }
 static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 static COLLECTOR_LOCK: Mutex<()> = Mutex::new(());
 static EVENT_LOCK: Mutex<()> = Mutex::new(());
-static COLLECTING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// B1: at most 4 collections run at once, however many devices a group
+/// save/delete requeues. Queue holds (ip, actor); the set is every ip
+/// queued or running (one in-flight collection per device).
+const MAX_CONCURRENT_COLLECTIONS: usize = 4;
+static COLLECT_QUEUE: Mutex<Option<(VecDeque<(String,String)>,usize,HashSet<String>,HashSet<String>,HashSet<String>)>> =
+    Mutex::new(None);
 type Store = Arc<Mutex<StoreInner>>;
 #[derive(Default)]
 struct StoreInner { terminal_jobs: HashSet<String> }
@@ -58,7 +63,7 @@ fn save(v: &[Value]) -> Result<(), String> {
     }
     let f = data_file();
     let tmp = f.with_extension(format!("json.tmp-{}", new_id("w")));
-    std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, serde_json::to_string(v).unwrap()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, &f).map_err(|e| e.to_string())
 }
 
@@ -326,7 +331,7 @@ fn load_collector()->Value{
  let mut st=std::fs::read_to_string(collector_file()).ok().and_then(|x|serde_json::from_str(&x).ok())
   .unwrap_or_else(molecule_new::collector::default_state);
  molecule_new::collector::normalize_state(&mut st);st}
-fn save_collector(v:&Value)->Result<(),String>{
+fn save_collector(v:&Value)->Result<Vec<String>,String>{
  let _g=COLLECTOR_LOCK.lock().unwrap();
  // Normalize first: legacy mapped parsers without device_tab/field_map
  // get the suggested linking instead of failing validation.
@@ -334,13 +339,15 @@ fn save_collector(v:&Value)->Result<(),String>{
  molecule_new::collector::normalize_state(&mut normalized);
  let v=&normalized;
  molecule_new::collector::validate_state(v)?;
+ let warnings=molecule_new::collector::state_warnings(v);
  if molecule_new::database_url().is_some(){
   let mut c=molecule_new::db()?;
   c.execute("INSERT INTO collector_state(id,data) VALUES(1,$1) ON CONFLICT(id) DO UPDATE SET data=$1,updated_at=now()",&[v]).map_err(|e|e.to_string())?;
-  return Ok(())}
+  return Ok(warnings)}
  let f=collector_file();let tmp=f.with_extension(format!("json.tmp-{}",new_id("w")));
  std::fs::write(&tmp,serde_json::to_string_pretty(v).unwrap()).map_err(|e|e.to_string())?;
- std::fs::rename(&tmp,&f).map_err(|e|e.to_string())}
+ std::fs::rename(&tmp,&f).map_err(|e|e.to_string())?;
+ Ok(warnings)}
 /// Bulk-delete request ids: non-empty array of non-empty strings, deduped.
 fn delete_ids(body:&Value)->Result<Vec<String>,String>{
  let arr=body["ids"].as_array().ok_or("ids array required")?;
@@ -439,6 +446,25 @@ fn sanitize_parser(mut p:Value,raw_ok:bool)->Value{
  p}
 fn auth_failed(outs:&[Value])->bool{
  outs.iter().any(|o|o["auth_failed"].as_bool()==Some(true))}
+/// B2: a re-collection ending stuck/no_group/error keeps the last good
+/// snapshots/device_tabs, flagged stale with when they were collected.
+fn mark_data_stale(d:&mut Value){
+ let has_good=d["snapshots"].as_array().map(|a|!a.is_empty()).unwrap_or(false)
+   ||d["device_tabs"].as_object().map(|o|!o.is_empty()).unwrap_or(false);
+ if has_good{
+  d["data_stale"]=json!(true);
+  if d["last_good_collected_at"].as_u64().unwrap_or(0)==0{
+   d["last_good_collected_at"]=d["last_collected_at"].clone();}}}
+fn clear_data_stale(d:&mut Value,collected_at:u64){
+ d["data_stale"]=json!(false);
+ d["last_good_collected_at"]=json!(collected_at);}
+/// B2: no_group must not keep a stale group name/id.
+fn apply_no_group(d:&mut Value,identity:&Value,rejections:&Value){
+ d["collection_status"]=json!("stuck");d["identity_status"]=json!("identified");
+ d["identity"]=identity.clone();d["identify_missing"]=json!(["device_group"]);
+ d["group_id"]=json!("");d["group_name"]=json!("");
+ d["group_rejections"]=rejections.clone();
+ mark_data_stale(d);}
 fn collect_device(ip:String,actor_name:String){
  ACTOR.with(|a|*a.borrow_mut()=actor_name);
  let corr=new_id("collect");
@@ -449,7 +475,8 @@ fn collect_device(ip:String,actor_name:String){
  emit("collection.started",&corr,json!({"ip":ip}));
  if profile.is_empty(){
   update_device(&ip,|d|{d["collection_status"]=json!("skipped");d["identity_status"]=json!("unidentified");
-   d["identify_missing"]=json!(["vendor","os","version","hardware"]);d["identify_error"]=json!("SSH credential profile required")});
+   d["identify_missing"]=json!(["vendor","os","version","hardware"]);d["identify_error"]=json!("SSH credential profile required");
+   mark_data_stale(d)});
   emit("collection.skipped",&corr,json!({"ip":ip,"error":"SSH credential profile required"}));return}
  let state=load_collector();
  let mut identity:Option<Value>=None;let mut stuck:Option<(Value,Vec<Value>,Vec<String>)>=None;
@@ -459,7 +486,7 @@ fn collect_device(ip:String,actor_name:String){
   let cmds:Vec<String>=rule["commands"].as_array().cloned().unwrap_or_default().iter()
    .filter_map(|c|c.as_str().map(|x|x.to_string())).collect();
   let outs=match run_commands(&dev,&cmds){Ok(o)=>o,Err(e)=>{
-    update_device(&ip,|d|{d["collection_status"]=json!("error");d["identity_status"]=json!("unidentified");d["identify_error"]=json!(e)});
+    update_device(&ip,|d|{d["collection_status"]=json!("error");d["identity_status"]=json!("unidentified");d["identify_error"]=json!(e);mark_data_stale(d)});
     emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
   // Wrong credentials: stop now. Trying every remaining rule would mean
   // ~20 failed logins and can lock the device account.
@@ -467,7 +494,7 @@ fn collect_device(ip:String,actor_name:String){
    let err="SSH authentication failed — stopped to avoid account lockout; check credential profile";
    let safe=redact_outputs(&outs);
    update_device(&ip,|d|{d["collection_status"]=json!("error");d["identity_status"]=json!("unidentified");
-    d["identify_error"]=json!(err);d["identify_outputs"]=json!(safe)});
+    d["identify_error"]=json!(err);d["identify_outputs"]=json!(safe);mark_data_stale(d)});
    emit("collection.failed",&corr,json!({"ip":ip,"error":err,"auth_failed":true}));return}
   last_outputs=outs.clone();
   let raw=outs.iter().map(|o|o["raw"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
@@ -484,7 +511,7 @@ fn collect_device(ip:String,actor_name:String){
    vec!["vendor".into(),"os".into(),"version".into(),"hardware".into()]));
   update_device(&ip,|d|{d["collection_status"]=json!("stuck");d["identity_status"]=json!("unidentified");
    d["identity"]=id.clone();d["identify_outputs"]=json!(outs);d["identify_missing"]=json!(missing);
-   d["group_id"]=json!("");d["group_name"]=json!("")});
+   d["group_id"]=json!("");d["group_name"]=json!("");mark_data_stale(d)});
   emit("device.unidentified",&corr,json!({"ip":ip,"missing":missing,"rule_id":id["rule_id"]}));
   return};
  emit("device.identified",&corr,json!({"ip":ip,"vendor":identity["vendor"],"os":identity["os"],
@@ -493,24 +520,22 @@ fn collect_device(ip:String,actor_name:String){
  let Some(group)=group else{
   // Logs must say WHY each group rejected the device, not just os_tag.
   let rejections=molecule_new::collector::group_rejections(&state,&identity);
-  update_device(&ip,|d|{d["collection_status"]=json!("stuck");d["identity_status"]=json!("identified");
-   d["identity"]=identity.clone();d["identify_missing"]=json!(["device_group"]);
-   d["group_rejections"]=rejections.clone()});
+  update_device(&ip,|d|apply_no_group(d,&identity,&rejections));
   emit("device.no_group",&corr,json!({"ip":ip,"vendor":identity["vendor"],"os":identity["os"],
    "os_tag":identity["os_tag"],"version":identity["version"],"hardware":identity["hardware"],
    "rejections":rejections}));return};
  let mappings=group["commands"].as_array().cloned().unwrap_or_default();
  let cmds:Vec<String>=mappings.iter().filter_map(|m|m["command"].as_str().map(|x|x.to_string())).collect();
  let outs=match run_commands(&dev,&cmds){Ok(o)=>o,Err(e)=>{
-   update_device(&ip,|d|{d["collection_status"]=json!("error");d["identify_error"]=json!(e)});
+   update_device(&ip,|d|{d["collection_status"]=json!("error");d["identify_error"]=json!(e);mark_data_stale(d)});
    emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
  if auth_failed(&outs){
   let err="SSH authentication failed — stopped to avoid account lockout; check credential profile";
-  update_device(&ip,|d|{d["collection_status"]=json!("error");d["identify_error"]=json!(err)});
+  update_device(&ip,|d|{d["collection_status"]=json!("error");d["identify_error"]=json!(err);mark_data_stale(d)});
   emit("collection.failed",&corr,json!({"ip":ip,"error":err,"auth_failed":true}));return}
  let parsers=state["parsers"].as_array().cloned().unwrap_or_default();
  let mut snapshots=vec![];let mut partial=false;
- for (m,o) in mappings.iter().zip(outs.iter()){
+ for (m,o) in molecule_new::collector::pair_outputs(&mappings,&outs).iter(){
   let raw_original=o["raw"].as_str().unwrap_or("").to_string();
   // Stored raw is redacted (running-config secrets never persist/show).
   let raw=molecule_new::collector::redact_secrets(&raw_original);
@@ -537,21 +562,65 @@ fn collect_device(ip:String,actor_name:String){
   d["identity"]=identity.clone();d["vendor"]=identity["vendor"].clone();d["os"]=identity["os"].clone();
   d["os_version"]=identity["version"].clone();d["hardware"]=identity["hardware"].clone();
   d["group_id"]=group["id"].clone();d["group_name"]=group["name"].clone();
-  d["identify_missing"]=json!([]);d["group_rejections"]=json!([]);d["snapshots"]=json!(snapshots)});
+  d["identify_missing"]=json!([]);d["group_rejections"]=json!([]);d["snapshots"]=json!(snapshots);
+  d["identify_error"]=json!("");clear_data_stale(d,collected_at)});
  emit("collection.completed",&corr,json!({"ip":ip,"group_id":group["id"],"status":status,
   "commands":cmds.len(),"device_tabs":filled_tabs}));
 }
-fn spawn_collect(ip:String){
- // One in-flight collection per device: duplicate spawns would multiply
- // SSH logins and race each other's snapshots.
- {let mut g=COLLECTING.lock().unwrap();
-  let set=g.get_or_insert_with(HashSet::new);
-  if !set.insert(ip.clone()){return}}
+fn spawn_collect(ip:String){spawn_collect_many(vec![ip])}
+fn spawn_collect_many(ips:Vec<String>){
+ // One in-flight collection per device (queued or running): duplicate
+ // spawns would multiply SSH logins and race each other's snapshots.
+ // At most MAX_CONCURRENT_COLLECTIONS run at once (B1).
  let a=actor();
- std::thread::spawn(move||{
-   collect_device(ip.clone(),a);
-   if let Some(set)=COLLECTING.lock().unwrap().as_mut(){set.remove(&ip);}
- });}
+ {
+  let mut g=COLLECT_QUEUE.lock().unwrap();
+  let (queue,_,in_system,running,rerun)=g.get_or_insert_with(
+    ||(VecDeque::new(),0,HashSet::new(),HashSet::new(),HashSet::new()));
+  for ip in ips{
+   if in_system.insert(ip.clone()){queue.push_back((ip,a.clone()));}
+   else if running.contains(&ip){
+    // Already collecting with now-stale rules: run once more after it
+    // finishes instead of dropping this trigger.
+    rerun.insert(ip);}}
+ }
+ pump_collect_queue();
+ // Anything still waiting is visibly queued, not silently pending.
+ let waiting:Vec<String>={let g=COLLECT_QUEUE.lock().unwrap();
+   g.as_ref().map(|(q,_,_,_,_)|q.iter().map(|(ip,_)|ip.clone()).collect())
+     .unwrap_or_default()};
+ if !waiting.is_empty(){
+  // One load/save for all queued marks: per-device updates under the
+  // store lock stall every other request when snapshots are large.
+  let _g=DEVICE_LOCK.lock().unwrap();
+  let mut devs=load();
+  for d in &mut devs{
+   if waiting.iter().any(|ip|d["ip"].as_str()==Some(ip.as_str())){
+    d["collection_status"]=json!("queued");}}
+  let _=save(&devs);}}
+fn pump_collect_queue(){
+ loop{
+  let next={
+   let mut g=COLLECT_QUEUE.lock().unwrap();
+   let Some((queue,active,_,running,_))=g.as_mut() else{return};
+   if *active>=MAX_CONCURRENT_COLLECTIONS{return}
+   match queue.pop_front(){Some(job)=>{*active+=1;running.insert(job.0.clone());job}None=>return}};
+  let (ip,a)=next;
+  std::thread::spawn(move||{
+    collect_device(ip.clone(),a);
+    {
+     let mut g=COLLECT_QUEUE.lock().unwrap();
+     if let Some((queue,active,in_system,running,rerun))=g.as_mut(){
+      *active=active.saturating_sub(1);running.remove(&ip);
+      if rerun.remove(&ip){queue.push_back((ip.clone(),String::new()));}
+      else{in_system.remove(&ip);}}}
+    pump_collect_queue();
+  });}}
+/// B1 bulk trigger: one collection.requeued event, then queue devices.
+fn requeue_devices(ips:Vec<String>,reason:&str,group_id:&str){
+ emit("collection.requeued",&new_id("requeue"),
+   json!({"reason":reason,"group_id":group_id,"count":ips.len()}));
+ spawn_collect_many(ips)}
 
 fn handle(mut stream: TcpStream, store: Store) {
     let mut buf = Vec::new(); let mut tmp = [0u8; 8192]; let mut header_end = None;
@@ -727,7 +796,7 @@ fn handle(mut stream: TcpStream, store: Store) {
         }
         if method=="POST" && path=="/api/collector/identify" {
             let mut st=load_collector();st["identify"]=body["identify"].clone();
-            return match save_collector(&st){Ok(())=>{emit("identify.updated",&new_id("identify"),json!({"rules":body["identify"].as_array().map(|a|a.len())}));
+            return match save_collector(&st){Ok(_warnings)=>{emit("identify.updated",&new_id("identify"),json!({"rules":body["identify"].as_array().map(|a|a.len())}));
               // rerun stuck/error/skipped devices with fixed regex
               for d in load(){if ["stuck","error","skipped"].contains(&d["collection_status"].as_str().unwrap_or("")){
                 if let Some(ip)=d["ip"].as_str(){spawn_collect(ip.to_string())}}}
@@ -737,31 +806,58 @@ fn handle(mut stream: TcpStream, store: Store) {
         if method=="POST" && path=="/api/collector/groups" {
             let mut st=load_collector();let mut g=body.clone();
             if g["id"].as_str().unwrap_or("").is_empty(){g["id"]=json!(new_id("grp"))}
+            // B6: a mapping saved through here is the user's deliberate
+            // choice; normalize must never re-suggest over it.
+            if let Some(cmds)=g["commands"].as_array_mut(){
+             for m in cmds{if let Some(o)=m.as_object_mut(){
+              o.insert("linking_saved".into(),json!(true));
+              o.remove("legacy_linking");o.remove("tab_manual");}}}
             let mut groups=st["groups"].as_array().cloned().unwrap_or_default();
             if let Some(x)=groups.iter_mut().find(|x|x["id"]==g["id"]){*x=g.clone()}else{groups.push(g.clone())}
             st["groups"]=json!(groups);
-            return match save_collector(&st){Ok(())=>{emit("device_group.saved",&new_id("group"),json!({"group_id":g["id"],"name":g["name"],
+            return match save_collector(&st){Ok(warnings)=>{emit("device_group.saved",&new_id("group"),json!({"group_id":g["id"],"name":g["name"],
               "command_parser_mapping":g["commands"].as_array().cloned().unwrap_or_default().iter().map(|m|json!({
                 "command":m["command"],"parser_id":m["parser_id"],
                 "device_tab":m["device_tab"],"field_map":m["field_map"]})).collect::<Vec<_>>() }));
-              respond_json(&mut stream,200,&json!({"ok":true,"group":g}))}
+              // B1: members + stuck no_group devices recollect by
+              // themselves; no manual Re-run needed after a group edit.
+              let gid=g["id"].as_str().unwrap_or("").to_string();
+              let ips=molecule_new::collector::recollect_after_group_save(&load(),&g);
+              let requeued=ips.len();
+              requeue_devices(ips,"group_saved",&gid);
+              respond_json(&mut stream,200,&json!({"ok":true,"group":g,
+                "warnings":warnings,"requeued":requeued}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
         if method=="POST" && path=="/api/collector/groups/delete" {
             let ids=match delete_ids(&body){Ok(x)=>x,Err(e)=>
               return respond_json(&mut stream,400,&json!({"error":e}))};
-            let mut st=load_collector();let deleted=delete_groups(&mut st,&ids);
-            return match save_collector(&st){Ok(())=>{
+            let mut st=load_collector();
+            let deleted_tags:Vec<String>=st["groups"].as_array().cloned().unwrap_or_default()
+              .iter().filter(|g|ids.iter().any(|id|g["id"].as_str()==Some(id)))
+              .filter_map(|g|g["os_tag"].as_str().map(str::to_string)).collect();
+            let deleted=delete_groups(&mut st,&ids);
+            return match save_collector(&st){Ok(_warnings)=>{
               for id in &deleted{emit("device_group.deleted",&new_id("group"),
                 json!({"group_id":id,"bulk":true,"bulk_count":deleted.len()}))}
-              respond_json(&mut stream,200,&json!({"ok":true,"deleted":deleted.len(),"deleted_ids":deleted}))}
+              let ips=molecule_new::collector::recollect_after_group_delete(&load(),&deleted,&deleted_tags);
+              let requeued=ips.len();
+              requeue_devices(ips,"group_deleted",deleted.first().map(|x|x.as_str()).unwrap_or(""));
+              respond_json(&mut stream,200,&json!({"ok":true,"deleted":deleted.len(),"deleted_ids":deleted,"requeued":requeued}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
         if method=="DELETE" && path.starts_with("/api/collector/groups/") {
             let id=path.trim_start_matches("/api/collector/groups/").to_string();
-            let mut st=load_collector();delete_groups(&mut st,std::slice::from_ref(&id));
-            return match save_collector(&st){Ok(())=>{emit("device_group.deleted",&new_id("group"),json!({"group_id":id}));
-              respond_json(&mut stream,200,&json!({"ok":true}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+            let mut st=load_collector();
+            let deleted_tags:Vec<String>=st["groups"].as_array().cloned().unwrap_or_default()
+              .iter().filter(|g|g["id"].as_str()==Some(id.as_str()))
+              .filter_map(|g|g["os_tag"].as_str().map(str::to_string)).collect();
+            let deleted=delete_groups(&mut st,std::slice::from_ref(&id));
+            return match save_collector(&st){Ok(_warnings)=>{emit("device_group.deleted",&new_id("group"),json!({"group_id":id}));
+              let ips=molecule_new::collector::recollect_after_group_delete(&load(),&deleted,&deleted_tags);
+              let requeued=ips.len();
+              requeue_devices(ips,"group_deleted",&id);
+              respond_json(&mut stream,200,&json!({"ok":true,"requeued":requeued}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
         if method=="POST" && path=="/api/collector/parsers/test" {
             return match molecule_new::collector::textfsm_parse(body["template"].as_str().unwrap_or(""),body["raw"].as_str().unwrap_or("")){
@@ -787,7 +883,7 @@ fn handle(mut stream: TcpStream, store: Store) {
              "raw":molecule_new::collector::redact_secrets(body["raw"].as_str().unwrap_or("")),
              "group_ids":group_ids,"records":redact_value(&json!(records)),"created_at":molecule_new::now_secs()});
             let mut parsers=st["parsers"].as_array().cloned().unwrap_or_default();parsers.push(parser.clone());st["parsers"]=json!(parsers);
-            return match save_collector(&st){Ok(())=>{emit("parser.created",&new_id("parser"),json!({"parser_id":parser["id"],"name":parser["name"],"version":version}));
+            return match save_collector(&st){Ok(_warnings)=>{emit("parser.created",&new_id("parser"),json!({"parser_id":parser["id"],"name":parser["name"],"version":version}));
               respond_json(&mut stream,200,&json!({"ok":true,"parser":parser}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
@@ -795,7 +891,7 @@ fn handle(mut stream: TcpStream, store: Store) {
             let ids=match delete_ids(&body){Ok(x)=>x,Err(e)=>
               return respond_json(&mut stream,400,&json!({"error":e}))};
             let mut st=load_collector();let deleted=delete_parsers(&mut st,&ids);
-            return match save_collector(&st){Ok(())=>{
+            return match save_collector(&st){Ok(_warnings)=>{
               for id in &deleted{emit("parser.deleted",&new_id("parser"),
                 json!({"parser_id":id,"bulk":true,"bulk_count":deleted.len()}))}
               respond_json(&mut stream,200,&json!({"ok":true,"deleted":deleted.len(),"deleted_ids":deleted}))}
@@ -804,7 +900,7 @@ fn handle(mut stream: TcpStream, store: Store) {
         if method=="DELETE" && path.starts_with("/api/collector/parsers/") {
             let id=path.trim_start_matches("/api/collector/parsers/").to_string();
             let mut st=load_collector();delete_parsers(&mut st,std::slice::from_ref(&id));
-            return match save_collector(&st){Ok(())=>{emit("parser.deleted",&new_id("parser"),json!({"parser_id":id}));
+            return match save_collector(&st){Ok(_warnings)=>{emit("parser.deleted",&new_id("parser"),json!({"parser_id":id}));
               respond_json(&mut stream,200,&json!({"ok":true}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
         if method=="POST" && path.starts_with("/api/devices/") && path.ends_with("/collect") {
@@ -1066,6 +1162,34 @@ mod tests {
         assert!(!oper["identify_outputs"][0]["raw"].as_str().unwrap().contains("$1$xyz"));
         assert!(!oper["snapshots"][0]["parsed"].to_string().contains("hunter2"));
         assert_eq!(oper["device_tabs"]["Neighbours"]["rows"], json!([["fw-1"]]));
+    }
+
+    #[test]
+    fn stale_flag_set_and_cleared_and_no_group_clears_group() {
+        let mut d = json!({"ip":"10.0.0.1","group_id":"g1","group_name":"Old",
+            "collection_status":"done","last_collected_at":100,
+            "snapshots":[{"command":"show version"}],
+            "device_tabs":{"Overview":{"rows":[["1"]]}}});
+        mark_data_stale(&mut d);
+        assert_eq!(d["data_stale"], true);
+        assert_eq!(d["last_good_collected_at"], 100);
+        // last good data kept while stale
+        assert_eq!(d["snapshots"].as_array().unwrap().len(), 1);
+        clear_data_stale(&mut d, 200);
+        assert_eq!(d["data_stale"], false);
+        assert_eq!(d["last_good_collected_at"], 200);
+        // no_group clears stale group id/name and flags data stale
+        let id = json!({"vendor":"Arista","os":"EOS","version":"4.30","hardware":"DCS"});
+        apply_no_group(&mut d, &id, &json!([{"group_id":"g1","reasons":["x"]}]));
+        assert_eq!(d["group_id"], ""); assert_eq!(d["group_name"], "");
+        assert_eq!(d["collection_status"], "stuck");
+        assert_eq!(d["identify_missing"], json!(["device_group"]));
+        assert_eq!(d["data_stale"], true);
+        assert_eq!(d["last_good_collected_at"], 200);
+        // no last-good data: no stale claim
+        let mut fresh = json!({"ip":"10.0.0.2"});
+        mark_data_stale(&mut fresh);
+        assert!(fresh.get("data_stale").is_none());
     }
 
 }

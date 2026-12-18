@@ -108,10 +108,16 @@ Parsers appears in its dropdown without clicking Edit again
   per-parser-field dropdown to a tab column or "don't store", live
   preview from the parser sample, suggested tab/fields pre-filled.
   Stored on the group command as `device_tab` + `field_map`
-  (`{"NEIGHBOR":"Neighbours.remote_device"}`); validation rejects
-  no-tab/all-don't-store/wrong-column/duplicate-column (only Firewall
-  `from_to` takes SOURCE + DESTINATION). Legacy mappings auto-link
-  on normalize.
+  (`{"NEIGHBOR":"Neighbours.remote_device"}`) + `linking_saved`
+  (stamped on group save; a deliberately saved mapping is never
+  re-suggested over on load — only legacy mappings with no
+  `device_tab` key, an unknown tab, or a pre-marker stale suggestion
+  with nothing linked are repaired). Validation rejects
+  no-tab/all-don't-store/wrong-column/duplicate-column within one
+  command (only Firewall `from_to` takes SOURCE + DESTINATION);
+  duplicate Overview columns across commands are allowed with a
+  non-blocking `warnings` list in the save response (first command
+  wins), shown in the editor beside an Overview coverage line.
 - **OS-tag-authoritative matching**: the group form has no vendor
   field (vendor is derived from the OS tag), so vendor mismatch
   never rejects a group whose OS tag matches exactly; vendor only
@@ -122,7 +128,8 @@ Parsers appears in its dropdown without clicking Edit again
   group beats `model *`). When nothing matches, `device.no_group`
   carries the identity plus per-group rejection reasons
   (disabled/model/version/os_tag/vendor/regex), also stored on the
-  device as `group_rejections` and cleared on successful collection.
+  device as `group_rejections` and cleared on successful collection;
+  `no_group` also clears the stale `group_id`/`group_name`.
 - **Collection**: group commands run over SSH (direct, or nested SSH
   through the jump host; device secret never in argv). Raw snapshots
   are secret-redacted before storage (size + SHA-256 of the redacted
@@ -130,14 +137,34 @@ Parsers appears in its dropdown without clicking Edit again
   records show beside raw in Devices. Collection also builds
   `device_tabs` on the device (catalog-ordered columns, rows, source
   chain group/command/parser/field_map; multiple commands filling
-  one tab merge rows) with POC normalization (ARP MAC colon form,
-  route protocol codes, permit→accept, CDP/LLDP protocol and
+  one tab append rows — **except Overview, which is one merged
+  record**: per-command rows collapse (first non-empty, vlans union),
+  commands merge in group order first-wins/fill-gaps, and
+  `column_sources` names the supplying command per key; the UI shows
+  a key/value record with per-key source and unfilled-key hint) with
+  POC normalization (ARP MAC colon form, route protocol codes,
+  permit→accept, CDP/LLDP/BGP/OSPF/IS-IS neighbour protocol and
   Firewall state auto-columns); `collection.completed` lists filled
-  tabs. **Devices UI is the exact ForgeSoT-POC replica with real
+  tabs. Outputs pair to commands by name, not position (missing
+  output = failed snapshot + `partial`); `/internal/collect` returns
+  exactly one entry per command on every path. **Group save/delete
+  requeues member devices** (plus stuck no-group on save) through a
+  queue capped at 4 concurrent collections, one in-flight per device,
+  rerun-after-finish if a trigger lands mid-collection, one
+  `collection.requeued` event per bulk trigger. Failed/stuck/no-group
+  re-collection keeps last-good snapshots/tabs flagged `data_stale`
+  + `last_good_collected_at` (banner + greyed tables in UI), cleared
+  on next success. **Devices UI is the exact ForgeSoT-POC replica with real
   observed data**: summary boxes, click device → Overview /
   Neighbours / ARP / Routes / Config / Firewall tabs, no intended/
-  SoT/Drift/History. Tab rows follow the raw role gate (Viewer/L1:
-  columns + source chain only). Full-config commands are
+  SoT/Drift/History. Stuck devices never count as identified
+  (`identity_status` + not stuck); list shows missing-field chips,
+  no-group label + first rejection, `identify_error` under the pill;
+  stuck/error pills red, partial/running amber; Re-run/Remove are
+  permission-gated and Devices API errors surface in-page. Polling
+  re-renders only on visible-data change and preserves expanded
+  outputs/sub-tab/scroll. Tab rows follow the raw role gate
+  (Viewer/L1: columns + source chain only). Full-config commands are
   blocked in Identify and need an explicit sensitive-config
   acknowledgement in a group. Commands are read-only validated
   (network CLI read verbs; Linux exact allowlist).
@@ -167,6 +194,7 @@ Parsers appears in its dropdown without clicking Edit again
   legacy state cannot blank the GUI lists; new groups get a client
   id before first save so re-saves update instead of duplicating.
   Events: `collection.started/completed/failed/skipped`,
+  `collection.requeued`,
   `device.identified`, `device.unidentified`, `device.no_group`,
   `identify.updated`, `device_group.saved/deleted`,
   `parser.created/deleted`.

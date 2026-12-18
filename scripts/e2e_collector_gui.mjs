@@ -62,6 +62,7 @@ const document = {
 const esc = x => String(x ?? '').replace(/[&<>"']/g,
   c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const me = { username: 'admin' };
+let perms = ['collector.run', 'device.remove', 'collector.write'];
 const loadVault = () => {}, loadUsers = () => {}, loadRoles = () => {};
 const loadSessions = () => {}, loadMfa = () => {}, loadLogs = () => {};
 const loadEvents = () => {}, loadProfiles = () => {};
@@ -467,7 +468,7 @@ code += `
       raw: 'hostname switch1', parsed: [{ HOSTNAME: 'switch1' }], size_bytes: 16,
       sha256: 'abcdef0123456789abcdef', collected_at: 1760000000, redacted: true }],
     device_tabs: {
-      Overview: { columns: [['platform', 'Platform (observed)']], rows: [['0.1.0']],
+      Overview: { columns: [['platform', 'Platform (observed)']], rows: [['0.1.0']], column_sources: { platform: 'show version' },
         sources: tabSrc('show version', 'arista_show_version_v1_lab_eos_admin', { VERSION: 'Overview.platform' }) },
       Neighbours: { columns: [['local_interface', 'Local interface'], ['protocol', 'Protocol (auto: LLDP)'],
           ['remote_device', 'Remote device'], ['remote_port', 'Remote port']],
@@ -503,7 +504,9 @@ code += `
   assert.ok(!$('devDetail').innerHTML.includes('data-devtab="SoT'), 'no SoT record tab');
   assert.ok(!$('devDetail').innerHTML.includes('data-devtab="History"'), 'no History tab');
   assert.ok($('devDetail').innerHTML.includes('Overview <small'), 'Overview observed frame');
-  assert.match($('devDetail').innerHTML, /Filled Overview fields/, 'filled Overview rows');
+  assert.match($('devDetail').innerHTML, /Overview record/, 'merged Overview record');
+  assert.match($('devDetail').innerHTML, /from <code>show version/, 'Overview per-key source');
+  assert.match($('devDetail').innerHTML, /Not filled: model, serial, mgmt_ip, vlans, status/, 'Overview unfilled hint');
   assert.match($('devDetail').innerHTML, /arista_show_version_v1_lab_eos_admin/,
     'Overview source chain parser');
   assert.match($('devDetail').innerHTML, /Collection: running/, 'device detail shows running');
@@ -549,7 +552,113 @@ code += `
   assert.match($('devList').innerHTML, /done/, 're-run auto-refreshes to done');
   assert.ok(!$('devList').innerHTML.includes('running'), 're-run stale running gone');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh');
+
+  // A1-A5: stuck partial identity is not identified, missing chips,
+  // no_group reason, error reason, red pills, viewer gating.
+  perms = ['collector.run', 'device.remove'];
+  deviceServer = [
+    { ip: '10.0.0.1', hostname: 'stuck1', collection_status: 'stuck',
+      identity_status: 'unidentified', identify_missing: ['version'],
+      identity: { vendor: 'Arista', os: 'EOS', version: '', os_tag: 'eos', hardware: 'DCS-7050' },
+      snapshots: [], device_tabs: {} },
+    { ip: '10.0.0.2', hostname: 'nogroup1', collection_status: 'stuck',
+      identity_status: 'identified', identify_missing: ['device_group'],
+      identity: { vendor: 'Cisco', os: 'IOS XE', version: '17.9', os_tag: 'ios-xe', hardware: 'ISR' },
+      group_rejections: [{ group_id: 'g1', group_name: 'Catalyst', reasons: ["model 'C9300*' does not match hardware 'ISR'"] }],
+      snapshots: [], device_tabs: {} },
+    { ip: '10.0.0.3', hostname: 'err1', collection_status: 'error',
+      identity_status: 'unidentified',
+      identify_error: 'SSH authentication failed — stopped to avoid account lockout; check credential profile',
+      identity: {}, snapshots: [{ command: 'show version', raw: 'old', parsed: [] }],
+      device_tabs: { Overview: { columns: [['platform','Platform (observed)']], rows: [['1.0']],
+        column_sources: { platform: 'show version' }, sources: [] } },
+      data_stale: true, last_good_collected_at: 1760000000, last_collected_at: 1760000000 },
+  ];
+  openDevice = null; lastDevicesJson = '';
+  await loadDevices();
+  assert.match($('devList').innerHTML, /<b>0<\\/b><span>identified<\\/span>/,
+    'stuck/no-group devices do not count as identified');
+  assert.match($('devList').innerHTML, /Arista · EOS/, 'captured vendor/os shown for stuck');
+  assert.match($('devList').innerHTML, /misschip">version ✕/, 'missing version chip in list');
+  assert.match($('devList').innerHTML, /no matching Device Group/, 'no_group labelled');
+  assert.match($('devList').innerHTML, /Catalyst: model/, 'first rejection reason shown');
+  assert.match($('devList').innerHTML, /SSH authentication failed/, 'error reason under pill');
+  assert.match($('devList').innerHTML, /pill sotp bad">stuck/, 'stuck pill red/bad');
+  assert.match($('devList').innerHTML, /pill sotp bad">error/, 'error pill red/bad');
+  assert.match($('devList').innerHTML, /data-collect="10.0.0.1"/, 'Re-run shown with collector.run');
+  await $('devList').onclick(evt({ '[data-devview]': { dataset: { devview: '10.0.0.1' } } }));
+  assert.match($('devDetail').innerHTML, /Identify stuck, missing: version/, 'steps stuck wording');
+  assert.ok(!$('devDetail').innerHTML.includes('Identified Arista'), 'steps never claim identified when stuck');
+  await $('devDetail').onclick(evt({ '[data-devback]': { dataset: { devback: '1' } } }));
+  await $('devList').onclick(evt({ '[data-devview]': { dataset: { devview: '10.0.0.3' } } }));
+  assert.match($('devDetail').innerHTML, /Collection error:<\\/b> SSH authentication failed/, 'error banner in detail');
+  assert.match($('devDetail').innerHTML, /Showing data from the last successful collection on/, 'stale banner');
+  assert.match($('devDetail').innerHTML, /stale-data/, 'stale tables greyed');
+  assert.match($('devDetail').innerHTML, /data-del="10.0.0.3"/, 'Remove shown with device.remove');
+  // Viewer/L1: no Re-run, no Remove.
+  perms = [];
+  lastDevicesJson = ''; renderDevices();
+  assert.ok(!$('devDetail').innerHTML.includes('data-collect='), 'viewer sees no Re-run');
+  assert.ok(!$('devDetail').innerHTML.includes('data-del='), 'viewer sees no Remove');
+  await $('devDetail').onclick(evt({ '[data-devback]': { dataset: { devback: '1' } } }));
+  assert.ok(!$('devList').innerHTML.includes('data-collect='), 'viewer list has no Re-run');
+  perms = ['collector.run', 'device.remove'];
+
+  // A6: expanded details + view survive a poll cycle; unchanged data
+  // does not re-render at all.
+  deviceServer = [{ ip: '10.0.0.9', hostname: 'poll1', collection_status: 'running',
+    identity_status: 'identified', group_name: 'g1',
+    identity: { vendor: 'Arista', os: 'EOS', version: '4.30', os_tag: 'eos', hardware: 'DCS' },
+    snapshots: [{ command: 'show version', parser_name: 'p', raw: 'raw-out', parsed: [] },
+                { command: 'show inventory', parser_name: 'p2', raw: 'inv', parsed: [] }],
+    device_tabs: {} }];
+  openDevice = '10.0.0.9'; openDeviceTab = 'Overview'; lastDevicesJson = '';
+  openDetails = new Set(['show inventory']);
+  await loadDevices();
+  assert.match($('devDetail').innerHTML, /<details data-cmd="show inventory" open>/,
+    'expanded output open before poll');
+  const htmlBeforePoll = $('devDetail').innerHTML;
+  await loadDevices(); // same data: no re-render
+  assert.equal($('devDetail').innerHTML, htmlBeforePoll, 'unchanged poll does not redraw');
+  deviceServer[0].collection_status = 'done';
+  await loadDevices(); // changed data: re-render, details stay open, tab kept
+  assert.match($('devDetail').innerHTML, /<details data-cmd="show inventory" open>/,
+    'expanded output still open after poll re-render');
+  assert.equal(openDeviceTab, 'Overview', 'sub-tab preserved across poll');
+  assert.match($('devDetail').innerHTML, /Collection: done/, 'poll updated status');
+
+  // B4 group editor: Overview coverage + duplicate-column warning.
+  collector.parsers.push(
+    { id: 'p-cov-ver', name: 'cov_ver', command: 'show version', group_ids: ['cov1'],
+      records: [{ VERSION: '17.9', MGMT: '10.0.0.1' }],
+      template: 'Value VERSION (\\S+)\\nValue MGMT (\\S+)\\n\\nStart\\n  ^x \${VERSION} \${MGMT} -> Record' },
+    { id: 'p-cov-ip', name: 'cov_ip', command: 'show ip interface brief', group_ids: ['cov1'],
+      records: [{ IP_ADDRESS: '10.0.0.2' }],
+      template: 'Value IP_ADDRESS (\\S+)\\n\\nStart\\n  ^x \${IP_ADDRESS} -> Record' });
+  server.groups.push({ id: 'cov1', name: 'Coverage', os_tag: 'ios-xe', commands: [] });
+  editGroup({ id: 'cov1', name: 'Coverage', os_tag: 'ios-xe', model: '*',
+    priority: 100, commands: [
+      { command: 'show version', parser_id: 'p-cov-ver', device_tab: 'Overview',
+        field_map: { VERSION: 'Overview.platform', MGMT: 'Overview.mgmt_ip' } },
+      { command: 'show ip interface brief', parser_id: 'p-cov-ip', device_tab: 'Overview',
+        field_map: { IP_ADDRESS: 'Overview.mgmt_ip' } }] });
+  assert.match($('groupEdit').innerHTML, /Overview coverage:/, 'coverage line in editor');
+  assert.match($('groupEdit').innerHTML, /platform ← <code>show version/, 'coverage source');
+  assert.match($('groupEdit').innerHTML, /still unlinked: model, serial, vlans, status/,
+    'coverage unlinked keys');
+  assert.match($('groupEdit').innerHTML,
+    /mgmt_ip. is linked by both .show ip interface brief. and .show version.; the first command wins/,
+    'duplicate Overview column warning in editor');
+  // B5 JS mirror: BGP neighbour command defaults Neighbours + auto protocol.
+  assert.equal(defaultDeviceTab('show ip bgp neighbors'), 'Neighbours', 'bgp neighbours tab');
+  const bgp = transformRecords([{ NEIGHBOR: '10.0.0.2' }], 'Neighbours',
+    { NEIGHBOR: 'Neighbours.remote_device' }, 'show ip bgp neighbors');
+  assert.ok(bgp.rows[0].includes('BGP'), 'bgp auto protocol in preview');
+  const ospf = transformRecords([{ NEIGHBOR: '10.0.0.2' }], 'Neighbours',
+    { NEIGHBOR: 'Neighbours.remote_device' }, 'show ip ospf neighbors');
+  assert.ok(ospf.rows[0].includes('OSPF'), 'ospf auto protocol in preview');
+
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

@@ -76,6 +76,12 @@ def out(cmd, ip):
                 "radius-server host 10.0.0.5 key RadSecret1\n"
                 "set password ENC FortinetEncBlob123\n"
                 "encrypted-password \"$9$JunosSecret123\"\n")
+    if "show vlan" in cmd:
+        return "vlan 1, 15\n"
+    if "show ip interface brief" in cmd:
+        return "mgmt 10.0.0.9/24\n"
+    if "show interfaces status" in cmd:
+        return "mgmt 10.9.9.9/24\n"
     if "show lldp" in cmd:
         if ip.endswith(".11"): return "neighbor switch2\n" + ("x"*100+"\n")*2500
         return "neighbor switch2\n"
@@ -147,12 +153,26 @@ def check(name, cond, detail=""):
 
 try:
     wait_health()
+    for _ in range(60):
+        try:
+            c,_=req("GET",DISC+"/health")
+            if c==200: break
+        except Exception: pass
+        time.sleep(0.25)
     # internal/collect token gate
     c,_=req("POST",DISC+"/internal/collect",{"ip":"10.0.0.9","profile_id":"prof-good","commands":["show version"]})
     check("internal collect no token 403", c==403, c)
     c,v=req("POST",DISC+"/internal/collect",{"ip":"10.0.0.9","profile_id":"prof-good","commands":["show version"]},
             headers={"X-Internal-Token":"test-token"})
     check("internal collect with token 200", c==200 and v["outputs"][0]["ok"], v)
+    c,v=req("POST",DISC+"/internal/collect",
+            {"ip":"10.0.0.99","profile_id":"prof-bad",
+             "commands":["show version","show inventory","show vlan brief"]},
+            headers={"X-Internal-Token":"test-token"})
+    check("internal collect one output per command on auth stop",
+          c==200 and len(v["outputs"])==3
+          and v["outputs"][0]["auth_failed"]
+          and all(not o["ok"] and "not run" in o["error"] for o in v["outputs"][1:]), v)
     # token gate on ALL discovery endpoints (scan/jump/status/cancel)
     for method,path,body in [("POST","/api/scan",{"targets":"10.0.0.1","probes":{"ssh":True}}),
                              ("POST","/api/jump/test",{"jump":{"ip":"10.0.0.254"},"jump_profile_id":"prof-jump"}),
@@ -328,6 +348,102 @@ try:
           any(e["type"]=="collection.completed"
               and "Neighbours" in (e["data"].get("device_tabs") or [])
               for e in v["events"]), v["events"][-10:])
+    # B4+B1: three+ commands merge into ONE Overview record, and saving
+    # the group recollects its members with no manual Re-run.
+    def mkparser(command, tag, template, raw):
+        c,v=req("POST",FE+"/api/collector/parsers",
+          {"vendor":"Arista","command":command,"custom_tag":tag,
+           "template":template,"raw":raw,"group_ids":["all-eos"]})
+        assert c==200,v; return v["parser"]["id"]
+    inv_pid=mkparser("show inventory","e2e-ov",
+      "Value MODEL (\\S+)\n\nStart\n  ^Model: ${MODEL}$$ -> Record","Model: DCS-7050")
+    vlan_pid=mkparser("show vlan brief","e2e-ov",
+      "Value VLANS (.+)\n\nStart\n  ^vlan ${VLANS}$$ -> Record","vlan 1, 15")
+    mgmt_pid=mkparser("show ip interface brief","e2e-ov",
+      "Value IP_ADDRESS (\\S+)\n\nStart\n  ^mgmt ${IP_ADDRESS}$$ -> Record","mgmt 10.0.0.9/24")
+    mgmt2_pid=mkparser("show interfaces status","e2e-ov",
+      "Value IP_ADDRESS (\\S+)\n\nStart\n  ^mgmt ${IP_ADDRESS}$$ -> Record","mgmt 10.9.9.9/24")
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    eos=[g for g in st["groups"] if g["id"]=="all-eos"][0]
+    def setmap(cmd,pid,tab,fm):
+        for m in eos["commands"]:
+            if m["command"]==cmd:
+                m.update({"parser_id":pid,"device_tab":tab,"field_map":fm}); return
+        eos["commands"].append({"command":cmd,"parser_id":pid,"device_tab":tab,"field_map":fm})
+    setmap("show inventory",inv_pid,"Overview",{"MODEL":"Overview.model"})
+    setmap("show vlan brief",vlan_pid,"Overview",{"VLANS":"Overview.vlans"})
+    setmap("show ip interface brief",mgmt_pid,"Overview",{"IP_ADDRESS":"Overview.mgmt_ip"})
+    setmap("show interfaces status",mgmt2_pid,"Overview",{"IP_ADDRESS":"Overview.mgmt_ip"})
+    # group command order decides first-wins for duplicate mgmt_ip
+    order={"show version":0,"show inventory":1,"show ip interface brief":2,
+           "show interfaces status":3,"show vlan brief":4}
+    eos["commands"].sort(key=lambda m: order.get(m["command"], 9))
+    before_ts=devices()["10.0.0.9"].get("last_collected_at",0)
+    c,v=req("POST",FE+"/api/collector/groups",eos); assert c==200,v
+    check("duplicate Overview column warning on group save",
+          any("mgmt_ip" in w and "first command wins" in w
+              for w in v.get("warnings",[])), v)
+    check("group save requeues members", v.get("requeued",0)>=1, v)
+    end=time.time()+60; dev=None
+    while time.time()<end:
+        dev=devices()["10.0.0.9"]
+        ov=dev.get("device_tabs",{}).get("Overview",{})
+        if (dev.get("collection_status")=="done"
+            and dev.get("last_collected_at",0)>=before_ts
+            and len(ov.get("rows",[]))==1
+            and "DCS-7050" in ov["rows"][0]): break
+        time.sleep(0.3)
+    ov=dev.get("device_tabs",{}).get("Overview",{})
+    check("group save recollected member without manual re-run",
+          dev.get("collection_status")=="done" and len(ov.get("rows",[]))==1, dev)
+    check("overview one merged record from many commands",
+          ov["rows"][0]==["4.30.1F","DCS-7050","10.0.0.9","1, 15"]
+          or set(ov["rows"][0])>={"4.30.1F","DCS-7050","10.0.0.9","1, 15"}, ov)
+    check("overview column sources recorded",
+          ov.get("column_sources",{}).get("platform")=="show version"
+          and ov.get("column_sources",{}).get("model")=="show inventory"
+          and ov.get("column_sources",{}).get("mgmt_ip")=="show ip interface brief", ov)
+    c,v=req("GET",FE+"/api/events?limit=200"); assert c==200
+    check("collection.requeued event emitted",
+          any(e["type"]=="collection.requeued"
+              and e["data"].get("reason")=="group_saved"
+              and e["data"].get("group_id")=="all-eos"
+              and e["data"].get("count",0)>=1 for e in v["events"]),
+          v["events"][-10:])
+    # B1+B2: disabling the matching groups recollects the Catalyst
+    # device into no_group: group cleared, last-good data kept + stale.
+    # Re-enabling recollects the stuck no_group device back to done.
+    def set_group_enabled(gid, enabled):
+        c,st=req("GET",FE+"/api/collector/state"); assert c==200
+        g=[x for x in st["groups"] if x["id"]==gid][0]
+        g["enabled"]=enabled
+        c,v=req("POST",FE+"/api/collector/groups",g); assert c==200,v
+        return v
+    set_group_enabled("catalyst-9300", False)
+    wait_status(["10.0.0.10"], {"done","partial","stuck","error"})
+    # grp-e2e-gui is also ios-xe and would still match; disable every
+    # ios-xe group so the device truly has no matching group.
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    for g in st["groups"]:
+        if g.get("os_tag")=="ios-xe" and g.get("enabled",True):
+            set_group_enabled(g["id"], False)
+    d=wait_status(["10.0.0.10"], {"stuck"})
+    dev=d["10.0.0.10"]
+    check("no_group clears group and flags stale data",
+          dev.get("group_id")=="" and dev.get("group_name")==""
+          and dev.get("identify_missing")==["device_group"]
+          and dev.get("data_stale") is True
+          and bool(dev.get("snapshots"))
+          and bool(dev.get("last_good_collected_at")), dev)
+    check("no_group rejection reasons stored",
+          bool(dev.get("group_rejections")), dev.get("group_rejections"))
+    set_group_enabled("all-ios-xe", True)
+    d=wait_status(["10.0.0.10"], {"done","partial"})
+    dev=d["10.0.0.10"]
+    check("stuck no_group device recollected on group save, stale cleared",
+          dev.get("group_id")=="all-ios-xe" and dev.get("data_stale") is False, dev)
+    set_group_enabled("catalyst-9300", True)
+    wait_status(["10.0.0.10"], {"done","partial","stuck","error"})
     # bulk delete groups/parsers: one call, references cleaned, keeper stays
     for gid,name in [("grp-bulk-keep","Bulk Keep"),("grp-bulk-drop","Bulk Drop")]:
         c,v=req("POST",FE+"/api/collector/groups",

@@ -879,6 +879,20 @@ fn nested_collect_script(device: &Jump, cmd: &str) -> String {
             shell_quote(&device.secret), shell_quote(&target), shell_quote(cmd))
     }
 }
+
+/// Guarantee one entry per requested command, in request order. Any
+/// command without an output (early stop, dropped entry) gets an
+/// explicit failed entry instead of silently vanishing.
+fn complete_outputs(commands: &[String], outs: Vec<Value>) -> Vec<Value> {
+    let mut pool = outs;
+    commands.iter().map(|cmd| {
+        match pool.iter().position(|o| o["command"].as_str() == Some(cmd.as_str())) {
+            Some(i) => pool.remove(i),
+            None => json!({"command": cmd, "ok": false, "raw": "",
+                "auth_failed": false, "error": "no output returned"}),
+        }
+    }).collect()
+}
 fn collect_outputs(body: &Value) -> Result<Value, String> {
     let ip = body["ip"].as_str().unwrap_or("").to_string();
     ip.parse::<Ipv4Addr>().map_err(|_| "bad ip".to_string())?;
@@ -900,10 +914,24 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
         j.port = body["jump_port"].as_u64().map(|p| p as u16).or(Some(22));
         Some(j)
     };
+    // B3: exactly one output entry per requested command on every
+    // path (direct, jump, mid-list failure, auth stop, bad command),
+    // so the frontend can pair outputs to commands by name.
     let mut outs = vec![];
+    let mut stopped = false;
     for c in body["commands"].as_array().cloned().unwrap_or_default() {
         let cmd = c.as_str().unwrap_or("").trim().to_string();
-        molecule_new::collector::validate_command(&cmd)?;
+        if stopped {
+            outs.push(json!({"command": cmd, "ok": false, "raw": "",
+                "auth_failed": true,
+                "error": "not run: SSH authentication failed earlier in this batch"}));
+            continue;
+        }
+        if let Err(e) = molecule_new::collector::validate_command(&cmd) {
+            outs.push(json!({"command": cmd, "ok": false, "raw": "",
+                "auth_failed": false, "error": e}));
+            continue;
+        }
         let result = match &jump_host {
             Some(j) => ssh_cmd_stdin(j, "bash -s",
                 Some(nested_collect_script(&device, &cmd).into_bytes()),
@@ -917,19 +945,22 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
                     "auth_failed": auth_failed,
                     "error": if ok { String::new() }
                              else { stderr.chars().take(500).collect::<String>() }}));
-                // Stop: more commands = more failed logins = lockout risk.
-                if auth_failed { break; }
+                // Stop running: more commands = more failed logins =
+                // lockout risk. Remaining commands still get entries.
+                if auth_failed { stopped = true; }
             }
             Err(e) => {
                 let auth_failed = is_auth_failure(&e);
                 outs.push(json!({"command": cmd, "ok": false, "raw": "",
                     "auth_failed": auth_failed, "error": e}));
-                if auth_failed { break; }
+                if auth_failed { stopped = true; }
             }
         }
     }
+    let commands: Vec<String> = body["commands"].as_array().cloned().unwrap_or_default()
+        .iter().map(|c| c.as_str().unwrap_or("").trim().to_string()).collect();
     Ok(json!({"ip": ip, "via": if jump_host.is_some() { "jump" } else { "direct" },
-              "outputs": outs}))
+              "outputs": complete_outputs(&commands, outs)}))
 }
 
 fn handle(mut stream: TcpStream, jobs: Jobs) {
@@ -1265,6 +1296,23 @@ mod tests {
         let d = Jump { auth: "key".into(), secret: "-----BEGIN KEY-----".into(), ..d };
         let script = nested_collect_script(&d, "show version");
         assert!(script.contains("mktemp") && script.contains("chmod 600"));
+    }
+
+    #[test]
+    fn complete_outputs_one_entry_per_command() {
+        let cmds: Vec<String> = ["show version", "show inventory", "show vlan brief"]
+            .iter().map(|x| x.to_string()).collect();
+        // mid-list failure entry kept; missing tail filled; order = request
+        let outs = vec![
+            json!({"command":"show inventory","ok":false,"error":"boom"}),
+            json!({"command":"show version","ok":true,"raw":"v"})];
+        let done = complete_outputs(&cmds, outs);
+        assert_eq!(done.len(), 3);
+        assert_eq!(done[0]["raw"], "v");
+        assert_eq!(done[1]["error"], "boom");
+        assert_eq!(done[2]["ok"], false);
+        assert_eq!(done[2]["error"], "no output returned");
+        assert_eq!(complete_outputs(&cmds, vec![]).len(), 3);
     }
 
 }
