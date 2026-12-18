@@ -69,8 +69,8 @@ pub fn canonical_interface(v: &str) -> String {
         "fo" | "fortygigabitethernet" => Some(format!("FortyGigabitEthernet{tail}")),
         "hu" | "hundredgige" => Some(format!("HundredGigE{tail}")),
         "fa" | "fastethernet" => Some(format!("FastEthernet{tail}")),
-        "eth" | "ethernet" if tail.contains('/') =>
-            Some(format!("Ethernet{tail}")),
+        "et" | "ethernet" => Some(format!("Ethernet{tail}")),
+        "eth" if tail.contains('/') => Some(format!("Ethernet{tail}")),
         "po" | "port-channel" | "portchannel" =>
             Some(format!("Port-channel{tail}")),
         "vl" | "vlan" => Some(format!("Vlan{tail}")),
@@ -602,6 +602,17 @@ pub fn build_topology(devices: &[Value], rows: &[Value], at: u64) -> Value {
                     r.get("prefix").cloned().unwrap_or_default(), devs[0]), me, at));
         }
     }
+    // A real CDP/LLDP link between a pair supersedes inferred
+    // ARP/MAC/route evidence for the same pair (one link, not two).
+    {
+        let neighbour_pairs: HashSet<(String, String)> = links.iter()
+            .filter(|l| l["kind"].as_str() == Some("neighbour"))
+            .map(|l| (l["a_device"].as_str().unwrap_or("").into(),
+                      l["b_device"].as_str().unwrap_or("").into())).collect();
+        links.retain(|l| l["kind"].as_str() == Some("neighbour")
+            || !neighbour_pairs.contains(&(l["a_device"].as_str().unwrap_or("").into(),
+                                           l["b_device"].as_str().unwrap_or("").into())));
+    }
     // Dedupe unmanaged by (seen_by, remote_device, local_interface).
     let mut seen = HashSet::new();
     unmanaged.retain(|u| seen.insert((u["seen_by"].clone(),
@@ -673,7 +684,8 @@ mod tests {
                        ("Vl15", "Vlan15"), ("Lo0", "Loopback0"),
                        ("mgmt0", "Management0"), ("xe-0/0/0.0", "xe-0/0/0.0"),
                        ("ae0", "ae0"), ("fxp0", "fxp0"), ("eth0", "eth0"),
-                       ("ens160", "ens160"), ("bond0", "bond0")] {
+                       ("ens160", "ens160"), ("bond0", "bond0"), ("Et1", "Ethernet1"),
+                       ("Ethernet1", "Ethernet1")] {
             assert_eq!(canonical_interface(a), b, "{a}");
         }
         let (short, aliases) = normalize_hostname("SW1.Example.COM");
@@ -736,9 +748,15 @@ mod tests {
         assert_eq!(lldp.len(), 1, "A->B and B->A one link: {edges:?}");
         assert_eq!(lldp[0]["confirmed"], true);
         assert_eq!(lldp[0]["confidence"], "high");
-        // inferred direct even if LLDP disabled: ARP + MAC + Route
+        // Real neighbour link supersedes inferred evidence for the pair.
+        assert!(edges.iter().all(|e| e["kind"] == "neighbour"), "{edges:?}");
+        // Inferred direct when LLDP disabled: ARP + MAC + Route.
+        let mut devs2 = devs.clone();
+        for d in &mut devs2 { d["device_tabs"]["Neighbours"]["rows"] = json!([]); }
+        let topo2 = build_topology(&devs2, &rows, 200);
+        let edges2 = topo2["edges"].as_array().unwrap();
         for kind in ["inferred-arp", "inferred-mac", "inferred-route"] {
-            assert!(edges.iter().any(|e| e["kind"] == kind), "{kind} {edges:?}");
+            assert!(edges2.iter().any(|e| e["kind"] == kind), "{kind} {edges2:?}");
         }
         let un = topo["unmanaged"].as_array().unwrap();
         assert_eq!(un.len(), 1);

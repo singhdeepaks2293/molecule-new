@@ -50,7 +50,7 @@ const SPECS:&[Spec]=&[
   ("display lldp neighbor brief","Neighbours","Value LOCAL_INTERFACE (\\S+)\nValue NEIGHBOR (\\S+)\nValue REMOTE_PORT (\\S+)\n\nStart\n  ^${LOCAL_INTERFACE}\\s+${NEIGHBOR}\\s+${REMOTE_PORT} -> Record","GE0/0/0 sw2 GE0/0/1\n"),
  ]},
  Spec{vendor:"Fortinet",tag:"fortios",group:"all-fortios",name:"All FortiOS",cmds:&[
-  ("get system interface","Interfaces","Value Filldown INTERFACE (\\S+)\nValue IP_ADDRESS (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue STATUS (\\w+)\nValue MAC_ADDRESS ([0-9a-fA-F:]{17})\n\nStart\n  ^== \\[ ${INTERFACE} \\]\n  ^\\s+ip: ${IP_ADDRESS} -> Record\n  ^\\s+status: ${STATUS} -> Record\n  ^\\s+macaddr: ${MAC_ADDRESS} -> Record","== [ port1 ]\n\tip: 10.0.0.1 255.255.255.0\n\tstatus: up\n\tmacaddr: aa:aa:aa:aa:aa:01\n== [ mgmt ]\n\tip: 10.9.9.1 255.255.255.0\n\tstatus: up\n"),
+  ("get system interface","Interfaces","Value INTERFACE (\\S+)\nValue IP_ADDRESS (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue STATUS (\\w+)\nValue MAC_ADDRESS ([0-9a-fA-F:]{17})\n\nStart\n  ^name:\\s+${INTERFACE}\\s+.*ip:\\s+${IP_ADDRESS}\\s+\\S+\\s+status:\\s+${STATUS} -> Record","== [ port1 ]\nname: port1 mode: static ip: 10.0.0.1 255.255.255.0 status: up type: physical mtu: 1500\n== [ mgmt ]\nname: mgmt mode: static ip: 10.9.9.1 255.255.255.0 status: up type: physical\n== [ port3 ]\nname: port3 mode: static ip: 0.0.0.0 0.0.0.0 status: down type: physical\n"),
   ("get system arp","ARP","Value IP_ADDRESS (\\d+\\.\\d+\\.\\d+\\.\\d+)\nValue MAC_ADDRESS ([0-9a-fA-F:]{17})\nValue INTERFACE (\\S+)\n\nStart\n  ^${IP_ADDRESS}\\s+\\d+\\s+${MAC_ADDRESS}\\s+${INTERFACE} -> Record","10.0.0.2 0 bb:bb:bb:bb:bb:02 port1\n"),
  ]},
  Spec{vendor:"Palo Alto",tag:"pan-os",group:"all-pan-os",name:"All PAN-OS",cmds:&[

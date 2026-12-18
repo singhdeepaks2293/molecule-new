@@ -495,7 +495,7 @@ tabs, no SSH). Identifier/topology rows use the same
 only. Events: `identifiers.updated`, `identifiers.conflict`,
 `topology.rebuilt` (counts only, no secrets).
 
-Verified: `cargo test` 74/74 (incl. 5 ntc-style TextFSM fixtures,
+Verified: `cargo test` 75/75 (incl. 5 ntc-style TextFSM fixtures,
 Overview merge/vlans-union/first-wins+warning, output pairing,
 recollect selection, saved-mapping preservation, CDP/LLDP-only
 neighbours, stale-flag set/clear, one-output-per-command,
@@ -522,6 +522,17 @@ suggested commands, builtin delete refused, topology rebuild/shape,
 unmanaged neighbour, identifiers + lookup, Viewer counts-only,
 imported neighbour resolves earlier row, topology link, duplicate
 hostname ambiguous, device removal removes identifiers).
+Local NetworkSandbox drone E2E (2026-12-18, native binaries, no
+Docker in this VM): frontend+discovery+vault+iam+Postgres with EOS /
+IOS-XE / FortiGate / Junos drones on 127.0.0.2-.5:22 — scan found
+4/4 SSH, import auto-collected all 4 to `done` (Drones EOS DRN-7050X,
+IOS-XE DRN-9300, FortiOS DRN-FGT, Junos drn-jun; Identify accepts
+Drones-flavour outputs and learns hostname from Identify raw),
+Interfaces/Neighbours/Routes tabs filled, identifiers stored
+(4/8/5/4 rows), LLDP EOS<->IOS-XE resolved both ends into one
+`confirmed` link, duplicate 10.0.0.1 correctly ambiguous. Packet
+capture was not permitted in this VM (tcpdump lo: operation not
+permitted) — capture on the lab host before claiming wire proof.
 GUI logic E2E: `node scripts/e2e_collector_gui.mjs` runs the real
 collector JS against partial legacy state — Add Identify rule, saved
 groups/parsers render, group Edit parser dropdown, group re-save

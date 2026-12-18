@@ -693,9 +693,10 @@ fn collect_device(ip:String,actor_name:String){
   let raw=outs.iter().map(|o|o["raw"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
   let (matched,id,missing)=molecule_new::collector::evaluate_rule(&rule,&raw);
   if !matched{continue}
-  if missing.is_empty(){identity=Some(id);
+  if missing.is_empty(){let hn=id["hostname"].as_str().unwrap_or("").to_string();identity=Some(id);
    let safe=redact_outputs(&outs);
-   update_device(&ip,|d|{d["identify_outputs"]=json!(safe)});break}
+   update_device(&ip,|d|{d["identify_outputs"]=json!(safe);
+    if !hn.is_empty(){d["hostname"]=json!(hn)}});break}
   stuck=Some((id,redact_outputs(&outs),missing));break;
  }
  let Some(identity)=identity else{

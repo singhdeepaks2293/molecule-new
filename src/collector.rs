@@ -126,12 +126,12 @@ pub const LINUX_HW_REGEX:&str=r"(?:Hardware Model:\s*(.+)|(?:^|\n)([A-Za-z][A-Za
 const OLD_LINUX_HW_REGEX:&str=r"^(?:Linux)\s+(\S+)";
 pub fn default_state()->Value{
  let identify=vec![
-  rule("cisco-iosxe","Cisco IOS-XE",&["show version","show inventory"],&["Cisco IOS XE","IOS-XE"],"ios-xe",r"(Cisco)",r"(IOS XE|IOS-XE)",r"Version\s+([0-9][0-9A-Za-z.\-]*)",r"(?:Model Number|PID)\s*[: ]\s*([A-Za-z0-9\-]+)"),
+  rule("cisco-iosxe","Cisco IOS-XE",&["show version","show inventory"],&["Cisco IOS XE","IOS-XE"],"ios-xe",r"(Cisco|Drones)",r"(IOS XE|IOS-XE)",r"Version\s+([0-9][0-9A-Za-z.\-]*)",r"(?:Model Number|PID)\s*[: ]\s*([A-Za-z0-9\-]+)"),
   rule("cisco-nxos","Cisco NX-OS",&["show version","show inventory"],&["NX-OS","Nexus"],"nx-os",r"(Cisco)",r"(NX-OS)",r"(?:system:|NXOS: version)\s*([0-9][0-9A-Za-z.\-]*)",r"(?:cisco Nexus|Model Number|PID)\s*[: ]?\s*([A-Za-z0-9\-]+)"),
-  rule("juniper-junos","Juniper Junos",&["show version","show chassis hardware"],&["JUNOS","Junos"],"junos",r"(Juniper)",r"(JUNOS|Junos)",r"JUNOS Software Release \[([^\]]+)\]",r"Model:\s*([A-Za-z0-9\-]+)"),
-  rule("arista-eos","Arista EOS",&["show version","show inventory"],&["Arista","EOS"],"eos",r"(Arista)",r"(EOS)",r"Software image version:\s*([0-9][0-9A-Za-z.\-]*)",r"Model:\s*([A-Za-z0-9\-]+)"),
+  rule("juniper-junos","Juniper Junos",&["show version","show chassis hardware"],&["JUNOS","Junos","Drones OS Software Suite"],"junos",r"(Juniper|Drones)",r"(JUNOS|Junos|Drones OS)",r"(?:JUNOS Software Release|Drones OS Software Suite) \[([^\]]+)\]",r"Model:\s*([A-Za-z0-9\-]+)"),
+  rule("arista-eos","Arista EOS",&["show version","show inventory","show hostname"],&["Arista","EOS"],"eos",r"(Arista|Drones)",r"(EOS)",r"Software image version:\s*(?:Drones EOS-flavour\s*)?([0-9][0-9A-Za-z.\-]*)",r"(?:Model:\s*([A-Za-z0-9\-]+)|^Drones\s+(DRN-[A-Za-z0-9\-]+))"),
   rule("huawei-vrp","Huawei VRP",&["display version","display device"],&["Huawei","VRP"],"vrp",r"(Huawei)",r"(VRP)",r"Version\s+([0-9][0-9A-Za-z.\-]*)",r"(?:Board Type|Model)\s*[: ]\s*([A-Za-z0-9\-]+)"),
-  rule("fortinet-fortios","Fortinet FortiOS",&["get system status"],&["FortiGate","FortiOS"],"fortios",r"(Fortinet|FortiGate)",r"(FortiOS)",r"Version:\s*FortiGate-\S+\s+v([0-9.]+)",r"Version:\s*(FortiGate-[A-Za-z0-9\-]+)"),
+  rule("fortinet-fortios","Fortinet FortiOS",&["get system status"],&["FortiGate","FortiOS","DRN-FGT"],"fortios",r"(Fortinet|FortiGate)|Version:\s*(DRN)",r"(FortiOS|DRN-FGT)",r"Version:\s*(?:FortiGate-\S+|DRN-FGT)\s+v([0-9.]+)",r"Version:\s*((?:FortiGate|DRN)-[A-Za-z0-9\-]+)"),
   rule("paloalto-panos","Palo Alto PAN-OS",&["show system info"],&["PAN-OS","Palo Alto"],"pan-os",r"(Palo Alto)",r"(PAN-OS)",r"sw-version:\s*([0-9.]+)",r"model:\s*([A-Za-z0-9\-]+)"),
   rule("nokia-sros","Nokia SR OS",&["show version"],&["SR OS","Nokia"],"sr-os",r"(Nokia)",r"(SR OS)",r"TiMOS-\S+-([0-9.]+)",r"(?:System Type|Model)\s*[: ]\s*([A-Za-z0-9\-]+)"),
   rule("nokia-srlinux","Nokia SR Linux",&["info version"],&["SR Linux"],"sr-linux",r"(Nokia)",r"(SR Linux)",r"Version\s*[: ]\s*([0-9.]+)",r"Chassis Type\s*[: ]\s*([A-Za-z0-9\-]+)"),
@@ -153,10 +153,18 @@ pub fn valid_regex(p:&str)->Result<(),String>{regex::Regex::new(p).map(|_|()).ma
 pub fn identify_from_outputs(state:&Value,outputs:&[(String,String,String)])->Value{
  // outputs: (rule_id, command, raw) grouped by caller per rule via evaluate_rule
  let _=state;let _=outputs;json!({})}
+/// Hostname from Identify raw output (fresh installs have no other
+/// source until config collection): Junos/FortiOS/EOS `Hostname: x`,
+/// IOS-XE `<host> uptime is ...` (Drones: `Drones <host> uptime is`).
+pub fn extract_hostname(raw:&str)->String{
+ for pat in [r"(?m)^Hostname:\s*([A-Za-z0-9_.-]+)",
+             r"(?m)^(?:Drones\s+)?([A-Za-z0-9_.-]+)\s+uptime is\b"]{
+  if let Some(h)=capture(pat,raw){return h}}
+ String::new()}
 pub fn evaluate_rule(rule:&Value,raw:&str)->(bool,Value,Vec<String>){
  let words=rule["match_words"].as_array().cloned().unwrap_or_default();
  let matched=words.is_empty()||words.iter().any(|w|raw.to_lowercase().contains(&w.as_str().unwrap_or("").to_lowercase()));
- let mut id=json!({"vendor":"","os":"","os_tag":rule["os_tag"],"version":"","hardware":"","rule_id":rule["id"],"rule_name":rule["name"]});
+ let mut id=json!({"vendor":"","os":"","os_tag":rule["os_tag"],"version":"","hardware":"","hostname":extract_hostname(raw),"rule_id":rule["id"],"rule_name":rule["name"]});
  let mut missing=vec![];
  for f in ["vendor","os","version","hardware"]{
    match capture(rule["regex"][f].as_str().unwrap_or(""),raw){
@@ -379,6 +387,21 @@ pub fn normalize_state(state:&mut Value){
     cmds.retain(|c|c!="cat /sys/class/dmi/id/product_name");
     cmds.push("cat /sys/class/dmi/id/product_name".into());
     r["commands"]=json!(cmds);}}}
+ // Repair seeded identify rules saved before Drones-flavour outputs
+ // were accepted (exact old regex tuple only; user edits are kept).
+ {
+  let old:[(&str,[&str;4]);4]=[
+   ("cisco-iosxe",[r"(Cisco)",r"(IOS XE|IOS-XE)",r"Version\s+([0-9][0-9A-Za-z.\-]*)",r"(?:Model Number|PID)\s*[: ]\s*([A-Za-z0-9\-]+)"]),
+   ("juniper-junos",[r"(Juniper)",r"(JUNOS|Junos)",r"JUNOS Software Release \[([^\]]+)\]",r"Model:\s*([A-Za-z0-9\-]+)"]),
+   ("arista-eos",[r"(Arista)",r"(EOS)",r"Software image version:\s*([0-9][0-9A-Za-z.\-]*)",r"Model:\s*([A-Za-z0-9\-]+)"]),
+   ("fortinet-fortios",[r"(Fortinet|FortiGate)",r"(FortiOS)",r"Version:\s*FortiGate-\S+\s+v([0-9.]+)",r"Version:\s*(FortiGate-[A-Za-z0-9\-]+)"])];
+  if let Some(rules)=state["identify"].as_array_mut(){
+   for r in rules{
+    if let Some((_,tuple))=old.iter().find(|(id,_)|r["id"].as_str()==Some(id)){
+     let fields=["vendor","os","version","hardware"];
+     if fields.iter().enumerate().all(|(i,f)|r["regex"][f].as_str()==Some(tuple[i])){
+      if let Some(def)=defaults["identify"].as_array().and_then(|a|a.iter().find(|d|d["id"]==r["id"])){
+       r["regex"]=def["regex"].clone();r["match_words"]=def["match_words"].clone();r["commands"]=def["commands"].clone();}}}}}}
  if let Some(groups)=state["groups"].as_array_mut(){
   for g in groups{
    if g["id"].as_str()==Some("catalyst-9300"){
@@ -1014,6 +1037,21 @@ mod tests{
   assert_eq!(match_group(&s,&id).unwrap()["id"],"all-eos");
   let bad=raw.replace("Software image version:","Software image version");
   let(_,_,missing)=evaluate_rule(r,&bad);assert_eq!(missing,vec!["version"]);}
+ #[test]fn identify_drones_flavour_outputs(){
+  // Real NetworkSandbox drone outputs (local E2E 2026-12-18).
+  let s=default_state();
+  let cases=[("cisco-iosxe","Drones IOS-XE-flavour Software, Version 1.0.0\nPID: DRN-9300, VID: 1.0","ios-xe","DRN-9300"),
+   ("juniper-junos","Hostname: drone-jun\nModel: drn-jun\nDrones OS Software Suite [1.0R1]","junos","drn-jun"),
+   ("arista-eos","Drones DRN-7050X\nSoftware image version: Drones EOS-flavour 1.0.0","eos","DRN-7050X"),
+   ("fortinet-fortios","Version: DRN-FGT v7.4.1,build2463,230830 (GA.F)","fortios","DRN-FGT")];
+  for(id,raw,tag,hw)in cases{
+   let r=s["identify"].as_array().unwrap().iter().find(|r|r["id"]==id).unwrap();
+   let(m,ident,missing)=evaluate_rule(r,raw);
+   assert!(m&&missing.is_empty(),"{id} {ident} {missing:?}");
+   assert_eq!(ident["os_tag"],tag);assert_eq!(ident["hardware"],hw);}
+  assert_eq!(extract_hostname("Hostname: drone-jun\nModel: drn-jun"),"drone-jun");
+  assert_eq!(extract_hostname("Drones iosxe-router-1 uptime is 0 minutes"),"iosxe-router-1");
+  assert_eq!(extract_hostname("sw1 uptime is 3 weeks"),"sw1");}
  #[test]fn naming_version(){let mut s=default_state();
   assert_eq!(parser_name("Cisco","show lldp neighbors",1,"dc-core","admin"),"cisco_show_lldp_neighbors_v1_dc_core_admin");
   s["parsers"]=json!([{"vendor":"Cisco","command":"show lldp neighbors","custom_tag":"dc-core","username":"admin","version":1}]);
