@@ -190,6 +190,61 @@ pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
 /// Repair already-seeded state: Catalyst 9300 shipped with empty regexes and
 /// could never win. Fill them only when still empty (user edits are kept).
 pub fn normalize_state(state:&mut Value){
+ // Legacy/partial state must never blank the GUI: guarantee the exact
+ // arrays/objects/strings the frontend renders, even if an old DB row or
+ // hand-edited collector.json is missing fields or has nulls.
+ if !state.is_object(){*state=default_state();return}
+ let defaults=default_state();
+ for key in ["identify","groups","parsers"]{
+  if !state[key].is_array(){
+   state[key]=if key=="parsers"{json!([])}else{defaults[key].clone()}}}
+ let ensure_str=|o:&mut Value,k:&str,fallback:&str|{
+  if !o[k].is_string(){o[k]=json!(fallback)}};
+ if let Some(rules)=state["identify"].as_array_mut(){
+  for (i,r) in rules.iter_mut().enumerate(){
+   if !r.is_object(){*r=json!({})}
+   ensure_str(r,"id",&format!("rule-{}",i+1));
+   if r["id"].as_str().unwrap_or("").is_empty(){r["id"]=json!(format!("rule-{}",i+1))}
+   ensure_str(r,"name","Unnamed rule");ensure_str(r,"os_tag","");
+   if !r["commands"].is_array(){r["commands"]=json!([])}
+   if !r["match_words"].is_array(){r["match_words"]=json!([])}
+   if !r["enabled"].is_boolean(){r["enabled"]=json!(true)}
+   if !r["regex"].is_object(){r["regex"]=json!({})}
+   for f in ["vendor","os","version","hardware"]{
+    let v=r["regex"][f].as_str().unwrap_or("").to_string();r["regex"][f]=json!(v)}}}
+ if let Some(groups)=state["groups"].as_array_mut(){
+  for (i,g) in groups.iter_mut().enumerate(){
+   if !g.is_object(){*g=json!({})}
+   ensure_str(g,"id",&format!("grp-legacy-{}",i+1));
+   if g["id"].as_str().unwrap_or("").is_empty(){g["id"]=json!(format!("grp-legacy-{}",i+1))}
+   ensure_str(g,"name","Unnamed group");ensure_str(g,"vendor","");
+   ensure_str(g,"os_tag","");ensure_str(g,"version_regex","");
+   ensure_str(g,"hardware_regex","");
+   if !g["commands"].is_array(){g["commands"]=json!([])}
+   if let Some(cmds)=g["commands"].as_array_mut(){
+    for m in cmds{if !m.is_object(){*m=json!({})}
+     ensure_str(m,"command","");ensure_str(m,"parser_id","")}}
+   if !g["sensitive_commands_acknowledged"].is_boolean(){
+    g["sensitive_commands_acknowledged"]=json!(false)}}}
+ if let Some(parsers)=state["parsers"].as_array_mut(){
+  for (i,x) in parsers.iter_mut().enumerate(){
+   if !x.is_object(){*x=json!({})}
+   ensure_str(x,"id",&format!("parser-legacy-{}",i+1));
+   if x["id"].as_str().unwrap_or("").is_empty(){x["id"]=json!(format!("parser-legacy-{}",i+1))}
+   for k in ["name","vendor","command","custom_tag","username","template","raw"]{
+    ensure_str(x,k,if k=="name"{"Unnamed parser"}else{""})}
+   if !x["group_ids"].is_array(){x["group_ids"]=json!([])}
+   if !x["records"].is_array(){x["records"]=json!([])}
+   if !x["version"].is_number(){x["version"]=json!(1)}}}
+ // Collapse legacy duplicate ids (keep last = most recent save) so a
+ // duplicated row cannot make every later save fail validation.
+ for key in ["identify","groups","parsers"]{
+  if let Some(rows)=state[key].as_array_mut(){
+   let mut seen=HashSet::new();let mut kept=Vec::new();
+   for row in rows.drain(..).rev(){
+    let id=row["id"].as_str().unwrap_or("").to_string();
+    if seen.insert(id){kept.push(row)}}
+   kept.reverse();*rows=kept}}
  // Repair seeded Linux rule: hardware was hostname from uname -a.
  if let Some(rules)=state["identify"].as_array_mut(){
   for r in rules{
@@ -232,6 +287,12 @@ pub fn is_sensitive_command(c:&str)->bool{
   ||c.starts_with("show running-config ")||c.starts_with("show configuration ")
   ||c.starts_with("display current-configuration ")}
 pub fn validate_state(state:&Value)->Result<(),String>{
+ for (label,key) in [("Identify rule","identify"),("Device Group","groups"),("parser","parsers")]{
+  let mut seen=HashSet::new();
+  for x in state[key].as_array().cloned().unwrap_or_default(){
+   let id=x["id"].as_str().unwrap_or("");
+   if id.is_empty(){return Err(format!("{label} id required"))}
+   if !seen.insert(id.to_string()){return Err(format!("duplicate {label} id: {id}"))}}}
  for r in state["identify"].as_array().cloned().unwrap_or_default(){
   for c in r["commands"].as_array().cloned().unwrap_or_default(){
    let c=c.as_str().unwrap_or("");validate_command(c)?;
@@ -485,6 +546,25 @@ Static hostname: web-prod-01\nOperating System: Ubuntu 24.04 LTS\nHardware Model
   assert_eq!(r["regex"]["hardware"],LINUX_HW_REGEX);
   assert_eq!(r["commands"].as_array().unwrap().last().unwrap(),
     "cat /sys/class/dmi/id/product_name");}
+ #[test]fn normalize_partial_state_for_gui(){
+  let mut s=json!({"identify":[{"name":null,"regex":null}],
+   "groups":[{"id":"g1","name":"Saved","vendor":null,"commands":null}],
+   "parsers":[{"id":"p1","name":"parser1","group_ids":["g1"],"template":null}]});
+  normalize_state(&mut s);
+  assert_eq!(s["identify"][0]["id"],"rule-1");
+  assert_eq!(s["identify"][0]["regex"]["vendor"],"");
+  assert_eq!(s["groups"][0]["name"],"Saved");
+  assert_eq!(s["groups"][0]["commands"],json!([]));
+  assert_eq!(s["parsers"][0]["template"],"");
+  assert_eq!(s["parsers"][0]["records"],json!([]));
+  let mut empty=json!({"error":"old row"});normalize_state(&mut empty);
+  assert!(!empty["identify"].as_array().unwrap().is_empty());
+  assert!(!empty["groups"].as_array().unwrap().is_empty());
+  assert_eq!(empty["parsers"],json!([]));
+  // duplicate ids are rejected instead of silently multiplying rows
+  let mut dup=default_state();let g=dup["groups"][0].clone();
+  dup["groups"].as_array_mut().unwrap().push(g);
+  assert!(validate_state(&dup).unwrap_err().contains("duplicate Device Group id"));}
  #[test]fn sensitive_config_command_needs_ack(){
   assert!(is_sensitive_command("show running-config"));
   assert!(is_sensitive_command("Show Configuration"));

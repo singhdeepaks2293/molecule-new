@@ -227,6 +227,34 @@ try:
       {"template":"Value Filldown HOST (\\S+)\nValue IP (\\S+)\nValue STATE (\\S+)\n\nStart\n  ^Host: ${HOST}\n  ^\\s+${IP} -> Continue\n  ^\\s+\\S+ ${STATE}$$ -> Next.Record",
        "raw":"Host: sw1\n 10.0.0.1 up\n 10.0.0.2 down"})
     check("textfsm Continue/Next.Record/no-action", c==200 and len(v["records"])==2, v)
+    # GUI save flow: client-id group re-save updates (no duplicate),
+    # parser saved to group is returned in state for list + Edit dropdown
+    grp={"id":"grp-e2e-gui","name":"E2E GUI","vendor":"Cisco","os_tag":"ios-xe",
+         "version_regex":"","hardware_regex":"",
+         "commands":[{"command":"show lldp neighbors","parser_id":""}]}
+    c,v=req("POST",FE+"/api/collector/groups",grp); assert c==200,v
+    grp["name"]="E2E GUI Renamed"
+    c,v=req("POST",FE+"/api/collector/groups",grp); assert c==200,v
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    check("group re-save updates by id, no duplicate",
+          len([g for g in st["groups"] if g["id"]=="grp-e2e-gui"])==1
+          and [g for g in st["groups"] if g["id"]=="grp-e2e-gui"][0]["name"]=="E2E GUI Renamed", st["groups"])
+    c,v=req("POST",FE+"/api/collector/parsers",
+      {"vendor":"Cisco","command":"show lldp neighbors","custom_tag":"e2e-gui",
+       "template":"Value NEIGHBOR (\\S+)\n\nStart\n  ^neighbor ${NEIGHBOR}$$ -> Record",
+       "raw":"neighbor switch2","group_ids":["grp-e2e-gui"]})
+    assert c==200,v
+    pid=v["parser"]["id"]
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    check("saved parser listed with group for dropdown",
+          any(p["id"]==pid and "grp-e2e-gui" in p.get("group_ids",[]) for p in st["parsers"]),
+          st["parsers"])
+    grp["commands"][0]["parser_id"]=pid
+    c,v=req("POST",FE+"/api/collector/groups",grp); assert c==200,v
+    c,st=req("GET",FE+"/api/collector/state")
+    check("command-parser mapping persisted",
+          [g for g in st["groups"] if g["id"]=="grp-e2e-gui"][0]["commands"][0]["parser_id"]==pid,
+          st["groups"])
     # retry error+skipped on identify save: bad gets exactly one more login
     before=sum("admin@10.0.0.12" in l for l in loglines())
     c,st=req("GET",FE+"/api/collector/state")

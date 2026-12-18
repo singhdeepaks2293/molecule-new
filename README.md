@@ -327,13 +327,20 @@ Collector safety (bug-fix round):
 
 Verified: `cargo test` (incl. 5 ntc-style TextFSM fixtures) + fake-SSH
 E2E (`scripts/e2e_collector_fixes.py`, evidence
-`evidence-collector-fixes.json`, 24 checks: token gate on
+`evidence-collector-fixes.json`, 27 checks: token gate on
 collect/scan/jump/status/cancel, no-token + placeholder fail-closed,
 explicit dev flag, running-config ack required, Catalyst wins, vendor
 redaction, Linux DMI hardware not hostname, >200KB output intact, bad
 auth = exactly 1 login, jump nested collect, unique key files, 8
 concurrent imports, Viewer raw hidden, TextFSM Continue/Next.Record,
-identify-save retry).
+identify-save retry, group re-save updates by id without duplicating,
+saved parser listed with its group, command-parser mapping persisted).
+GUI logic E2E: `node scripts/e2e_collector_gui.mjs` runs the real
+collector JS against partial legacy state — Add Identify rule, saved
+groups/parsers render, group Edit parser dropdown, and group re-save
+update are covered. Collector state is normalized on load (missing/null
+fields cannot blank the lists) and new groups get a client id before
+first save so retries update instead of duplicating.
 **Real-device testing is still open**: no direct or jump-host
 collection against a real device yet, no packet capture, and
 ntc-templates files copied verbatim remain unverified beyond the
