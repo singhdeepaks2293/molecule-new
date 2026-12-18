@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""E2E for collector bug fixes: fake Vault/IAM + fake ssh/sshpass.
+Run after `cargo build --bin frontend --bin discovery`."""
+import json, os, socket, subprocess, sys, tempfile, threading, time, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def free_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+VAULT_PORT, FE_PORT, DISC_PORT = free_port(), free_port(), free_port()
+LOG = os.path.join(tempfile.mkdtemp(), "ssh.log")
+PROFILES = {
+ "prof-good": {"type":"ssh","fields":{"username":"admin","password":"goodpass"}},
+ "prof-bad": {"type":"ssh","fields":{"username":"admin","password":"badpass"}},
+ "prof-jump": {"type":"ssh","fields":{"username":"jumpuser","password":"jumppass"}},
+ "prof-key": {"type":"ssh_key","fields":{"username":"admin","private_key":"FAKE-PRIVATE-KEY"}},
+}
+class Fake(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def reply(self, code, obj):
+        b = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def do_GET(self):
+        if self.path == "/internal/validate":
+            tok = self.headers.get("X-Session-Token","")
+            role = "viewer" if tok == "viewer-token" else "admin"
+            return self.reply(200, {"user":{"username":role,"role":role}})
+        self.reply(200, {"ok":True,"sealed":False,"initialized":True})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length",0))) or b"{}")
+        if self.path == "/api/vault/lease":
+            if self.headers.get("X-Vault-Token") != "test-token":
+                return self.reply(403, {"error":"bad vault internal token"})
+            p = PROFILES.get(body.get("profile_id"))
+            return self.reply(200 if p else 404, {"profile":p} if p else {"error":"no profile"})
+        self.reply(404, {"error":"not found"})
+fake = ThreadingHTTPServer(("127.0.0.1", VAULT_PORT), Fake)
+threading.Thread(target=fake.serve_forever, daemon=True).start()
+
+tmp = tempfile.mkdtemp(); bindir = os.path.join(tmp,"bin"); os.makedirs(bindir)
+with open(os.path.join(bindir,"sshpass"),"w") as f:
+    f.write('#!/bin/sh\n[ "$1" = "-e" ] && shift\nexec "$@"\n')
+with open(os.path.join(bindir,"ssh"),"w") as f:
+    f.write(r'''#!/usr/bin/env python3
+import os,sys,time
+args=sys.argv[1:]; target=""; remote=""; keyfile=""
+i=0
+while i < len(args):
+    a=args[i]
+    if a=="-i": keyfile=args[i+1]; i+=2; continue
+    if a in ("-o","-p"): i+=2; continue
+    target=a; remote=args[i+1] if i+1<len(args) else ""; break
+log=os.environ["FAKE_LOG"]
+def note(s):
+    with open(log,"a") as f: f.write(s+"\n")
+key_ok=""
+if keyfile:
+    try: key_ok=open(keyfile).read().strip()
+    except Exception as e: key_ok="MISSING"
+note(f"SSH target={target} remote={remote[:40]!r} keyfile={keyfile} key={key_ok}")
+if os.environ.get("SSHPASS")=="badpass":
+    sys.stderr.write("admin@x: Permission denied (publickey,password).\n"); sys.exit(255)
+EOS="Arista DCS-7050\nEOS\nSoftware image version: 4.30.1F\nModel: DCS-7050\n"
+CAT="Cisco IOS XE Software, Version 17.9.4\n"
+def out(cmd, ip):
+    if "show version" in cmd:
+        return CAT if ip.endswith(".10") else EOS
+    if "show inventory" in cmd:
+        return "PID: C9300-48P\n" if ip.endswith(".10") else "Model: DCS-7050\n"
+    if "show running-config" in cmd:
+        return "hostname sw1\nsnmp-server community public RO\nenable secret 5 $1$xyz\n"
+    if "show lldp" in cmd:
+        if ip.endswith(".11"): return "neighbor switch2\n" + ("x"*100+"\n")*2500
+        return "neighbor switch2\n"
+    return "ok "+cmd+"\n"
+ip=target.split("@")[-1]
+if target.startswith("jumpuser@"):
+    script=sys.stdin.read()
+    note("NESTED "+("nested_ok" if "SSHPASS='goodpass'" in script and "admin@10.0.0.20" in script else "nested_BAD"))
+    for cmd in ["show version","show inventory","show lldp neighbors","show interfaces status"]:
+        if cmd in script: sys.stdout.write(out(cmd,"10.0.0.20")); break
+    sys.exit(0)
+time.sleep(0.05)
+sys.stdout.write(out(remote, ip))
+''')
+os.chmod(os.path.join(bindir,"sshpass"),0o755); os.chmod(os.path.join(bindir,"ssh"),0o755)
+
+env = dict(os.environ)
+env.pop("DATABASE_URL", None)
+env.update(PATH=bindir+":"+env["PATH"], FAKE_LOG=LOG,
+  VAULT_URL=f"http://127.0.0.1:{VAULT_PORT}", IAM_URL=f"http://127.0.0.1:{VAULT_PORT}",
+  DISCOVERY_URL=f"http://127.0.0.1:{DISC_PORT}", VAULT_INTERNAL_TOKEN="test-token",
+  DATA_DIR=os.path.join(tmp,"data"))
+procs=[]
+def start(name, port):
+    e=dict(env, PORT=str(port))
+    p=subprocess.Popen([os.path.join(ROOT,"target/debug",name)], env=e,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    procs.append(p); return p
+start("discovery", DISC_PORT); start("frontend", FE_PORT)
+FE=f"http://127.0.0.1:{FE_PORT}"; DISC=f"http://127.0.0.1:{DISC_PORT}"
+def req(method, url, body=None, token="admin-token", headers=None):
+    r=urllib.request.Request(url, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type":"application/json","Cookie":f"molecule_session={token}",**(headers or {})})
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+def wait_health():
+    for _ in range(60):
+        try:
+            c,_=req("GET",FE+"/health")
+            if c==200: return
+        except Exception: pass
+        time.sleep(0.25)
+    raise SystemExit("frontend did not start")
+def devices(token="admin-token"):
+    c,v=req("GET",FE+"/api/devices",token=token); assert c==200,v
+    return {d["ip"]:d for d in v["devices"]}
+def wait_status(ips, statuses, timeout=60):
+    end=time.time()+timeout
+    while time.time()<end:
+        d=devices()
+        if all(d.get(ip,{}).get("collection_status") in statuses for ip in ips): return d
+        time.sleep(0.3)
+    raise AssertionError(f"timeout waiting {ips} {statuses}: { {ip:devices().get(ip,{}).get('collection_status') for ip in ips} }")
+def loglines(): return open(LOG).read().splitlines() if os.path.exists(LOG) else []
+checks=[]
+def check(name, cond, detail=""):
+    checks.append(name); assert cond, f"{name}: {detail}"; print("PASS",name)
+
+try:
+    wait_health()
+    # internal/collect token gate
+    c,_=req("POST",DISC+"/internal/collect",{"ip":"10.0.0.9","profile_id":"prof-good","commands":["show version"]})
+    check("internal collect no token 403", c==403, c)
+    c,v=req("POST",DISC+"/internal/collect",{"ip":"10.0.0.9","profile_id":"prof-good","commands":["show version"]},
+            headers={"X-Internal-Token":"test-token"})
+    check("internal collect with token 200", c==200 and v["outputs"][0]["ok"], v)
+    # add running-config to All EOS group (redaction proof)
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    eos=[g for g in st["groups"] if g["id"]=="all-eos"][0]
+    eos["commands"].append({"command":"show running-config","parser_id":""})
+    c,v=req("POST",FE+"/api/collector/groups",eos); assert c==200,v
+    # validate_command exact allowlist via API
+    bad=dict(eos); bad["commands"]=[{"command":"ip addr add 10.0.0.1/24 dev eth0","parser_id":""}]
+    c,_=req("POST",FE+"/api/collector/groups",bad)
+    check("ip addr add rejected", c==400, c)
+    # import batch: EOS, Catalyst, large, bad-auth, skipped, jump, key x2, concurrent x8
+    batch=[
+      {"ip":"10.0.0.9","credential_profile_id":"prof-good","via":"direct"},
+      {"ip":"10.0.0.10","credential_profile_id":"prof-good","via":"direct"},
+      {"ip":"10.0.0.11","credential_profile_id":"prof-good","via":"direct"},
+      {"ip":"10.0.0.12","credential_profile_id":"prof-bad","via":"direct"},
+      {"ip":"10.0.0.13","credential_profile_id":"","via":"direct"},
+      {"ip":"10.0.0.20","credential_profile_id":"prof-good","via":"jump 10.0.0.254",
+       "jump_ip":"10.0.0.254","jump_port":22,"jump_profile_id":"prof-jump"},
+      {"ip":"10.0.0.14","credential_profile_id":"prof-key","via":"direct"},
+      {"ip":"10.0.0.15","credential_profile_id":"prof-key","via":"direct"},
+    ]+[{"ip":f"10.0.1.{i}","credential_profile_id":"prof-good","via":"direct"} for i in range(1,9)]
+    c,v=req("POST",FE+"/api/import",{"devices":batch}); assert c==200,v
+    d=wait_status([b["ip"] for b in batch], {"done","partial","error","skipped","stuck"})
+    check("catalyst group wins", d["10.0.0.10"].get("group_id")=="catalyst-9300", d["10.0.0.10"])
+    check("eos done", d["10.0.0.9"]["collection_status"]=="done", d["10.0.0.9"])
+    snap=[s for s in d["10.0.0.9"]["snapshots"] if s["command"]=="show running-config"][0]
+    check("running-config redacted stored", "public" not in snap["raw"] and "$1$xyz" not in snap["raw"]
+          and "hostname sw1" in snap["raw"], snap["raw"])
+    big=[s for s in d["10.0.0.11"]["snapshots"] if "lldp" in s["command"]][0]
+    check("large output not truncated", big["size_bytes"]>200000, big["size_bytes"])
+    check("bad auth stopped after 1 login",
+          sum("admin@10.0.0.12" in l for l in loglines())==1, loglines())
+    check("bad auth status error", d["10.0.0.12"]["collection_status"]=="error")
+    check("skipped no profile", d["10.0.0.13"]["collection_status"]=="skipped")
+    check("jump nested collect", d["10.0.0.20"]["collection_status"]=="done"
+          and any("nested_ok" in l for l in loglines()), d["10.0.0.20"])
+    keyfiles=[l.split("keyfile=")[1].split()[0] for l in loglines() if "key=FAKE-PRIVATE-KEY" in l]
+    check("unique key files", len(keyfiles)>=2 and len(set(keyfiles))==len(keyfiles), keyfiles)
+    check("concurrent imports all collected",
+          all(d[f"10.0.1.{i}"]["collection_status"]=="done" and d[f"10.0.1.{i}"].get("snapshots")
+              for i in range(1,9)))
+    # viewer raw gate
+    vd=devices("viewer-token")
+    check("viewer raw hidden", all(not s.get("raw") for s in vd["10.0.0.9"].get("snapshots",[]))
+          and all(not o.get("raw") for o in vd["10.0.0.9"].get("identify_outputs",[])))
+    # TextFSM semantics via API
+    c,v=req("POST",FE+"/api/collector/parsers/test",
+      {"template":"Value Filldown HOST (\\S+)\nValue IP (\\S+)\nValue STATE (\\S+)\n\nStart\n  ^Host: ${HOST}\n  ^\\s+${IP} -> Continue\n  ^\\s+\\S+ ${STATE}$$ -> Next.Record",
+       "raw":"Host: sw1\n 10.0.0.1 up\n 10.0.0.2 down"})
+    check("textfsm Continue/Next.Record/no-action", c==200 and len(v["records"])==2, v)
+    # retry error+skipped on identify save: bad gets exactly one more login
+    before=sum("admin@10.0.0.12" in l for l in loglines())
+    c,st=req("GET",FE+"/api/collector/state")
+    c,v=req("POST",FE+"/api/collector/identify",{"identify":st["identify"]}); assert c==200,v
+    wait_status(["10.0.0.12","10.0.0.13"], {"error","skipped"})
+    time.sleep(1)
+    after=sum("admin@10.0.0.12" in l for l in loglines())
+    check("identify save retries error (1 more login)", after==before+1, (before,after))
+    print(json.dumps({"result":"PASS","checks":checks}, indent=1))
+    with open(os.path.join(ROOT,"evidence-collector-fixes.json"),"w") as f:
+        json.dump({"e2e":"fake Vault/IAM + fake ssh/sshpass","result":"PASS","checks":checks},f,indent=1)
+finally:
+    for p in procs: p.terminate()

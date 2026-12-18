@@ -31,6 +31,9 @@ struct Device {
     device_type_evidence: String,
     credential_profile_id: String,
     snmp_profile_id: String,
+    jump_ip: String,
+    jump_port: Option<u16>,
+    jump_profile_id: String,
     via: String,
     found_in: String,
     found_in_sources: Vec<String>,
@@ -514,7 +517,86 @@ fn probe_direct(ip: Ipv4Addr, p: &Probes, t: Duration, community: &str, snmp: &S
     d
 }
 
+/// Unique 0600 temp key file per invocation (parallel collections must
+/// never share or delete each other's key). Removed on drop.
+struct TempKey(std::path::PathBuf);
+impl Drop for TempKey { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+fn write_temp_key(secret: &str) -> Result<TempKey, String> {
+    for _ in 0..16 {
+        let path = std::env::temp_dir().join(format!("molnew-key-{}-{}",
+            std::process::id(), molecule_new::new_id("k")));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        match opts.open(&path) {
+            Ok(mut f) => { f.write_all(secret.as_bytes()).map_err(|e| e.to_string())?;
+                return Ok(TempKey(path)); }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("could not create unique temp key file".into())
+}
+/// Run a child draining stdout+stderr on reader threads while waiting, so
+/// output larger than the pipe buffer (~64KB) cannot deadlock/truncate.
+/// On timeout the child is killed and partial output is returned.
+#[cfg(test)]
+fn run_child(cmd: Command, timeout: Duration) -> Result<(bool, String, String), String> {
+    run_child_stdin(cmd, timeout, None)
+}
+fn run_child_stdin(mut cmd: Command, timeout: Duration, stdin_data: Option<Vec<u8>>)
+    -> Result<(bool, String, String), String> {
+    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    if let Some(data) = stdin_data {
+        let mut pipe = child.stdin.take().unwrap();
+        std::thread::spawn(move || { let _ = pipe.write_all(&data); });
+    }
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out_thread = std::thread::spawn(move || {
+        let mut b = Vec::new(); let _ = out_pipe.read_to_end(&mut b); b });
+    let err_thread = std::thread::spawn(move || {
+        let mut b = Vec::new(); let _ = err_pipe.read_to_end(&mut b); b });
+    let start = std::time::Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    timed_out = true; let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let stdout = String::from_utf8_lossy(&out_thread.join().unwrap_or_default()).to_string();
+    let mut stderr = String::from_utf8_lossy(&err_thread.join().unwrap_or_default()).to_string();
+    if timed_out {
+        if !stderr.is_empty() && !stderr.ends_with('\n') { stderr.push('\n'); }
+        stderr.push_str(&format!("timed out after {}s", timeout.as_secs()));
+    }
+    Ok((!timed_out && status.map(|s| s.success()).unwrap_or(false), stdout, stderr))
+}
+/// Authentication failure: retrying other identify rules would only rack up
+/// failed logins and can lock the device account. Callers must stop.
+fn is_auth_failure(stderr: &str) -> bool {
+    let e = stderr.to_lowercase();
+    ["permission denied", "authentication failed", "too many authentication failures",
+     "invalid password", "login incorrect", "access denied", "authentication failure",
+     "bad password", "permission denied (publickey"].iter().any(|p| e.contains(p))
+}
 fn ssh_cmd(jump: &Jump, remote: &str, timeout: Duration) -> Result<(bool, String, String), String> {
+    ssh_cmd_stdin(jump, remote, None, timeout)
+}
+/// Secrets in a remote script go over SSH stdin, never local argv.
+fn ssh_cmd_stdin(jump: &Jump, remote: &str, stdin_data: Option<Vec<u8>>, timeout: Duration)
+    -> Result<(bool, String, String), String> {
     let ip = jump.ip.trim(); let user = jump.user.trim();
     if ip.is_empty() || user.is_empty() { return Err("Jump host IP and username required".into()); }
     ip.parse::<Ipv4Addr>().map_err(|_| "Bad jump host IP".to_string())?;
@@ -523,50 +605,33 @@ fn ssh_cmd(jump: &Jump, remote: &str, timeout: Duration) -> Result<(bool, String
         "-o".into(), "StrictHostKeyChecking=accept-new".into(),
         "-o".into(), "ConnectTimeout=8".into(),
         "-o".into(), "BatchMode=no".into(),
+        // One password/key attempt only: never multiply failed logins.
+        "-o".into(), "NumberOfPasswordPrompts=1".into(),
         format!("{user}@{ip}"), remote.into(),
     ];
-    let mut key_path: Option<std::path::PathBuf> = None;
+    let mut _key: Option<TempKey> = None;
     let mut cmd;
     if jump.auth == "key" {
         if jump.secret.is_empty() { return Err("Private key required".into()); }
-        let path = std::env::temp_dir().join(format!("molnew-key-{}", std::process::id()));
-        std::fs::write(&path, &jump.secret).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        { use std::os::unix::fs::PermissionsExt;
-          let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
-        args.insert(0, path.to_string_lossy().into());
+        let key = write_temp_key(&jump.secret)?;
+        args.insert(0, key.0.to_string_lossy().into());
         args.insert(0, "-i".into());
-        key_path = Some(path);
+        args.insert(2, "-o".into()); args.insert(3, "IdentitiesOnly=yes".into());
+        _key = Some(key);
         cmd = Command::new("ssh");
     } else {
         if jump.secret.is_empty() { return Err("Jump password required".into()); }
         cmd = Command::new("sshpass");
         cmd.arg("-e").arg("ssh").env("SSHPASS", &jump.secret);
     }
-    let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|e| e.to_string())?;
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if start.elapsed() > timeout { let _ = child.kill(); break; }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if let Some(p) = key_path { let _ = std::fs::remove_file(p); }
-    Ok((out.status.success(),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string()))
+    cmd.args(&args);
+    run_child_stdin(cmd, timeout, stdin_data)
 }
 
 // SNMP secrets arrive inside the script body (stdin), never argv;
 // on the jump they go into a 0700 temp config dir, removed after.
 const REMOTE: &str = r#"
-SNMPDIR=""
+SNMPDIR=""; ERRF=$(mktemp); trap 'rm -f "$ERRF"; [ -n "$SNMPDIR" ] && rm -rf "$SNMPDIR"' EXIT
 if [ "$P_SNMP" = 1 ] && [ "$SNMP_VER" = v3 ]; then
  SNMPDIR=$(mktemp -d) && chmod 700 "$SNMPDIR"
  { printf 'defVersion 3\ndefSecurityName %s\ndefSecurityLevel %s\n' "$V3_USER" "$V3_LEVEL"
@@ -581,18 +646,16 @@ for ip in "$@"; do
  if [ "$P_SNMP" = 1 ]; then
   if command -v snmpget >/dev/null; then
    if [ "$SNMP_VER" = v3 ]; then
-    out=$(SNMPCONFPATH="$SNMPDIR" SNMP_PERSISTENT_DIR="$SNMPDIR" snmpget -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.2.0 1.3.6.1.2.1.1.5.0 1.3.6.1.2.1.1.7.0 2>/tmp/molnew-snmp-err.$$)
+    out=$(SNMPCONFPATH="$SNMPDIR" SNMP_PERSISTENT_DIR="$SNMPDIR" snmpget -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.2.0 1.3.6.1.2.1.1.5.0 1.3.6.1.2.1.1.7.0 2>"$ERRF")
    else
-    out=$(snmpget -v2c -c "$COMM" -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.2.0 1.3.6.1.2.1.1.5.0 1.3.6.1.2.1.1.7.0 2>/tmp/molnew-snmp-err.$$)
+    out=$(snmpget -v2c -c "$COMM" -t "$TSEC" -r0 -Ovq "$ip" 1.3.6.1.2.1.1.1.0 1.3.6.1.2.1.1.2.0 1.3.6.1.2.1.1.5.0 1.3.6.1.2.1.1.7.0 2>"$ERRF")
    fi
    if [ $? -eq 0 ]; then snmp=yes; sys=$(printf %s "$out"|sed -n 1p|tr -d '"\t'); objid=$(printf %s "$out"|sed -n 2p|tr -d '"\t'); host=$(printf %s "$out"|sed -n 3p|tr -d '"\t'); svc=$(printf %s "$out"|sed -n 4p|tr -d '"\t');
-   else serr=$(head -1 /tmp/molnew-snmp-err.$$ 2>/dev/null|tr -d '\t'); fi
-   rm -f /tmp/molnew-snmp-err.$$
+   else serr=$(head -1 "$ERRF" 2>/dev/null|tr -d '\t'); fi
   else serr="snmpget not installed on jump host"; fi
  fi
- printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ip" "$icmp" "$ms" "$ssh" "$banner" "$snmp" "$sys" "$host" "$serr"
+ printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ip" "$icmp" "$ms" "$ssh" "$banner" "$snmp" "$sys" "$host" "$serr" "$objid" "$svc"
 done
-[ -n "$SNMPDIR" ] && rm -rf "$SNMPDIR"
 "#;
 
 fn shell_quote(v: &str) -> String { format!("'{}'", v.replace('\'', "'\\''")) }
@@ -609,14 +672,17 @@ fn probe_jump(ips: &[Ipv4Addr], payload: &Payload, job: &Arc<Job>) -> Result<(),
     for chunk in ips.chunks(32) {
         if job.cancel.load(Ordering::SeqCst) { break; }
         let list: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
-        let remote = format!("bash -s -- {} <<'EOS'\n{}\n{}\nEOS", list.join(" "), env, REMOTE);
+        let remote = format!("bash -s -- {}", list.join(" "));
+        let script = format!("{}\n{}", env, REMOTE).into_bytes();
         let timeout = Duration::from_secs((60).max(chunk.len() as u64 * (tsec * 3 + 2)));
-        let (ok, stdout, stderr) = ssh_cmd(&payload.jump, &remote, timeout)?;
+        let (ok, stdout, stderr) = ssh_cmd_stdin(&payload.jump, &remote, Some(script), timeout)?;
         if !ok && stdout.is_empty() {
             let tail: String = stderr.chars().rev().take(500).collect::<String>().chars().rev().collect();
             return Err(format!("Jump SSH failed: {}", if tail.trim().is_empty() { "unknown".into() } else { tail }));
         }
+        let mut seen = 0usize;
         for line in stdout.lines() {
+            seen += 1;
             let mut f: Vec<&str> = line.split('\t').collect();
             f.resize(11, "");
             let mut d = Device { ip: f[0].into(), via: format!("jump {}", payload.jump.ip), device_type: "Unknown".into(), device_type_confidence: "none".into(), device_type_evidence: "no SNMP evidence".into(), ..Default::default() };
@@ -637,6 +703,11 @@ fn probe_jump(ips: &[Ipv4Addr], payload: &Payload, job: &Arc<Job>) -> Result<(),
             d.errors.insert("snmp".into(), f[8].into());
             job.devices.lock().unwrap().push(d);
             job.done.fetch_add(1, Ordering::SeqCst);
+        }
+        if seen < chunk.len() {
+            // Jump returned fewer lines than targets: count the rest done
+            // (honest partial) instead of leaving done < total forever.
+            job.done.fetch_add(chunk.len() - seen, Ordering::SeqCst);
         }
     }
     Ok(())
@@ -669,6 +740,11 @@ fn run_job(job: Arc<Job>, payload: Payload, targets_list: Vec<(Ipv4Addr, Vec<Str
     };
     for d in job.devices.lock().unwrap().iter_mut() {
         d.credential_profile_id = payload.ssh_profile_id.clone();
+        if payload.mode == "jump" {
+            d.jump_ip = payload.jump.ip.clone();
+            d.jump_port = payload.jump.port;
+            d.jump_profile_id = payload.jump_profile_id.clone();
+        }
         d.snmp_profile_id = payload.snmp_profile_id.clone();
         d.found_in_sources = found.get(&d.ip).cloned().unwrap_or_default();
         d.found_in = d.found_in_sources.join(", ");
@@ -758,13 +834,112 @@ fn resolve_profiles(payload: &mut Payload) -> Result<(), String> {
 }
 
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
-    let reason = match code { 200 => "OK", 400 => "Bad Request", 404 => "Not Found", _ => "Error" };
+    let reason = match code { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", _ => "Error" };
     let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
 }
 fn respond_json(stream: &mut TcpStream, code: u16, v: &Value) {
     respond(stream, code, "application/json", v.to_string().as_bytes());
+}
+
+/// Same shared-token check Vault uses for lease redemption. Discovery is
+/// hostNetwork, so /internal/collect must not be callable by anyone who can
+/// reach :8081. No token configured = local dev only (compose/k8s set one).
+fn internal_token_ok_with(head: &str, expected: Option<&str>) -> bool {
+    match expected {
+        Some(t) if !t.is_empty() => head.lines().any(|l| {
+            let l = l.trim();
+            (l.to_lowercase().starts_with("x-internal-token:")
+                || l.to_lowercase().starts_with("x-vault-token:"))
+                && l.split_once(':').map(|(_, v)| v.trim() == t).unwrap_or(false)
+        }),
+        _ => true,
+    }
+}
+fn internal_token_ok(head: &str) -> bool {
+    internal_token_ok_with(head, std::env::var("VAULT_INTERNAL_TOKEN").ok().as_deref())
+}
+fn profile_to_target(ip: &str, prof: &Value) -> Result<Jump, String> {
+    let f = &prof["fields"];
+    match prof["type"].as_str().unwrap_or("") {
+        "ssh" => Ok(Jump { ip: ip.into(), port: Some(22),
+            user: f["username"].as_str().unwrap_or("").into(), auth: "password".into(),
+            secret: f["password"].as_str().unwrap_or("").into() }),
+        "ssh_key" => Ok(Jump { ip: ip.into(), port: Some(22),
+            user: f["username"].as_str().unwrap_or("").into(), auth: "key".into(),
+            secret: f["private_key"].as_str().unwrap_or("").into() }),
+        t => Err(format!("profile is {t}, not SSH")),
+    }
+}
+/// Script run ON the jump host (sent over SSH stdin, secret never in argv
+/// on either host) that SSHes from the jump to the device.
+fn nested_collect_script(device: &Jump, cmd: &str) -> String {
+    let target = format!("{}@{}", device.user, device.ip);
+    let common = "-o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 \
+                  -o NumberOfPasswordPrompts=1";
+    if device.auth == "key" {
+        format!("KEYF=$(mktemp); chmod 600 \"$KEYF\"; trap 'rm -f \"$KEYF\"' EXIT\n\
+                 printf %s {} > \"$KEYF\"\n\
+                 ssh -i \"$KEYF\" -o IdentitiesOnly=yes {common} {} {}\n",
+            shell_quote(&device.secret), shell_quote(&target), shell_quote(cmd))
+    } else {
+        format!("command -v sshpass >/dev/null || {{ echo 'sshpass not installed on jump host' >&2; exit 127; }}\n\
+                 SSHPASS={} sshpass -e ssh {common} {} {}\n",
+            shell_quote(&device.secret), shell_quote(&target), shell_quote(cmd))
+    }
+}
+fn collect_outputs(body: &Value) -> Result<Value, String> {
+    let ip = body["ip"].as_str().unwrap_or("").to_string();
+    ip.parse::<Ipv4Addr>().map_err(|_| "bad ip".to_string())?;
+    let profile_id = body["profile_id"].as_str().unwrap_or("");
+    if profile_id.is_empty() { return Err("SSH credential profile required".into()); }
+    let device = profile_to_target(&ip, &vault_lease(profile_id)?)?;
+    // Via jump host when the device was discovered/imported through one:
+    // never silently fall back to a direct connection.
+    let jump_profile_id = body["jump_profile_id"].as_str().unwrap_or("");
+    let jump_host: Option<Jump> = if jump_profile_id.is_empty() {
+        if body["via"].as_str().unwrap_or("").starts_with("jump") {
+            return Err("device was discovered via jump host but no jump profile is stored; re-import it".into());
+        }
+        None
+    } else {
+        let jump_ip = body["jump_ip"].as_str().unwrap_or("");
+        jump_ip.parse::<Ipv4Addr>().map_err(|_| "bad jump ip".to_string())?;
+        let mut j = profile_to_target(jump_ip, &vault_lease(jump_profile_id)?)?;
+        j.port = body["jump_port"].as_u64().map(|p| p as u16).or(Some(22));
+        Some(j)
+    };
+    let mut outs = vec![];
+    for c in body["commands"].as_array().cloned().unwrap_or_default() {
+        let cmd = c.as_str().unwrap_or("").trim().to_string();
+        molecule_new::collector::validate_command(&cmd)?;
+        let result = match &jump_host {
+            Some(j) => ssh_cmd_stdin(j, "bash -s",
+                Some(nested_collect_script(&device, &cmd).into_bytes()),
+                Duration::from_secs(40)),
+            None => ssh_cmd(&device, &cmd, Duration::from_secs(30)),
+        };
+        match result {
+            Ok((ok, stdout, stderr)) => {
+                let auth_failed = !ok && is_auth_failure(&stderr);
+                outs.push(json!({"command": cmd, "ok": ok, "raw": stdout,
+                    "auth_failed": auth_failed,
+                    "error": if ok { String::new() }
+                             else { stderr.chars().take(500).collect::<String>() }}));
+                // Stop: more commands = more failed logins = lockout risk.
+                if auth_failed { break; }
+            }
+            Err(e) => {
+                let auth_failed = is_auth_failure(&e);
+                outs.push(json!({"command": cmd, "ok": false, "raw": "",
+                    "auth_failed": auth_failed, "error": e}));
+                if auth_failed { break; }
+            }
+        }
+    }
+    Ok(json!({"ip": ip, "via": if jump_host.is_some() { "jump" } else { "direct" },
+              "outputs": outs}))
 }
 
 fn handle(mut stream: TcpStream, jobs: Jobs) {
@@ -819,6 +994,10 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
         return respond_json(&mut stream, 200, &json!({"service":"discovery","ok":true}));
     }
     if method == "POST" {
+        if path == "/internal/collect" && !internal_token_ok(&head) {
+            return respond_json(&mut stream, 403,
+                &json!({"error": "bad internal token"}));
+        }
         let result: Result<Value, String> = (|| {
             if path == "/api/jump/test" {
                 let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
@@ -832,25 +1011,7 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
                 } else { "Jump host reachable. snmpget available." };
                 return Ok(json!({"ok": true, "message": msg}));
             }
-            if path == "/internal/collect" {
-                let ip=body["ip"].as_str().unwrap_or("").to_string();
-                ip.parse::<Ipv4Addr>().map_err(|_|"bad ip".to_string())?;
-                let profile_id=body["profile_id"].as_str().unwrap_or("");
-                if profile_id.is_empty(){return Err("SSH credential profile required".into())}
-                let prof=vault_lease(profile_id)?;let f=&prof["fields"];
-                let jump=match prof["type"].as_str().unwrap_or("") {
-                  "ssh"=>Jump{ip:ip.clone(),port:Some(22),user:f["username"].as_str().unwrap_or("").into(),auth:"password".into(),secret:f["password"].as_str().unwrap_or("").into()},
-                  "ssh_key"=>Jump{ip:ip.clone(),port:Some(22),user:f["username"].as_str().unwrap_or("").into(),auth:"key".into(),secret:f["private_key"].as_str().unwrap_or("").into()},
-                  t=>return Err(format!("profile is {t}, not SSH"))};
-                let mut outs=vec![];
-                for c in body["commands"].as_array().cloned().unwrap_or_default(){
-                  let cmd=c.as_str().unwrap_or("").trim().to_string();
-                  molecule_new::collector::validate_command(&cmd)?;
-                  match ssh_cmd(&jump,&cmd,Duration::from_secs(30)){
-                    Ok((ok,stdout,stderr))=>outs.push(json!({"command":cmd,"ok":ok,"raw":stdout,"error":if ok{String::new()}else{stderr.chars().take(500).collect::<String>()}})),
-                    Err(e)=>outs.push(json!({"command":cmd,"ok":false,"raw":"","error":e}))}}
-                return Ok(json!({"ip":ip,"outputs":outs}));
-            }
+            if path == "/internal/collect" { return collect_outputs(&body); }
             if path == "/api/scan" {
                 let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
                 resolve_profiles(&mut payload)?;
@@ -1055,4 +1216,59 @@ mod tests {
         let (ok, ..) = ssh_probe(Ipv4Addr::new(127, 0, 0, 2), Duration::from_millis(300));
         assert!(!ok);
     }
+    #[test]
+    fn large_output_not_truncated() {
+        // >64KB stdout+stderr: old wait-then-read deadlocked at pipe buffer.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("head -c 300000 /dev/zero | tr '\\0' x; head -c 100000 /dev/zero | tr '\\0' y >&2");
+        let (ok, out, err) = run_child(cmd, Duration::from_secs(20)).unwrap();
+        assert!(ok); assert_eq!(out.len(), 300000); assert_eq!(err.len(), 100000);
+        // Timeout returns partial output instead of hanging.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("echo partial; sleep 5");
+        let (ok, out, err) = run_child(cmd, Duration::from_millis(300)).unwrap();
+        assert!(!ok && out.contains("partial") && err.contains("timed out"));
+    }
+    #[test]
+    fn temp_keys_unique_and_removed() {
+        let keys: Vec<TempKey> = (0..8).map(|i| write_temp_key(&format!("key-{i}")).unwrap()).collect();
+        let paths: std::collections::HashSet<_> = keys.iter().map(|k| k.0.clone()).collect();
+        assert_eq!(paths.len(), 8);
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(&k.0).unwrap(), format!("key-{i}"));
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt;
+              assert_eq!(std::fs::metadata(&k.0).unwrap().permissions().mode() & 0o777, 0o600); }
+        }
+        drop(keys);
+        for p in paths { assert!(!p.exists()); }
+    }
+    #[test]
+    fn auth_failure_detection() {
+        assert!(is_auth_failure("user@10.0.0.1: Permission denied (publickey,password)."));
+        assert!(is_auth_failure("Too many authentication failures"));
+        assert!(!is_auth_failure("Connection refused"));
+        assert!(!is_auth_failure("% Invalid input detected"));
+    }
+    #[test]
+    fn internal_collect_token_gate() {
+        assert!(internal_token_ok_with("POST / HTTP/1.1\r\nX-Internal-Token: s3cret\r\n", Some("s3cret")));
+        assert!(internal_token_ok_with("X-Vault-Token: s3cret", Some("s3cret")));
+        assert!(!internal_token_ok_with("X-Internal-Token: wrong", Some("s3cret")));
+        assert!(!internal_token_ok_with("POST / HTTP/1.1", Some("s3cret")));
+        assert!(internal_token_ok_with("POST / HTTP/1.1", None)); // local dev only
+    }
+    #[test]
+    fn nested_jump_script_quotes_secret_and_command() {
+        let d = Jump { ip: "10.0.0.9".into(), port: Some(22), user: "admin".into(),
+            auth: "password".into(), secret: "p@ss'word".into() };
+        let script = nested_collect_script(&d, "show version");
+        assert!(script.contains("sshpass -e ssh"));
+        assert!(script.contains("'p@ss'\\''word'"));
+        assert!(script.contains("'admin@10.0.0.9' 'show version'"));
+        let d = Jump { auth: "key".into(), secret: "-----BEGIN KEY-----".into(), ..d };
+        let script = nested_collect_script(&d, "show version");
+        assert!(script.contains("mktemp") && script.contains("chmod 600"));
+    }
+
 }

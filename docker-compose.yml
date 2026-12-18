@@ -7,6 +7,8 @@ services:
       DISCOVERY_URL: http://127.0.0.1:8081
       VAULT_URL: http://127.0.0.1:8082
       IAM_URL: http://127.0.0.1:8083
+      # shared token for discovery /internal/collect (same as vault lease)
+      VAULT_INTERNAL_TOKEN: ${VAULT_INTERNAL_TOKEN:-dev-internal-token-change-me}
       DATABASE_URL: postgres://molecule:change-me-in-prod@127.0.0.1:5432/molecule
       DATA_DIR: /data
     network_mode: host

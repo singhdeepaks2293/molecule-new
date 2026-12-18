@@ -1,0 +1,22 @@
+{
+ "e2e": "fake Vault/IAM + fake ssh/sshpass",
+ "result": "PASS",
+ "checks": [
+  "internal collect no token 403",
+  "internal collect with token 200",
+  "ip addr add rejected",
+  "catalyst group wins",
+  "eos done",
+  "running-config redacted stored",
+  "large output not truncated",
+  "bad auth stopped after 1 login",
+  "bad auth status error",
+  "skipped no profile",
+  "jump nested collect",
+  "unique key files",
+  "concurrent imports all collected",
+  "viewer raw hidden",
+  "textfsm Continue/Next.Record/no-action",
+  "identify save retries error (1 more login)"
+ ]
+}

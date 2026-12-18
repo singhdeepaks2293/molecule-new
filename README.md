@@ -238,9 +238,60 @@ State persists in Postgres `collector_state` (or `collector.json` file
 fallback); snapshots/identity live on the device record. Events:
 collection.started/completed/failed/skipped, device.identified,
 device.unidentified, device.no_group, identify.updated,
-device_group.saved/deleted, parser.created/deleted. Secrets never in
-UI/events/snapshots. Read-only commands only.
+device_group.saved/deleted, parser.created/deleted.
 
-Verified: cargo test + fake-SSH E2E (import → stuck on missing version
-→ fix regex → All EOS → parser create/map → parsed LLDP record).
-Real switch SSH + packet capture not yet done.
+Collector safety (bug-fix round):
+- Group match is by specificity (hardware regex > version regex > OS tag
+  > vendor): Catalyst 9300 (`C9300` + `17.x`) beats generic All IOS-XE
+  regardless of group order; already-seeded empty Catalyst regexes are
+  repaired on load (user edits kept).
+- Device-store mutations are serialized (lock + single-row Postgres
+  upsert, unique temp files); one in-flight collection per device, so
+  parallel imports cannot overwrite each other's identity/snapshots.
+- SSH key logins use a unique 0600 temp key file per invocation, removed
+  after; child stdout/stderr are drained while waiting, so outputs over
+  the ~64KB pipe buffer are not truncated (timeout returns partial).
+- Authentication failure stops collection immediately (one password
+  prompt, no further identify rules/commands) to avoid device lockouts.
+- Commands are read-only: network CLI `show/display/get/info` with no
+  write/admin tokens or shell metacharacters; Linux is an exact
+  allowlist (`uname`, `cat /etc/os-release`, `hostname`, `ip addr/link/
+  route show…`) — `ip addr add`, `hostname <name>`, `cat /etc/shadow`
+  are rejected.
+- Discovery `/internal/collect` requires the shared internal token
+  (`X-Internal-Token`, same `VAULT_INTERNAL_TOKEN` as Vault lease) when
+  one is configured — frontend sends it; compose/k8s set it on frontend
+  too. With no token configured (local dev only) it is open, same as
+  Vault lease. Other discovery endpoints (scan/jump test) still rely on
+  the frontend proxy + network placement; do not expose :8081 directly.
+- Raw output is secret-redacted before storage (password/secret/
+  community/token/key lines, private-key blocks) and role-gated:
+  `collector.raw.view` (Admin/Operator/L3/Provisioning/L2/Operations);
+  Viewer and L1 see status/metadata only, never raw or parsed records.
+  Redaction is line-pattern based, not a guarantee for every vendor
+  secret format — treat raw as sensitive anyway.
+- TextFSM follows Google semantics: default `Next.NoRecord`, `Continue`
+  re-matches the same line with following rules, `Next.Record`,
+  `Clear`/`Clearall`, `Error`, state transitions (not with Continue),
+  Required suppresses a record, EOF state, Filldown/Fillup/List.
+  Unknown action/state is an error, never a silent stop. Not a full
+  ntc-templates compatibility proof — test templates before saving
+  (the parser tab requires ≥1 parsed record).
+- Jump-host devices collect through the jump host (nested SSH script
+  over stdin; device secret never in argv on either host; password
+  devices need `sshpass` on the jump host, honest error if missing).
+  Devices imported via jump before jump profile storage must be
+  re-imported — collection errors instead of silently going direct.
+  Jump scan returns sysObjectID/sysServices again and SNMP secrets go
+  over stdin, not argv.
+- Saving Identify rules retries stuck, error and skipped devices.
+
+Verified: `cargo test` 42/42 + fake-SSH E2E
+(`scripts/e2e_collector_fixes.py`, evidence
+`evidence-collector-fixes.json`: token 403/200, Catalyst wins, redacted
+running-config, >200KB output intact, bad auth = exactly 1 login,
+jump nested collect, unique key files, 8 concurrent imports, Viewer
+raw hidden, TextFSM Continue/Next.Record, identify-save retry).
+Real switch SSH + packet capture not yet done; direct/jump collection
+against a real device, and TextFSM templates copied from ntc-templates,
+remain unverified.

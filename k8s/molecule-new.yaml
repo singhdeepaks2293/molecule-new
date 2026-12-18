@@ -64,6 +64,8 @@ spec:
             - { name: DISCOVERY_URL, value: "http://discovery.molecule.svc.cluster.local:8081" }
             - { name: VAULT_URL, value: "http://vault.molecule.svc.cluster.local:8082" }
             - { name: IAM_URL, value: "http://iam.molecule.svc.cluster.local:8083" }
+            - name: VAULT_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: vault-internal, key: token } }
             - name: DATABASE_URL
               valueFrom: { secretKeyRef: { name: molecule-db, key: url } }
           volumeMounts: [{ name: data, mountPath: /data }]

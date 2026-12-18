@@ -27,7 +27,7 @@ pub fn can(role: &str, perm: &str) -> bool {
         "view" | "logs.view" | "vault.list" => ROLES.contains(&role),
         "discovery.run" => role != "viewer" && ROLES.contains(&role),
         "device.import" => net_full || matches!(role, "provisioning" | "l2"),
-        "collector.run" => net_full || matches!(role,"provisioning"|"l2"|"operations"),
+        "collector.run" | "collector.raw.view" => net_full || matches!(role,"provisioning"|"l2"|"operations"),
         "collector.write" => net_full || matches!(role,"provisioning"|"l2"),
         "device.remove" => net_full || role == "operations",
         "vault.seal" => net_full || matches!(role, "provisioning" | "l2"),
@@ -38,7 +38,7 @@ pub fn can(role: &str, perm: &str) -> bool {
 }
 pub fn roles_json() -> Value {
     let perms = ["view", "discovery.run", "device.import", "device.remove",
-        "vault.list", "vault.seal", "collector.run", "collector.write", "vault.profile.write", "identity.admin", "logs.view"];
+        "vault.list", "vault.seal", "collector.run", "collector.raw.view", "collector.write", "vault.profile.write", "identity.admin", "logs.view"];
     json!({"roles": ROLES.iter().map(|r| json!({
         "id": r, "label": role_label(r), "mfa_required": *r != "viewer",
         "permissions": perms.iter().filter(|p| can(r, p)).collect::<Vec<_>>(),
@@ -205,6 +205,8 @@ mod tests {
         assert!(can("admin", "identity.admin"));
         assert!(!can("l3", "identity.admin"));
         assert!(!can("viewer", "discovery.run"));
+        assert!(!can("viewer", "collector.raw.view") && !can("l1", "collector.raw.view"));
+        assert!(can("l2", "collector.raw.view") && can("operations", "collector.raw.view"));
         assert!(can("l1", "discovery.run") && !can("l1", "device.import"));
         assert!(can("l2", "device.import") && can("l2", "vault.seal"));
         assert!(!can("l2", "vault.profile.write"));

@@ -4,12 +4,80 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
 pub fn slug(s:&str)->String{let mut o=String::new();let mut dash=false;for c in s.trim().to_lowercase().chars(){if c.is_ascii_alphanumeric(){o.push(c);dash=false}else if !o.is_empty()&&!dash{o.push('_');dash=true}}o.trim_matches('_').to_string()}
-pub fn validate_command(c:&str)->Result<(),String>{let c=c.trim();if c.is_empty(){return Err("command required".into())}
- if c.chars().any(|x|";|><&`$\n\r".contains(x)){return Err(format!("command not allowed: {c}"))}
- let first=c.split_whitespace().next().unwrap_or("").to_lowercase();
- if !["show","display","get","info","uname","cat","ip","hostname"].contains(&first.as_str()){return Err(format!("read-only command only: {c}"))}
- for w in c.to_lowercase().split(|x:char|!x.is_ascii_alphanumeric()){if ["configure","reload","write","erase","delete","set","clear","copy","restart","shutdown"].contains(&w){return Err(format!("write command not allowed: {c}"))}}
+pub fn validate_command(c:&str)->Result<(),String>{
+ let c=c.trim();if c.is_empty(){return Err("command required".into())}
+ // No shell chaining/redirection/substitution/quoting tricks in any command.
+ if c.chars().any(|x|";|><&`$'\"\\\n\r".contains(x)){return Err(format!("command not allowed: {c}"))}
+ let lower=c.to_lowercase();
+ let toks:Vec<&str>=lower.split_whitespace().collect();
+ let first=toks[0];
+ // Linux: exact allowlist only (no generic cat/ip/hostname).
+ match first{
+  "uname"=>{
+    if toks.len()>2||(toks.len()==2&&!["-a","-s","-r","-m","-n","-v"].contains(&toks[1])){
+      return Err(format!("read-only command only: {c}"))}
+    return Ok(())}
+  "cat"=>{
+    if ["cat /etc/os-release","cat /etc/hostname","cat /proc/sys/kernel/hostname"].contains(&lower.as_str()){return Ok(())}
+    return Err(format!("read-only command only: {c}"))}
+  "hostname"=>{
+    if ["hostname","hostname -f","hostname -s","hostname -i"].contains(&lower.as_str()){return Ok(())}
+    return Err(format!("read-only command only: {c}"))}
+  "hostnamectl"=>{
+    if lower=="hostnamectl status"{return Ok(())}
+    return Err(format!("read-only command only: {c}"))}
+  "ip"=>{
+    // ip [-br|-brief] addr|address|link|route [show] [dev <iface>] | ip route get <ip>
+    let mut i=1;
+    if toks.get(i).map(|t|["-br","-brief","-4","-6"].contains(t)).unwrap_or(false){i+=1}
+    let obj=toks.get(i).copied().unwrap_or("");
+    if !["addr","address","link","route"].contains(&obj){return Err(format!("read-only command only: {c}"))}
+    i+=1;
+    if toks.get(i)==Some(&"show"){i+=1}
+    else if obj=="route"&&toks.get(i)==Some(&"get"){
+      if toks.len()==i+2&&toks[i+1].parse::<std::net::Ipv4Addr>().is_ok(){return Ok(())}
+      return Err(format!("read-only command only: {c}"))}
+    if i==toks.len(){return Ok(())}
+    if toks.get(i)==Some(&"dev")&&toks.len()==i+2
+      &&toks[i+1].chars().all(|x|x.is_ascii_alphanumeric()||"._-".contains(x)){return Ok(())}
+    return Err(format!("read-only command only: {c}"))}
+  _=>{}
+ }
+ // Network-device CLI: read verbs only, no write/admin/debug tokens anywhere.
+ if !["show","display","get","info"].contains(&first){return Err(format!("read-only command only: {c}"))}
+ if toks.len()<2{return Err(format!("read-only command only: {c}"))}
+ for w in lower.split(|x:char|!x.is_ascii_alphanumeric()){
+   if ["configure","config","reload","write","erase","delete","set","clear","copy","restart",
+       "shutdown","debug","monitor","test","ping","traceroute","telnet","ssh","enable","disable",
+       "add","remove","create","edit","commit","save","format","install","upgrade"].contains(&w){
+     // 'show config' style nouns are reads; only block config as a verb position.
+     if w=="config"&&first=="show"{continue}
+     return Err(format!("write command not allowed: {c}"))}}
+ // Arguments: plain words, IPs/CIDRs, interface names, numbers only.
+ if !c.chars().all(|x|x.is_ascii_alphanumeric()||" .:/_-".contains(x)){
+   return Err(format!("command not allowed: {c}"))}
  Ok(())}
+/// Redact credential-looking values before raw output is stored or shown.
+/// Line based, structure preserved; the stored snapshot is the redacted text.
+pub fn redact_secrets(raw:&str)->String{
+ let mut out=Vec::new();let mut in_key=false;
+ for line in raw.lines(){
+  let low=line.to_lowercase();
+  if low.contains("begin")&&low.contains("private key"){in_key=true;out.push("<redacted private key>".into());continue}
+  if in_key{if low.contains("end")&&low.contains("private key"){in_key=false}continue}
+  let secret_word=["password","passwd","secret","community","pre-shared-key","preshared",
+    "api-key","api_key","token","credential","key-string","authentication-key",
+    "snmp-server user","crypto isakmp key","radius-server key","tacacs-server key",
+    "neighbor password","md5 password"].iter().any(|w|low.contains(w));
+  if secret_word{
+    // Keep the label, drop everything after the secret keyword / separator.
+    let mut cut=line.len();
+    for w in ["password","passwd","secret","community","pre-shared-key","preshared","api-key",
+              "api_key","token","credential","key-string","authentication-key","key"]{
+      if let Some(pos)=low.find(w){cut=cut.min(pos+w.len())}}
+    out.push(format!("{} <redacted>",line[..cut].trim_end()));
+  }else{out.push(line.to_string())}}
+ let mut s=out.join("\n");if raw.ends_with('\n'){s.push('\n')}s}
 fn rule(id:&str,name:&str,cmds:&[&str],words:&[&str],tag:&str,v:&str,o:&str,ver:&str,hw:&str)->Value{
  json!({"id":id,"name":name,"commands":cmds,"match_words":words,"os_tag":tag,"enabled":true,
  "regex":{"vendor":v,"os":o,"version":ver,"hardware":hw}})}
@@ -30,9 +98,11 @@ pub fn default_state()->Value{
  ];
  let grp=|id:&str,name:&str,vendor:&str,tag:&str,cmds:&[&str]|json!({"id":id,"name":name,"vendor":vendor,"os_tag":tag,"version_regex":"","hardware_regex":"",
    "commands":cmds.iter().map(|c|json!({"command":c,"parser_id":""})).collect::<Vec<_>>()});
+ let grp2=|id:&str,name:&str,vendor:&str,tag:&str,vr:&str,hr:&str,cmds:&[&str]|{
+   let mut g=grp(id,name,vendor,tag,cmds);g["version_regex"]=json!(vr);g["hardware_regex"]=json!(hr);g};
  json!({"identify":identify,"groups":[
   grp("all-ios-xe","All IOS-XE","Cisco","ios-xe",&["show ip interface brief","show lldp neighbors","show ip route"]),
-  grp("catalyst-9300","Catalyst 9300 / IOS-XE 17","Cisco","ios-xe",&["show cdp neighbors","show ip interface brief"]),
+  grp2("catalyst-9300","Catalyst 9300 / IOS-XE 17","Cisco","ios-xe",r"^17\.","C9300",&["show cdp neighbors","show ip interface brief"]),
   grp("all-nx-os","All NX-OS","Cisco","nx-os",&["show lldp neighbors","show interface brief"]),
   grp("all-eos","All EOS","Arista","eos",&["show lldp neighbors","show interfaces status"]),
   grp("all-junos","All Junos","Juniper","junos",&["show lldp neighbors","show interfaces terse"]),
@@ -58,17 +128,30 @@ pub fn evaluate_rule(rule:&Value,raw:&str)->(bool,Value,Vec<String>){
  (matched,id,missing)}
 pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
  let groups=state["groups"].as_array()?;
- let mut best:Option<(&Value,i32)>=None;
- for g in groups{let mut score=0;
+ // Specificity tuple: hardware regex > version regex > os_tag > vendor.
+ // A group that pins hardware/version always beats a generic group, so
+ // Catalyst 9300 (C9300 + 17.x) wins over All IOS-XE regardless of order.
+ let mut best:Option<(&Value,(i32,i32,i32,i32))>=None;
+ for g in groups{
   let vendor=g["vendor"].as_str().unwrap_or("");let tag=g["os_tag"].as_str().unwrap_or("");
-  if !vendor.is_empty(){if vendor.eq_ignore_ascii_case(identity["vendor"].as_str().unwrap_or("")){score+=2}else{continue}}
-  if !tag.is_empty(){if tag.eq_ignore_ascii_case(identity["os_tag"].as_str().unwrap_or("")){score+=4}else{continue}}
+  let mut spec=(0,0,0,0);
+  if !vendor.is_empty(){if vendor.eq_ignore_ascii_case(identity["vendor"].as_str().unwrap_or("")){spec.3=1}else{continue}}
+  if !tag.is_empty(){if tag.eq_ignore_ascii_case(identity["os_tag"].as_str().unwrap_or("")){spec.2=1}else{continue}}
   let vr=g["version_regex"].as_str().unwrap_or("");
-  if !vr.is_empty(){if capture(vr,identity["version"].as_str().unwrap_or("")).is_some(){score+=2}else{continue}}
+  if !vr.is_empty(){if capture(vr,identity["version"].as_str().unwrap_or("")).is_some(){spec.1=1}else{continue}}
   let hr=g["hardware_regex"].as_str().unwrap_or("");
-  if !hr.is_empty(){if capture(hr,identity["hardware"].as_str().unwrap_or("")).is_some(){score+=2}else{continue}}
-  if best.map(|(_,s)|score>s).unwrap_or(true){best=Some((g,score))}}
+  if !hr.is_empty(){if capture(hr,identity["hardware"].as_str().unwrap_or("")).is_some(){spec.0=1}else{continue}}
+  if best.map(|(_,s)|spec>s).unwrap_or(true){best=Some((g,spec))}}
  best.map(|(g,_)|g)}
+/// Repair already-seeded state: Catalyst 9300 shipped with empty regexes and
+/// could never win. Fill them only when still empty (user edits are kept).
+pub fn normalize_state(state:&mut Value){
+ if let Some(groups)=state["groups"].as_array_mut(){
+  for g in groups{
+   if g["id"].as_str()==Some("catalyst-9300"){
+    if g["hardware_regex"].as_str().unwrap_or("").is_empty(){g["hardware_regex"]=json!("C9300")}
+    if g["version_regex"].as_str().unwrap_or("").is_empty(){g["version_regex"]=json!(r"^17\.")}}}}}
+
 pub fn parser_name(vendor:&str,command:&str,version:u64,tag:&str,user:&str)->String{
  format!("{}_{}_v{}_{}_{}",slug(vendor),slug(command),version,slug(tag),slug(user))}
 pub fn next_version(state:&Value,vendor:&str,command:&str,tag:&str,user:&str)->u64{
@@ -99,68 +182,142 @@ pub fn validate_state(state:&Value)->Result<(),String>{
  Ok(())}
 
 // ---- TextFSM engine ---------------------------------------------------
+// Semantics follow Google TextFSM: default action Next.NoRecord; Continue
+// keeps matching the same line with the following rules; Record emits and
+// clears non-Filldown values; Clear/Clearall; Error aborts; a state name
+// after the action transitions (not allowed with Continue). Required
+// fields suppress a record instead of erroring. EOF state runs at end.
 #[derive(Clone,Default)]
 struct Field{options:HashSet<String>,pattern:String}
+#[derive(Clone,PartialEq)]
+enum LineAction{Next,Continue}
+#[derive(Clone,PartialEq)]
+enum RecordAction{NoRecord,Record,Clear,ClearAll}
+#[derive(Clone)]
+struct Action{line:LineAction,record:RecordAction,state:Option<String>,error:Option<String>}
+fn parse_action(text:&str)->Result<Action,String>{
+ let mut a=Action{line:LineAction::Next,record:RecordAction::NoRecord,state:None,error:None};
+ let text=text.trim();if text.is_empty(){return Ok(a)}
+ let mut parts=text.split_whitespace();
+ let first=parts.next().unwrap_or("");
+ if first=="Error"||first.starts_with("Error"){
+   a.error=Some(text.trim_start_matches("Error").trim().trim_matches('"').to_string());
+   return Ok(a)}
+ for tok in first.split('.'){
+  match tok{
+   "Next"=>a.line=LineAction::Next,
+   "Continue"=>a.line=LineAction::Continue,
+   "NoRecord"=>a.record=RecordAction::NoRecord,
+   "Record"=>a.record=RecordAction::Record,
+   "Clear"=>a.record=RecordAction::Clear,
+   "Clearall"|"ClearAll"=>a.record=RecordAction::ClearAll,
+   ""=>{},
+   other=>return Err(format!("unknown TextFSM action: {other}"))}}
+ if let Some(state)=parts.next(){
+   if a.line==LineAction::Continue{
+     return Err("TextFSM Continue cannot transition state".into())}
+   a.state=Some(state.to_string())}
+ Ok(a)}
+#[allow(unused_assignments)] // EOF transition is overwritten by design
 pub fn textfsm_parse(template:&str,raw:&str)->Result<Vec<Value>,String>{
- let mut fields:Vec<(String,Field)>=vec![];let mut states:Vec<(String,Vec<(String,Vec<String>)>)>=vec![];
+ let mut fields:Vec<(String,Field)>=vec![];let mut states:Vec<(String,Vec<(String,Action)>)>=vec![];
  let mut cur:Option<usize>=None;
  for line in template.lines(){let l=line.trim_end();let t=l.trim();
   if t.is_empty()||t.starts_with('#'){continue}
   if let Some(rest)=t.strip_prefix("Value "){
-    // Value [Options] NAME (pattern)
     let open=rest.find('(').ok_or("Value needs (pattern)")?;
     let head=rest[..open].trim();let pat=rest[open+1..].strip_suffix(')').ok_or("Value pattern missing )")?;
     let parts:Vec<&str>=head.split_whitespace().collect();
     let name=parts.last().ok_or("Value name required")?.to_string();
     let opts=parts[..parts.len()-1].join(" ");
     fields.push((name,Field{options:opts.split(',').map(|s|s.trim().to_lowercase()).collect(),pattern:pat.to_string()}));
-  } else if t=="Start"||(!l.starts_with(char::is_whitespace)&&t.chars().all(|c|c.is_ascii_alphanumeric()||c=='_')){
+  } else if !l.starts_with(char::is_whitespace)&&t.chars().all(|c|c.is_ascii_alphanumeric()||c=='_'){
     states.push((t.to_string(),vec![]));cur=Some(states.len()-1);
   } else if let Some(i)=cur{
-    let (pat,acts)=match t.rsplit_once(" -> "){Some((p,a))=>(p.to_string(),a.split_whitespace().map(|s|s.to_string()).collect()),None=>(t.to_string(),vec![])};
-    states[i].1.push((pat,acts));
+    let (pat,act)=match t.rsplit_once(" -> "){
+      Some((p,a))=>(p.to_string(),parse_action(a)?),
+      None=>(t.to_string(),parse_action("")?)};
+    states[i].1.push((pat,act));
   }}
  if fields.is_empty(){return Err("template has no Value fields".into())}
- if states.is_empty(){return Err("template has no Start state".into())}
+ if !states.iter().any(|(n,_)|n=="Start"){return Err("template has no Start state".into())}
+ let state_names:HashSet<&str>=states.iter().map(|(n,_)|n.as_str()).collect();
+ for(_,rules)in &states{for(_,a)in rules{
+   if let Some(st)=&a.state{if st!="EOF"&&!state_names.contains(st.as_str()){
+     return Err(format!("TextFSM unknown state: {st}"))}}}}
  let compile=|pat:&str|->Result<regex::Regex,String>{
    let mut p=pat.to_string();
-   for (name,f) in &fields{p=p.replace(&format!("${{{name}}}"),&format!("(?P<{name}>{})",f.pattern));
+   // Longest field names first so $IP does not eat $IPADDR.
+   let mut fs:Vec<&(String,Field)>=fields.iter().collect();
+   fs.sort_by_key(|(n,_)|std::cmp::Reverse(n.len()));
+   for (name,f) in fs{
+     p=p.replace(&format!("${{{name}}}"),&format!("(?P<{name}>{})",f.pattern));
      p=p.replace(&format!("${name}"),&format!("(?P<{name}>{})",f.pattern));}
    regex::Regex::new(&p).map_err(|e|format!("bad TextFSM pattern {pat}: {e}"))};
- let mut compiled:Vec<(String,Vec<(regex::Regex,Vec<String>)>)>=vec![];
+ let mut compiled:Vec<(String,Vec<(regex::Regex,Action)>)>=vec![];
  for (name,rules) in &states{let mut rs=vec![];for(p,a)in rules{rs.push((compile(p)?,a.clone()))}compiled.push((name.clone(),rs))}
- let mut records=vec![];let mut rec:HashMap<String,Value>=HashMap::new();
- let mut fill:HashMap<String,String>=HashMap::new();let mut state="Start".to_string();
- let emit=|rec:&mut HashMap<String,Value>,records:&mut Vec<Value>,fields:&Vec<(String,Field)>,fill:&HashMap<String,String>|{
-   let mut o=json!({});let mut any=false;
-   for(n,f)in fields{let v=rec.get(n).cloned().unwrap_or_else(||{
-     if f.options.contains("filldown"){json!(fill.get(n).cloned().unwrap_or_default())}
-     else if f.options.contains("list"){json!([])}else{json!("")}});
-     if v!=json!("")&&v!=json!([]){any=true}o[n]=v}
-   if any{records.push(o)}rec.clear();};
- for line in raw.lines(){
-   let Some((_,rules))=compiled.iter().find(|(n,_)|*n==state)else{break};
-   for(re,acts)in rules{
-     if let Some(c)=re.captures(line){
-       for(n,f)in &fields{if let Some(m)=c.name(n){let v=m.as_str().trim().to_string();
-         if f.options.contains("filldown"){fill.insert(n.clone(),v.clone());}
-         if f.options.contains("list"){let e=rec.entry(n.clone()).or_insert_with(||json!([]));
-           if let Some(a)=e.as_array_mut(){a.push(json!(v))}}
-         else{rec.insert(n.clone(),json!(v));}}}
-       let mut next=None;
-       for a in acts{match a.as_str(){
-         "Record"=>emit(&mut rec,&mut records,&fields,&fill),
-         "Continue"=>{}, "Error"=>return Err(format!("TextFSM Error at: {line}")),
-         s if s.starts_with("Record")=>emit(&mut rec,&mut records,&fields,&fill),
-         s=>next=Some(s.to_string())}}
-       if acts.is_empty(){emit(&mut rec,&mut records,&fields,&fill)}
-       if let Some(n)=next{state=n}
-       break;
-     }}}
- emit(&mut rec,&mut records,&fields,&fill);
- // Required check
- for r in &records{for(n,f)in &fields{if f.options.contains("required")&&r[n].as_str().unwrap_or("").is_empty(){
-   return Err(format!("required field {n} empty"))}}}
+
+ let mut records:Vec<Value>=vec![];
+ let mut rec:HashMap<String,Value>=HashMap::new();
+ let mut fill:HashMap<String,String>=HashMap::new();
+ let mut state="Start".to_string();
+
+ fn emit(rec:&mut HashMap<String,Value>,records:&mut Vec<Value>,
+         fields:&Vec<(String,Field)>,fill:&HashMap<String,String>){
+   let mut o=json!({});let mut any=false;let mut required_ok=true;
+   for(n,f)in fields{
+     let v=rec.get(n).cloned().unwrap_or_else(||{
+       if f.options.contains("filldown"){json!(fill.get(n).cloned().unwrap_or_default())}
+       else if f.options.contains("list"){json!([])}else{json!("")}});
+     if v!=json!("")&&v!=json!([]){any=true}
+     if f.options.contains("required")&&(v==json!("")||v==json!([])){required_ok=false}
+     o[n]=v}
+   if any&&required_ok{
+     // Fillup: backfill earlier records that were waiting for this value.
+     for(n,f)in fields{
+       if f.options.contains("fillup"){
+         let v=o[n].clone();
+         if v!=json!(""){for prev in records.iter_mut().rev(){
+           if prev[n]==json!(""){prev[n]=v.clone()}else{break}}}}}
+     records.push(o)}
+   // Record clears non-Filldown values; Filldown lives in `fill`.
+   rec.retain(|n,_|fields.iter().any(|(fn_,f)|fn_==n&&f.options.contains("filldown")));
+ }
+
+ // Process one line; returns Err on Error action.
+ macro_rules! process_line { ($line:expr) => {{
+   let line:&str=$line;
+   let mut rule_idx=0usize;
+   loop{
+     let Some((_,rules))=compiled.iter().find(|(n,_)|*n==state)else{
+       return Err(format!("TextFSM unknown state: {state}"))};
+     if rule_idx>=rules.len(){break}
+     let (re,act)=&rules[rule_idx];
+     let Some(c)=re.captures(line)else{rule_idx+=1;continue};
+     for(n,f)in &fields{if let Some(m)=c.name(n){let v=m.as_str().trim().to_string();
+       if f.options.contains("filldown"){fill.insert(n.clone(),v.clone());}
+       if f.options.contains("list"){let e=rec.entry(n.clone()).or_insert_with(||json!([]));
+         if let Some(a)=e.as_array_mut(){a.push(json!(v))}}
+       else{rec.insert(n.clone(),json!(v));}}}
+     if let Some(msg)=&act.error{
+       return Err(if msg.is_empty(){format!("TextFSM Error at: {line}")}else{msg.clone()})}
+     match act.record{
+       RecordAction::Record=>emit(&mut rec,&mut records,&fields,&fill),
+       RecordAction::Clear=>{rec.retain(|n,_|
+         fields.iter().any(|(fn_,f)|fn_==n&&f.options.contains("filldown")));}
+       RecordAction::ClearAll=>{rec.clear();fill.clear();}
+       RecordAction::NoRecord=>{}}
+     if act.line==LineAction::Continue{
+       // Same line, following rules only (loop-free).
+       rule_idx+=1;continue}
+     if let Some(next)=&act.state{state=next.clone()}
+     break;
+   }
+ }}}
+ for line in raw.lines(){process_line!(line)}
+ // EOF state: run its rules once against an empty line.
+ if compiled.iter().any(|(n,_)|n=="EOF"){
+   state="EOF".to_string();let _=&state;process_line!("");}
  Ok(records)}
 #[cfg(test)]
 mod tests{
@@ -184,4 +341,52 @@ mod tests{
   let mut s=default_state();s["parsers"]=json!([{"id":"p1","group_ids":["all-eos"]}]);
   s["groups"][2]["commands"][0]["parser_id"]=json!("p1");
   assert!(validate_state(&s).is_err());}
+
+ #[test]fn catalyst9300_wins_over_generic_iosxe(){
+  let s=default_state();
+  let id=json!({"vendor":"Cisco","os":"IOS XE","os_tag":"ios-xe","version":"17.9.4","hardware":"C9300-48P"});
+  assert_eq!(match_group(&s,&id).unwrap()["id"],"catalyst-9300");
+  // Other IOS-XE hardware still lands in the generic group.
+  let id=json!({"vendor":"Cisco","os":"IOS XE","os_tag":"ios-xe","version":"16.12.4","hardware":"ISR4451"});
+  assert_eq!(match_group(&s,&id).unwrap()["id"],"all-ios-xe");
+  // Already-seeded state with empty regexes is repaired, user edits kept.
+  let mut old=default_state();
+  old["groups"][1]["version_regex"]=json!("");old["groups"][1]["hardware_regex"]=json!("");
+  normalize_state(&mut old);
+  assert_eq!(old["groups"][1]["hardware_regex"],"C9300");
+  old["groups"][1]["hardware_regex"]=json!("C9300X");normalize_state(&mut old);
+  assert_eq!(old["groups"][1]["hardware_regex"],"C9300X");}
+ #[test]fn validate_command_exact_linux_allowlist(){
+  for ok in ["show version","show running-config","show ip interface brief","display version",
+    "get system status","info version","uname -a","cat /etc/os-release","hostname",
+    "ip -br addr","ip addr show dev eth0","ip route","ip route get 10.0.0.1","hostnamectl status"]{
+    assert!(validate_command(ok).is_ok(),"{ok}");}
+  for bad in ["ip addr add 10.0.0.1/24 dev eth0","hostname newname","cat /etc/shadow",
+    "cat /etc/passwd","ip link set eth0 down","show version; reload","configure terminal",
+    "show version | include x","uname -a; id","ip route del default","get system status; set x"]{
+    assert!(validate_command(bad).is_err(),"{bad}");}}
+ #[test]fn redact_secrets_from_config(){
+  let raw="hostname sw1\nusername admin privilege 15 secret 5 $1$abcd\nsnmp-server community public RO\n\
+enable secret 5 $1$xyz\npassword 7 0822455D0A16\ninterface Gi1/0/1\n description uplink";
+  let r=redact_secrets(raw);
+  for leaked in ["$1$abcd","public","$1$xyz","0822455D0A16"]{assert!(!r.contains(leaked),"{r}")}
+  assert!(r.contains("hostname sw1")&&r.contains("description uplink")&&r.contains("<redacted>"));}
+ #[test]fn textfsm_real_semantics(){
+  // No action = Next.NoRecord (values accumulate, no row per match);
+  // Continue keeps matching same line; Next.Record emits.
+  let t="Value Filldown HOST (\\S+)\nValue IP (\\S+)\nValue STATE (\\S+)\n\nStart\n  ^Host: ${HOST}\n  ^\\s+${IP} -> Continue\n  ^\\s+\\S+ ${STATE}$$ -> Next.Record";
+  let r=textfsm_parse(t,"Host: sw1\n 10.0.0.1 up\n 10.0.0.2 down").unwrap();
+  assert_eq!(r.len(),2);assert_eq!(r[0]["HOST"],"sw1");assert_eq!(r[1]["STATE"],"down");
+  // Continue.Record: emit previous, then capture from same line.
+  let t2="Value NAME (\\S+)\nValue VAL (\\d+)\n\nStart\n  ^\\w+: -> Continue.Record\n  ^${NAME}: ${VAL}$$ -> Next\n\nEOF\n  ^.* -> Record";
+  let r=textfsm_parse(t2,"a: 1\nb: 2").unwrap();
+  assert_eq!(r.len(),2);assert_eq!(r[1]["NAME"],"b");assert_eq!(r[1]["VAL"],"2");
+  // Required suppresses record, Clearall resets filldown, EOF records tail.
+  let t3="Value Filldown GRP (\\S+)\nValue Required ITEM (\\S+)\n\nStart\n  ^Group ${GRP}\n  ^- ${ITEM}$$ -> Record\n  ^Reset -> Clearall\n\nEOF\n  ^.* -> Record";
+  let r=textfsm_parse(t3,"Group g1\n- a\nGroup g2\nReset\n- b").unwrap();
+  assert_eq!(r.len(),2);assert_eq!(r[0]["GRP"],"g1");assert_eq!(r[1]["GRP"],"");
+  // Unknown state/action are errors, not silent stops.
+  assert!(textfsm_parse("Value X (\\S+)\n\nStart\n  ^${X} -> Record Nope","a").is_err());
+  assert!(textfsm_parse("Value X (\\S+)\n\nStart\n  ^${X} -> Frobnicate","a").is_err());
+  assert!(textfsm_parse("Value X (\\S+)\n\nStart\n  ^${X} -> Continue Start","a").is_err());}
 }
