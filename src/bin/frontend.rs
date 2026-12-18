@@ -8,6 +8,16 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 const INDEX: &str = include_str!("../../static/index.html");
+/// Content hash of the embedded UI. Served in /health and stamped into the
+/// page, so a tab left open across a deploy can tell it is running stale JS
+/// (that stale tab is why the parser-dropdown auto-refresh "did not work"
+/// live twice while the logic tests passed: the page predated the fix).
+fn ui_version() -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in INDEX.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    format!("{h:012x}")[..12].to_string()
+}
+fn index_page() -> String { INDEX.replace("__UI_VERSION__", &ui_version()) }
 thread_local! { static ACTOR: std::cell::RefCell<String> = std::cell::RefCell::new(String::new()); }
 thread_local! { static ROLE: std::cell::RefCell<String> = std::cell::RefCell::new(String::new()); }
 fn actor() -> String { ACTOR.with(|a| a.borrow().clone()) }
@@ -219,7 +229,10 @@ fn proxy_hdr(url: &str, name: &str, method: &str, path: &str, body: &[u8], extra
 }
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
     let reason = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", 502 => "Bad Gateway", _ => "Error" };
-    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    // no-store on everything: the UI is one embedded page and the APIs are
+    // live state. Without it browsers heuristically cache index.html and a
+    // deploy silently does not reach already-open/cached tabs.
+    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
 }
@@ -506,7 +519,7 @@ fn handle(mut stream: TcpStream, store: Store) {
     let body: Value = serde_json::from_slice(body_bytes).unwrap_or_else(|_| json!({}));
 
     if method == "GET" && (path == "/" || path == "/index.html") {
-        return respond(&mut stream, 200, "text/html", INDEX.as_bytes());
+        return respond(&mut stream, 200, "text/html", index_page().as_bytes());
     }
     if method == "GET" && path == "/health" {
         let disc_health: Value = proxy("GET", "/health", b"")
@@ -523,7 +536,8 @@ fn handle(mut stream: TcpStream, store: Store) {
             "database": molecule_new::database_url().is_some(),
             "vault": vault["ok"], "vault_sealed": vault["sealed"],
             "vault_initialized": vault["initialized"],
-            "internal_auth": disc_health["internal_auth"]}));
+            "internal_auth": disc_health["internal_auth"],
+            "ui_version": ui_version()}));
     }
     // ---- IAM: login/setup/mfa are public; everything else needs session
     if path.starts_with("/api/auth/") || path.starts_with("/api/iam/") {
@@ -914,6 +928,15 @@ mod tests {
         let after = json!({"ip":"10.0.0.1","hostname":"b","ssh":true,"imported_at":2});
         assert_eq!(changed_fields(Some(&before), &after), vec!["hostname".to_string()]);
         assert!(changed_fields(Some(&after), &after).is_empty());
+    }
+    #[test]
+    fn ui_version_stamped_and_stable() {
+        assert!(INDEX.contains("__UI_VERSION__"), "page carries version token");
+        let page = index_page();
+        assert!(!page.contains("__UI_VERSION__"), "token replaced when served");
+        assert!(page.contains(&ui_version()), "served page shows its version");
+        assert_eq!(ui_version(), ui_version());
+        assert_eq!(ui_version().len(), 12);
     }
     #[test]
     fn iso_utc_known_dates() {

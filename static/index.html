@@ -286,10 +286,11 @@ pre.rawout{user-select:text;cursor:text;border:1px solid var(--border);margin-to
     </div>
     <a href="#" id="navLogs">Logs</a>
     <div class="userchip"><b id="meName">…</b><br><span class="muted" id="meRole"></span><br>
-      <button type="button" class="linkbtn" id="logoutBtn">Log out</button></div>
+      <button type="button" class="linkbtn" id="logoutBtn">Log out</button><br><span class="muted mono" id="uiVersion"></span></div>
   </nav>
 
   <main>
+   <p class="note hidden" id="uiStale" role="alert"><b>Molecule was updated</b> — this tab is running the old UI. <button type="button" class="btn" id="uiReload">Reload</button></p>
    <section id="viewDevices" class="hidden">
     <h1 class="page">Devices</h1>
     <div class="frame"><h2>Devices</h2>
@@ -682,8 +683,11 @@ $('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList
 $('cancelBtn').onclick=async()=>{if(job)await api('/api/scan/'+job+'/cancel',{})};
 $('selectReady').onclick=()=>{devices.forEach(d=>d.selected=!!d.ssh);render()};
 $('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');loadDevices();loadEvents()}catch(e){alert(e.message)}};
+const UI_VERSION='__UI_VERSION__';
+async function checkUiVersion(){try{const h=await(await fetch('/health',{cache:'no-store'})).json();
+ if(h.ui_version&&UI_VERSION!=='__UI_VERSION__'&&h.ui_version!==UI_VERSION)$('uiStale').classList.remove('hidden')}catch(e){}}
 const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],['groups','Groups'],['unidentified','Unidentified'],['parsers','Parsers'],['users','Users'],['roles','Roles'],['sessions','Sessions'],['mfa','Mfa'],['logs','Logs']];
-function show(v){for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
+function show(v){checkUiVersion();for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
  if(v==='devices')loadDevices();else if(v==='vault')loadVault();
  else if(v==='users')loadUsers();else if(v==='roles')loadRoles();
  else if(v==='groups'||v==='unidentified'||v==='parsers')loadCollector(v==='groups');else if(v==='sessions')loadSessions();else if(v==='mfa')loadMfa();else if(v==='logs')loadLogs();
@@ -846,6 +850,7 @@ $('logsDownload').onclick=async()=>{try{await api('/api/logs/exported',{count:la
 // ---- Collector UI ----
 // Exact Molecule SSH Collector POC fields/colors/layout, wired to real APIs.
 let collector={identify:[],groups:[],parsers:[],unidentified:[],username:''},selectedGroups=new Set(),editingGroup=null,editingGroupParserSig='',collectorLoadSeq=0;
+$('uiVersion').textContent='UI '+UI_VERSION;$('uiReload').onclick=()=>location.reload();
 let groupTab='groups',editingIdentify=null,identifyDraft=null,groupMsgText='',parserViewId=null,parserPreview={records:[],errors:[]},parserTestSeq=0,importedDevices=[],openDevice=null;
 const asArr=x=>Array.isArray(x)?x:[],asObj=x=>x&&typeof x==='object'&&!Array.isArray(x)?x:{},asStr=x=>x==null?'':String(x);
 const OS_TAGS=[['junos','Junos'],['ios-xe','IOS-XE'],['nx-os','NX-OS'],['eos','Arista EOS'],['vrp','Huawei VRP'],['fortios','FortiOS'],['pan-os','PAN-OS'],['sr-os','Nokia SR OS'],['sr-linux','Nokia SR Linux'],['exos','Extreme EXOS'],['voss','Extreme VOSS'],['linux','Linux']];
@@ -867,7 +872,7 @@ function renderCollector(forceEditRefresh=false){$('identifyPane').classList.tog
  // Navigating back to Device Groups forces the refresh; other reloads refresh when anything dropdown-visible changed.
  // syncGroupEdit(true) first, so unsaved edits (incl. a blank added command row) survive the re-render.
  if(editingGroup&&$('groupEdit').innerHTML.includes('id="gf"')&&(forceEditRefresh||groupEditParserSig(editingGroup.id)!==editingGroupParserSig)){syncGroupEdit(true);editGroup(editingGroup)}}
-async function loadCollector(forceEditRefresh=false){const seq=++collectorLoadSeq;try{const r=await fetch('/api/collector/state');const d=await r.json().catch(()=>({}));
+async function loadCollector(forceEditRefresh=false){const seq=++collectorLoadSeq;try{const r=await fetch('/api/collector/state',{cache:'no-store'});const d=await r.json().catch(()=>({}));
  if(!r.ok)throw new Error(d.error||('collector state HTTP '+r.status));
  if(seq!==collectorLoadSeq)return collector;
  collector=normalizeCollector(d);selectedGroups=new Set([...selectedGroups].filter(id=>collector.groups.some(g=>g.id===id)));

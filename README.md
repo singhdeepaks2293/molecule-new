@@ -245,7 +245,13 @@ regex still honoured) and run the group's commands; raw snapshots (SHA-256, size
 TextFSM-parsed records are shown in Devices.
 
 Device Groups Edit contains the one-to-one Command ↔ Parser mapping;
-the parser dropdown only lists parsers saved to that group. TextFSM
+the parser dropdown only lists parsers saved to that group; a parser
+saved in TextFSM Parsers appears in the still-open Edit dropdown on
+return, no second Edit click. The frontend serves the UI and APIs with
+`Cache-Control: no-store` and stamps a content-hash `ui_version` into
+the page and `/health` — a tab left open across a deploy shows an
+"Molecule was updated — Reload" banner instead of silently running
+stale JS. TextFSM
 Parsers: vendor dropdown, command, custom tag, login username, system
 version; saved as `vendor_command_version_customtag_username` (Save
 button shows the exact name), searchable Device Group picker (first 30

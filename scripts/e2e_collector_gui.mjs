@@ -12,7 +12,7 @@ const end = html.indexOf('\nboot();', start);
 assert(start >= 0 && end > start, 'collector UI section found');
 // Also pull in the real tab-navigation wiring (VIEWS/show/nav onclick) so the
 // tab-return path is exercised, not just loadCollector() called directly.
-const viewsStart = html.indexOf('const VIEWS=');
+const viewsStart = html.indexOf("const UI_VERSION=");
 const viewsEnd = html.indexOf("for(const g of['Network'", viewsStart);
 assert(viewsStart >= 0 && viewsEnd > viewsStart, 'navigation section found');
 let code = html.slice(viewsStart, viewsEnd) + html.slice(start, end);
@@ -81,11 +81,25 @@ const api = async (path, body) => {
   throw new Error('unexpected api ' + path);
 };
 let stateFetches = 0;
-const fetch = async path => {
+const fetch = async (path, opts) => {
+  if (path === '/health') {
+    assert.equal(opts?.cache, 'no-store', 'version check bypasses cache');
+    return { ok: true, status: 200, json: async () => ({ ui_version: 'test-version' }) };
+  }
   assert.equal(path, '/api/collector/state');
+  assert.equal(opts?.cache, 'no-store', 'collector state bypasses cache');
   stateFetches++;
   return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(server)) };
 };
+// Stale-tab guard: page carries a version token the server stamps, and the
+// server must never let browsers cache the page or live API state. (Live
+// failure twice: tab opened before the auto-refresh deploy kept running the
+// old JS; list counts updated, Edit dropdown did not.)
+assert.ok(html.includes("const UI_VERSION='__UI_VERSION__'"), 'UI version token in page');
+assert.ok(html.includes('id="uiStale"'), 'stale UI banner exists');
+const frontendRs = fs.readFileSync(new URL('../src/bin/frontend.rs', import.meta.url), 'utf8');
+assert.ok(frontendRs.includes('Cache-Control: no-store'), 'server sends no-store');
+assert.ok(frontendRs.includes('"ui_version": ui_version()'), 'health reports ui_version');
 
 // ---- drive the real GUI code ----
 code += `
@@ -192,7 +206,33 @@ code += `
     'new parser visible in saved list');
   assert.match($('parserMsg').textContent, /Added/, 'parser save message');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, group update');
+  // Exact live sequence that failed twice: create group, save (Edit form
+  // stays open), go to TextFSM Parsers via nav, save parser for that group
+  // while Edit is still open, return via nav WITHOUT clicking Edit again.
+  const flush = () => new Promise(r => setTimeout(r, 0));
+  $('navGroups').onclick({ preventDefault() {} }); await flush();
+  $('newGroup').onclick();
+  $('gName').value = 'Exact Seq Group'; $('gTag').value = 'ios-xe';
+  $('gModel').value = '*'; $('gMin').value = ''; $('gMax').value = ''; $('gPriority').value = '100';
+  $('gSensitiveAck').checked = false;
+  editingGroup.commands = [{ command: 'show lldp neighbors', parser_id: '' }];
+  await $('gf').onsubmit({ preventDefault() {} });
+  const exactId = editingGroup.id;
+  assert.ok($('groupEdit').innerHTML.includes('0 parser(s) of this group in this dropdown'),
+    'exact seq: dropdown empty before parser exists');
+  $('navParsers').onclick({ preventDefault() {} }); await flush();
+  selectedGroups = new Set([exactId]);
+  await $('tff').onsubmit({ preventDefault() {} });
+  assert.match($('parserMsg').textContent, /Added/, 'exact seq: parser saved');
+  $('navGroups').onclick({ preventDefault() {} }); await flush();
+  assert.ok(!$('groupEdit').innerHTML.includes('No parser is saved to'),
+    'exact seq: stale banner gone on tab return, no Edit click');
+  assert.ok($('groupEdit').innerHTML.includes('1 parser(s) of this group in this dropdown'),
+    'exact seq: dropdown count refreshed on tab return');
+  assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v2_e2e_admin/,
+    'exact seq: saved parser in dropdown on tab return');
+
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);
