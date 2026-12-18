@@ -133,16 +133,20 @@ pub fn default_state()->Value{
   rule("extreme-voss","Extreme VOSS",&["show sys-info"],&["VOSS"],"voss",r"(Extreme)",r"(VOSS)",r"FW:\s*([0-9.]+)",r"Model\s*[: ]\s*([A-Za-z0-9\-]+)"),
   rule("linux","Linux",&["uname -a","cat /etc/os-release","hostnamectl status","cat /sys/class/dmi/id/product_name"],&["Linux"],"linux",r"(Linux)",r#"PRETTY_NAME="([^"]+)""#,r#"VERSION_ID="?([0-9.]+)"#,LINUX_HW_REGEX),
  ];
- let grp=|id:&str,name:&str,vendor:&str,tag:&str,cmds:&[&str]|json!({"id":id,"name":name,"vendor":vendor,"os_tag":tag,"version_regex":"","hardware_regex":"",
+ let grp=|id:&str,name:&str,vendor:&str,tag:&str,cmds:&[&str]|json!({"id":id,"name":name,"vendor":vendor,"os_tag":tag,
+   "enabled":true,"priority":100,"model":"*","min_version":"","max_version":"",
+   "version_regex":"","hardware_regex":"",
    "commands":cmds.iter().map(|c|json!({"command":c,"parser_id":""})).collect::<Vec<_>>()});
- let grp2=|id:&str,name:&str,vendor:&str,tag:&str,vr:&str,hr:&str,cmds:&[&str]|{
-   let mut g=grp(id,name,vendor,tag,cmds);g["version_regex"]=json!(vr);g["hardware_regex"]=json!(hr);g};
+ let mut catalyst=grp("catalyst-9300","Catalyst 9300, IOS-XE 17","Cisco","ios-xe",&["show cdp neighbors","show ip interface brief"]);
+ catalyst["priority"]=json!(10);catalyst["model"]=json!("C9300*");
+ catalyst["min_version"]=json!("17.0");catalyst["max_version"]=json!("17.99");
+ catalyst["version_regex"]=json!(r"^17\.");catalyst["hardware_regex"]=json!("^C9300.*$");
  json!({"identify":identify,"groups":[
+  grp("all-junos","All Junos","Juniper","junos",&["show lldp neighbors","show interfaces terse"]),
+  catalyst,
   grp("all-ios-xe","All IOS-XE","Cisco","ios-xe",&["show ip interface brief","show lldp neighbors","show ip route"]),
-  grp2("catalyst-9300","Catalyst 9300 / IOS-XE 17","Cisco","ios-xe",r"^17\.","C9300",&["show cdp neighbors","show ip interface brief"]),
   grp("all-nx-os","All NX-OS","Cisco","nx-os",&["show lldp neighbors","show interface brief"]),
   grp("all-eos","All EOS","Arista","eos",&["show lldp neighbors","show interfaces status"]),
-  grp("all-junos","All Junos","Juniper","junos",&["show lldp neighbors","show interfaces terse"]),
   grp("linux-servers","Linux servers","Linux","linux",&["cat /sys/class/dmi/id/product_name","cat /sys/class/dmi/id/sys_vendor","ip -br addr","hostname"]),
  ],"parsers":[]})
 }
@@ -175,8 +179,23 @@ pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
  // Specificity tuple: hardware regex > version regex > os_tag > vendor.
  // A group that pins hardware/version always beats a generic group, so
  // Catalyst 9300 (C9300 + 17.x) wins over All IOS-XE regardless of order.
- let mut best:Option<(&Value,(i32,i32,i32,i32))>=None;
+ let ver_cmp=|a:&str,b:&str|{let n=|x:&str|x.split(|c:char|!c.is_ascii_digit())
+   .filter(|p|!p.is_empty()).filter_map(|p|p.parse::<u64>().ok()).collect::<Vec<_>>();
+  let (x,y)=(n(a),n(b));for i in 0..x.len().max(y.len()){
+   match x.get(i).unwrap_or(&0).cmp(y.get(i).unwrap_or(&0)){
+    std::cmp::Ordering::Equal=>continue,o=>return o}}std::cmp::Ordering::Equal};
+ let glob_match=|pat:&str,val:&str|{if pat.is_empty()||pat=="*"{return true}
+  let re=pat.split('*').map(regex::escape).collect::<Vec<_>>().join(".*");
+  regex::RegexBuilder::new(&format!("^{re}$")).case_insensitive(true).build()
+   .map(|r|r.is_match(val)).unwrap_or(false)};
+ let mut best:Option<(&Value,i64,(i32,i32,i32,i32))>=None;
  for g in groups{
+  if g["enabled"].as_bool()==Some(false){continue}
+  if !glob_match(g["model"].as_str().unwrap_or("*"),identity["hardware"].as_str().unwrap_or("")){continue}
+  let min=g["min_version"].as_str().unwrap_or("");let max=g["max_version"].as_str().unwrap_or("");
+  let ver=identity["version"].as_str().unwrap_or("");
+  if !min.is_empty()&&ver_cmp(ver,min)==std::cmp::Ordering::Less{continue}
+  if !max.is_empty()&&ver_cmp(ver,max)==std::cmp::Ordering::Greater{continue}
   let vendor=g["vendor"].as_str().unwrap_or("");let tag=g["os_tag"].as_str().unwrap_or("");
   let mut spec=(0,0,0,0);
   if !vendor.is_empty(){if vendor.eq_ignore_ascii_case(identity["vendor"].as_str().unwrap_or("")){spec.3=1}else{continue}}
@@ -185,8 +204,10 @@ pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
   if !vr.is_empty(){if capture(vr,identity["version"].as_str().unwrap_or("")).is_some(){spec.1=1}else{continue}}
   let hr=g["hardware_regex"].as_str().unwrap_or("");
   if !hr.is_empty(){if capture(hr,identity["hardware"].as_str().unwrap_or("")).is_some(){spec.0=1}else{continue}}
-  if best.map(|(_,s)|spec>s).unwrap_or(true){best=Some((g,spec))}}
- best.map(|(g,_)|g)}
+  let priority=g["priority"].as_i64().unwrap_or(100);
+  if best.map(|(_,p,s)|priority<p||(priority==p&&spec>s)).unwrap_or(true){
+   best=Some((g,priority,spec))}}
+ best.map(|(g,_,_)|g)}
 /// Repair already-seeded state: Catalyst 9300 shipped with empty regexes and
 /// could never win. Fill them only when still empty (user edits are kept).
 pub fn normalize_state(state:&mut Value){
@@ -219,7 +240,11 @@ pub fn normalize_state(state:&mut Value){
    if g["id"].as_str().unwrap_or("").is_empty(){g["id"]=json!(format!("grp-legacy-{}",i+1))}
    ensure_str(g,"name","Unnamed group");ensure_str(g,"vendor","");
    ensure_str(g,"os_tag","");ensure_str(g,"version_regex","");
-   ensure_str(g,"hardware_regex","");
+   ensure_str(g,"hardware_regex","");ensure_str(g,"model","*");
+   if g["model"].as_str().unwrap_or("").is_empty(){g["model"]=json!("*")}
+   ensure_str(g,"min_version","");ensure_str(g,"max_version","");
+   if !g["enabled"].is_boolean(){g["enabled"]=json!(true)}
+   if !g["priority"].is_number(){g["priority"]=json!(100)}
    if !g["commands"].is_array(){g["commands"]=json!([])}
    if let Some(cmds)=g["commands"].as_array_mut(){
     for m in cmds{if !m.is_object(){*m=json!({})}
@@ -262,7 +287,13 @@ pub fn normalize_state(state:&mut Value){
  if let Some(groups)=state["groups"].as_array_mut(){
   for g in groups{
    if g["id"].as_str()==Some("catalyst-9300"){
-    if g["hardware_regex"].as_str().unwrap_or("").is_empty(){g["hardware_regex"]=json!("C9300")}
+    if g["name"].as_str()==Some("Catalyst 9300 / IOS-XE 17"){
+     g["name"]=json!("Catalyst 9300, IOS-XE 17")}
+    if g["model"].as_str().unwrap_or("*")=="*"{g["model"]=json!("C9300*")}
+    if g["min_version"].as_str().unwrap_or("").is_empty(){g["min_version"]=json!("17.0")}
+    if g["max_version"].as_str().unwrap_or("").is_empty(){g["max_version"]=json!("17.99")}
+    if g["priority"].as_i64().unwrap_or(100)==100{g["priority"]=json!(10)}
+    if g["hardware_regex"].as_str().unwrap_or("").is_empty(){g["hardware_regex"]=json!("^C9300.*$")}
     if g["version_regex"].as_str().unwrap_or("").is_empty(){g["version_regex"]=json!(r"^17\.")}}}}}
 
 pub fn parser_name(vendor:&str,command:&str,version:u64,tag:&str,user:&str)->String{
@@ -497,7 +528,8 @@ mod tests{
   let mut old=default_state();
   old["groups"][1]["version_regex"]=json!("");old["groups"][1]["hardware_regex"]=json!("");
   normalize_state(&mut old);
-  assert_eq!(old["groups"][1]["hardware_regex"],"C9300");
+  assert_eq!(old["groups"][1]["hardware_regex"],"^C9300.*$");
+  assert_eq!(old["groups"][1]["model"],"C9300*");assert_eq!(old["groups"][1]["priority"],10);
   old["groups"][1]["hardware_regex"]=json!("C9300X");normalize_state(&mut old);
   assert_eq!(old["groups"][1]["hardware_regex"],"C9300X");}
  #[test]fn validate_command_exact_linux_allowlist(){

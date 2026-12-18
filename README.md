@@ -228,9 +228,10 @@ device-type classification on the real switch.
 
 ## SSH collector (Device Groups / Unidentified Devices / TextFSM Parsers)
 
-Left tabs: Devices, Discovery, Vault, Device Groups, Unidentified
-Devices, TextFSM Parsers, Identity, Logs. Discovery/Vault/Identity/Logs
-unchanged.
+Collector GUI matches the Molecule SSH Collector POC exactly (layout,
+colors, fields, tables, forms). Left tabs: Devices, Discovery,
+Unidentified Devices, Vault, Device Groups, TextFSM Parsers, Identity,
+Logs. Discovery/Vault/Identity/Logs functionality unchanged.
 
 After Discovery import, collection runs automatically: Discovery leases
 the device SSH credential from Vault and runs Identify rules in order
@@ -238,8 +239,9 @@ the device SSH credential from Vault and runs Identify rules in order
 hardware must all be filled by the rule regexes; otherwise the device
 stays stuck in Unidentified Devices with raw output shown — select text
 to create a regex, fix it, save, and the device re-runs into its group.
-Identified devices match a Device Group (vendor/OS tag/version/hardware
-regex) and run the group's commands; raw snapshots (SHA-256, size) and
+Identified devices match a Device Group (OS tag, model glob,
+minimum/maximum version, priority — lowest first; legacy version/hardware
+regex still honoured) and run the group's commands; raw snapshots (SHA-256, size) and
 TextFSM-parsed records are shown in Devices.
 
 Device Groups Edit contains the one-to-one Command ↔ Parser mapping;

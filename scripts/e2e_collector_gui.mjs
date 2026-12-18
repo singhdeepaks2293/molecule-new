@@ -18,7 +18,7 @@ class El {
     this.id = id; this.innerHTML = ''; this.textContent = ''; this.value = '';
     this.checked = false; this.disabled = false; this.dataset = {};
     this.style = {}; this.children = []; this.options = [];
-    this.classList = { add() {}, remove() {}, toggle() { return false; }, contains() { return false; } };
+    this.classList = { add() {}, remove() {}, toggle(c,force) { return !!force; }, contains() { return false; } };
   }
   setAttribute() {} getAttribute() { return null; } focus() {}
   querySelector() { return null; } querySelectorAll() { return []; }
@@ -27,7 +27,7 @@ class El {
 const els = new Map();
 const $ = id => { if (!els.has(id)) els.set(id, new El(id)); return els.get(id); };
 // parser form defaults (mirrors the HTML)
-$('parserVendor').value = 'Cisco';
+$('parserVendor').value = 'cisco';
 $('parserCommand').value = 'show lldp neighbors';
 $('parserTag').value = 'e2e';
 $('parserRaw').value = 'neighbor switch2';
@@ -55,6 +55,7 @@ let server = {
 };
 let groupPosts = 0;
 const api = async (path, body) => {
+  if (path === '/api/collector/parsers/test') return { records: [{ NEIGHBOR: 'switch2' }], errors: [] };
   if (path === '/api/collector/identify') { server.identify = body.identify; return { ok: true }; }
   if (path === '/api/collector/groups') {
     groupPosts++;
@@ -88,12 +89,18 @@ code += `
   // Add Identify rule actually adds + opens a rule
   const before = collector.identify.length;
   $('addIdentify').onclick();
-  assert.equal(collector.identify.length, before + 1, 'identify rule added');
-  assert.match($('identifyList').innerHTML, /New rule/, 'new identify rule visible');
+  assert.equal(collector.identify.length, before, 'identify draft opens before save');
+  assert.equal(editingIdentify, -1, 'new identify draft');
+  assert.match($('identifyEdit').innerHTML, /Add identify rule/, 'identify form opens');
+  assert.match($('identifyEdit').innerHTML, /Initial commands — one per line/, 'exact POC identify fields');
+  assert.match($('identifyEdit').innerHTML, /Save identify rule/, 'exact POC save label');
 
   // Group Edit dropdown contains that group's parser, not only Raw only
   editGroup(collector.groups.find(g => g.id === 'g1'));
-  assert.match($('groupEdit').innerHTML, /Raw only/);
+  assert.ok($('groupEdit').innerHTML.includes('— No parser (raw output only) —'));
+  assert.ok($('groupEdit').innerHTML.includes('Command ↔ Parser mapping (one-to-one)'));
+  assert.ok($('groupEdit').innerHTML.includes('Priority (lowest first)'));
+  assert.ok($('groupEdit').innerHTML.includes('Save group + mapping'));
   assert.match($('groupEdit').innerHTML, /cisco_show_lldp_neighbors_v1_e2e_admin/,
     'group parser in dropdown');
 
@@ -101,25 +108,25 @@ code += `
   $('newGroup').onclick();
   const clientId = editingGroup.id;
   assert.ok(clientId, 'new group gets client id before first save');
-  $('gName').value = 'E2E Group'; $('gVendor').value = 'Cisco'; $('gTag').value = 'ios-xe';
-  $('gVer').value = ''; $('gHw').value = ''; $('gSensitiveAck').checked = false;
-  const ev = () => ({ currentTarget: $('gSave') });
-  await $('gSave').onclick(ev());
+  $('gName').value = 'E2E Group'; $('gTag').value = 'ios-xe';
+  $('gModel').value = '*'; $('gMin').value = ''; $('gMax').value = ''; $('gPriority').value = '100';
+  $('gSensitiveAck').checked = false;
+  await $('gf').onsubmit({ preventDefault() {} });
   assert.equal(editingGroup.id, clientId, 'editing group keeps id after save');
   assert.match($('groupList').innerHTML, /E2E Group/, 'new group visible after save');
   $('gName').value = 'E2E Group Renamed';
-  await $('gSave').onclick(ev());
+  await $('gf').onsubmit({ preventDefault() {} });
   assert.equal(server.groups.filter(g => g.id === clientId).length, 1, 're-save updates, no duplicate');
   assert.equal(server.groups.find(g => g.id === clientId).name, 'E2E Group Renamed');
 
   // Parser save appears in Saved parsers list
   selectedGroups = new Set(['g1']);
-  await $('parserSave').onclick({ currentTarget: $('parserSave') });
+  await $('tff').onsubmit({ preventDefault() {} });
   assert.match($('parserList').innerHTML, /cisco_show_lldp_neighbors_v2_e2e_admin/,
     'new parser visible in saved list');
-  assert.match($('parserMsg').textContent, /saved/, 'parser save message');
+  assert.match($('parserMsg').textContent, /Added/, 'parser save message');
 
-  console.log('PASS collector GUI logic: identify add, groups/parsers render, dropdown, group update');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, group update');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

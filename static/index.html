@@ -184,6 +184,58 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
   .summary div{flex-basis:44%}
 }
 @media (prefers-reduced-motion:reduce){.bar i{transition:none}}
+
+/* Exact Molecule SSH Collector POC layout/colors/fields */
+:root{--mbg:#e3e5e7;--soft:#dcf0fb;--okbg:#e3f4ea;--warnbg:#fdeedd;--badbg:#fbe7e9}
+@media(prefers-color-scheme:dark){:root{--mbg:#31363b;--soft:#1c3a4c;--okbg:#163222;--warnbg:#3a2711;--badbg:#3d1a1e}}
+.app{display:flex;min-height:100vh}
+nav{overflow-y:auto;width:190px;flex:0 0 190px;background:var(--mbg);border-right:1px solid var(--border);display:flex;flex-direction:column;padding:12px 8px;position:sticky;top:0;height:100vh}
+nav .brand{font-weight:700;font-size:15px;padding:2px 10px 6px}
+nav .sec{font-size:11px;letter-spacing:.08em;color:var(--muted);font-weight:700;margin:16px 10px 4px;width:100%;text-align:left;border:0;background:none;padding:0;min-height:0;text-transform:uppercase}
+nav .sec::after{content:" ▾"}nav .sec[aria-expanded="false"]::after{content:" ▸"}
+nav .kids{margin-left:0;display:flex;flex-direction:column;gap:2px}
+nav a{border:0;background:none;padding:8px 10px;border-radius:4px;cursor:pointer;text-align:left;width:100%;min-height:36px}
+nav a:hover{background:var(--soft)}nav a.active{background:var(--soft);font-weight:600}
+nav .userchip{margin-top:auto;border-top:1px solid var(--border);padding:12px 10px 2px;color:var(--text)}
+nav .userchip b{font-weight:700}nav .userchip .linkbtn{color:var(--accent);font-weight:600;margin-top:4px;padding:0;min-height:0}
+main{flex:1;min-width:0;max-width:1120px;padding:18px 20px;margin:0}
+h1,h1.page{font-size:19px;margin:0 0 10px;font-weight:700}
+.frame{background:var(--surface);border:1px solid var(--border);border-radius:6px;box-shadow:none;padding:14px;margin-bottom:12px}
+.frame h2{font-size:16px;margin:0 0 10px}h3{font-size:14px;margin:14px 0 6px}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{overflow-wrap:anywhere}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+thead th{background:transparent;font-size:12.5px;color:var(--muted);white-space:normal}
+.mono,code,pre{font-family:var(--mono);font-size:12.5px}
+pre{background:var(--mbg);border-radius:5px;padding:10px;overflow-x:auto;margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.btn{border:1px solid var(--border);background:var(--surface);border-radius:4px;padding:6px 12px;cursor:pointer;min-height:36px;font-weight:400}
+.btn.p,.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--surface);font-weight:600}
+.pill{display:inline-block;border-radius:10px;padding:1px 9px;font-size:12px;font-weight:600;background:var(--mbg);white-space:nowrap}
+.pill::before{display:none}.pill.ok{background:var(--okbg);color:var(--ok)}.pill.warn,.pill.wait{background:var(--warnbg);color:var(--warn)}.pill.bad{background:var(--badbg);color:var(--bad)}.pill.no{background:var(--mbg);color:var(--muted)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:0}
+label{display:block;font-size:12.5px;color:var(--muted);font-weight:400;margin-bottom:0}
+input[type=text],input[type=search],input[type=number],input[type=password],textarea,select{width:100%;background:var(--surface);border:1px solid var(--border);border-radius:4px;padding:6px 8px;min-height:0}
+textarea{font-family:var(--mono);font-size:12.5px}
+#viewGroups .note,#viewUnidentified .note,#viewParsers .note,#viewDevices .note{background:var(--warnbg);color:var(--warn);border-radius:5px;padding:7px 11px;margin-bottom:12px;margin-top:0}
+#viewGroups .note b,#viewUnidentified .note b{color:inherit}
+.err{color:var(--bad);margin:6px 0;display:block}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}
+.rawhead{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px}.rawhead b{font-family:var(--mono);font-size:12.5px}
+pre.rawout{user-select:text;cursor:text;border:1px solid var(--border);margin-top:4px}pre.rawout::selection{background:var(--soft)}
+.selbox{border:1px dashed var(--border);border-radius:6px;padding:10px 12px;margin-top:12px;background:var(--bg)}.selbox .row{margin-top:8px}
+.gpick{border:1px solid var(--border);border-radius:6px;padding:10px;background:var(--bg)}
+.gbar{display:flex;gap:8px;flex-wrap:wrap}.gbar input{flex:1 1 220px;min-height:40px}
+.glist{margin-top:8px;max-height:264px;overflow-y:auto;border:1px solid var(--border);border-radius:4px;background:var(--surface)}
+.gitem{display:flex;align-items:center;gap:8px;padding:8px 10px;min-height:40px;cursor:pointer;font-size:13px;color:var(--text);margin:0;border-bottom:1px solid var(--border)}
+.gitem:last-child{border-bottom:0}.gitem span:first-of-type{flex:1;overflow-wrap:anywhere}.gitem input{width:17px;height:17px;margin:0;flex:0 0 auto}.gitem:has(input:checked){background:var(--soft);font-weight:600}
+.selchips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;max-height:96px;overflow-y:auto}
+.selchip{display:inline-flex;align-items:center;gap:4px;background:var(--soft);border:1px solid var(--accent);border-radius:999px;padding:2px 4px 2px 10px;font-size:12.5px;font-weight:600}
+.selchip button{border:0;background:none;cursor:pointer;font-size:15px;line-height:1;padding:2px 6px;color:inherit}
+.maprow{display:grid;grid-template-columns:1fr auto 1.25fr auto;gap:8px;align-items:end;margin-top:10px}
+.maprow select,.maprow input{min-height:40px}.maparrow{padding-bottom:10px;font-weight:700;color:var(--muted)}.mapstat{margin-top:4px}.editbtn{white-space:nowrap}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:760px){.two{grid-template-columns:1fr}}
+@media(max-width:640px){.maprow{grid-template-columns:1fr}.maparrow{display:none}
+.app{display:flex}nav{width:118px;flex-basis:118px;padding:10px 5px}main{padding:14px 10px}nav .brand{font-size:14px;padding:2px 6px 4px}nav .sec{margin:12px 6px 3px}nav a{padding:8px 6px}nav .userchip{padding:10px 6px 2px}.hideS{display:none}td.mono{overflow-wrap:anywhere}.btn{white-space:normal;overflow-wrap:anywhere;max-width:100%;padding:6px 8px}.pill{white-space:normal}}
 </style>
 </head>
 <body>
@@ -216,33 +268,34 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
 <div class="app hidden" id="appRoot">
   <nav aria-label="Molecule">
     <div class="brand">Molecule</div>
-    <button type="button" class="group" id="grpNetwork" aria-expanded="true">Network</button>
+    <button type="button" class="sec" id="grpNetwork" aria-expanded="true">Network</button>
     <div class="kids" id="kidsNetwork">
       <a href="#" id="navDevices">Devices</a>
       <a href="#" id="navDiscovery" class="active" aria-current="page">Discovery</a>
+      <a href="#" id="navUnidentified">Unidentified Devices <span id="unCount"></span></a>
       <a href="#" id="navVault">Vault</a>
       <a href="#" id="navGroups">Device Groups</a>
-      <a href="#" id="navUnidentified">Unidentified Devices <span id="unCount"></span></a>
-      <a href="#" id="navParsers">TextFSM Parsers</a>
+      <a href="#" id="navParsers">TextFSM Parsers <span id="parserCount"></span></a>
     </div>
-    <button type="button" class="group" id="grpIdentity" aria-expanded="true">Identity</button>
+    <button type="button" class="sec" id="grpIdentity" aria-expanded="true">Identity</button>
     <div class="kids" id="kidsIdentity">
       <a href="#" id="navUsers">Users</a>
       <a href="#" id="navRoles">Roles</a>
       <a href="#" id="navSessions">Sessions</a>
       <a href="#" id="navMfa">MFA</a>
     </div>
-    <a href="#" id="navLogs" style="margin-top:10px">Logs</a>
-    <div class="userchip"><b id="meName">…</b><br><span id="meRole"></span><br>
+    <a href="#" id="navLogs">Logs</a>
+    <div class="userchip"><b id="meName">…</b><br><span class="muted" id="meRole"></span><br>
       <button type="button" class="linkbtn" id="logoutBtn">Log out</button></div>
   </nav>
 
   <main>
    <section id="viewDevices" class="hidden">
-    <h1>Devices</h1>
-    <p class="sub">Imported devices. Import from Discovery to add more.</p>
-    <div class="tablewrap"><div class="empty" id="devEmpty"><b>No devices yet</b>Run Discovery and import selected devices.</div>
-    <table id="devTbl" class="hidden"><thead><tr><th>Device</th><th>Vendor / OS / Version / Hardware</th><th>Group</th><th>Collection</th><th>Type</th><th>ICMP</th><th>SSH</th><th>SNMP</th><th>Credential</th><th>Found in</th><th>Via</th><th></th></tr></thead><tbody id="devBody"></tbody></table></div>
+    <h1 class="page">Devices</h1>
+    <div class="frame"><h2>Devices</h2>
+    <div class="empty" id="devEmpty"><p class="muted">Nothing imported yet. Go to Discovery.</p></div>
+    <div class="scroll"><table id="devTbl" class="hidden"><thead><tr><th>Device</th><th>Vendor / OS / version</th><th class="hideS">Hardware</th><th class="hideS">Groups</th><th>Status</th><th></th></tr></thead><tbody id="devBody"></tbody></table></div></div>
+    <div id="devDetail"></div>
    </section>
    <section id="viewDiscovery">
     <h1>Discovery</h1>
@@ -451,47 +504,75 @@ nav .kids{margin-left:8px} nav .userchip{padding:10px;color:var(--muted);font-si
 
 
    <section id="viewGroups" class="hidden">
-    <h1>Device Groups</h1><p class="sub">1 · Identify (before groups), then groups. Edit a group to map each command one-to-one to a saved parser; dropdown shows only parsers saved to that group.</p>
-    <section class="frame"><h2>1 · Identify (before groups)</h2>
-     <p class="note">Rules run in order on unknown IP. Multiple commands per rule; combined raw output must fill vendor, OS, version and hardware by regex, else device stays in Unidentified Devices.</p>
-     <div id="identifyList"></div>
-     <div class="row"><button class="btn" id="addIdentify">Add Identify rule</button>
-     <button class="btn primary" id="saveIdentify">Save Identify rules</button><span class="status" id="identifyMsg"></span></div>
-    </section>
-    <section class="frame"><h2>2 · Device Groups</h2>
-     <div class="row"><button class="btn primary" id="newGroup">New group</button><span class="status" id="groupMsg"></span></div>
-     <div id="groupList"></div><div id="groupEdit"></div>
-    </section>
+    <h1 class="page">Device Groups</h1>
+    <div class="filters" role="group" aria-label="Device Groups sections">
+      <button type="button" class="chip" id="gtabIdentify" aria-pressed="false">1 · Identify (before groups)</button>
+      <button type="button" class="chip" id="gtabGroups" aria-pressed="true">2 · Device Groups — Edit shows mapping</button>
+    </div>
+    <div id="identifyPane" class="hidden">
+      <div class="frame"><h2>Identify — initial commands, before Device Groups</h2>
+      <p class="muted">A newly imported device is only an IP — vendor unknown. These rules are tried <b>one by one, in order</b>. <b>One rule can have 1, 2 or more commands</b> — if one command does not give all the info, add another command in the same rule. All commands in the rule run, their outputs are <b>combined</b>, <b>match words</b> pick the rule, then <b>regex extracts vendor, OS, version and hardware</b> from the combined output (capture group 1 of each regex).</p>
+      <p class="note"><b>Gate:</b> if vendor, OS, version or hardware is <b>not filled</b>, the device gets <b>stuck</b> — it does <b>not</b> move into any Device Group, no group commands run, and no later rule is tried. The user must fix the regex in the <b>Unidentified Devices</b> tab (or Edit rule here — live test against sample output), save, and the stuck device re-runs automatically and moves into its group.</p>
+      <p class="muted">Example: <code>show version</code> gives vendor + OS + version but no model → add <code>show inventory</code> as command 2 in the same rule, hardware regex reads <code>PID:</code> from it. Linux needs 3: <code>uname -a</code> + <code>cat /etc/os-release</code> + <code>dmidecode -s system-product-name</code> for hardware.</p>
+      <div class="path"><span class="node">IP only</span><span>→</span><span class="node">try Identify commands</span><span>→</span><span class="node">regex: vendor · OS · version · hardware</span><span>→</span><span class="pill ok">all 4 filled → Device Group</span><span class="pill bad">any missing → STUCK, fix regex</span></div>
+      <p class="muted">The same command can appear many times — <code>show version</code> answers on Cisco, Juniper, Arista, Nokia SR OS and Extreme EXOS, so the match words decide which OS tag it is. To support a new vendor, add its version command here, give it an OS tag, then make a Device Group with that tag.</p>
+      <div class="scroll"><table><thead><tr><th>#</th><th>On</th><th>Initial commands — run in order, outputs combined</th><th>Match words in output</th><th>OS tag</th><th class="hideS">Regex extract — all 4 required</th><th></th></tr></thead><tbody id="identifyList"></tbody></table></div>
+      <p><button class="btn p" id="addIdentify">Add identify rule</button> <span class="status" id="identifyMsg"></span></p></div>
+      <div id="identifyEdit"></div>
+    </div>
+    <div id="groupsPane">
+      <div id="groupMsgBox"></div>
+      <div class="frame"><h2>Device groups</h2><p class="muted">A device joins a group only after Identify regex has filled vendor, OS, version and hardware — if any one is missing it stays stuck and never reaches these groups. <b>Click Edit on a group:</b> the group rule <b>and</b> its Command ↔ Parser mapping open together in one form below the list — commands are typed once there, and the list stays compact with no separate mapping panel taking space.</p>
+      <div class="scroll"><table><thead><tr><th style="width:38px">On</th><th>Group</th><th class="hideS">Rule</th><th class="hideS">Commands → parser (one-to-one)</th><th class="hideS">Matches now</th><th style="width:76px"></th></tr></thead><tbody id="groupList"></tbody></table></div>
+      <p><button class="btn p" id="newGroup">New group</button> <span class="status" id="groupMsg"></span></p></div>
+      <div id="groupEdit"></div>
+    </div>
    </section>
    <section id="viewUnidentified" class="hidden">
-    <h1>Unidentified Devices</h1><p class="sub">Stuck devices: raw Identify output shown. Select text to create regex, fix missing fields, save — device re-runs and moves into its Device Group.</p>
+    <h1 class="page">Unidentified Devices</h1>
+    <p class="sub">Devices stuck here did <b>not</b> move into any Device Group because regex did not fill vendor, OS, version or hardware. Each stuck device shows the <b>raw output of every Identify command separately</b> — select text from the raw output to create the regex, or type the regex yourself. Save, and the device re-runs by itself and moves into its group.</p>
     <div id="unList"></div>
    </section>
    <section id="viewParsers" class="hidden">
-    <h1>TextFSM Parsers</h1><p class="sub">Create parser, test against raw output, save to Device Groups.</p>
-    <section class="frame"><h2>Create parser</h2><div class="grid">
-     <div><label>Vendor</label><select id="parserVendor"><option>Cisco</option><option>Juniper</option><option>Arista</option><option>Huawei</option><option>Fortinet</option><option>Palo Alto</option><option>Nokia</option><option>Extreme</option><option>Linux</option></select></div>
-     <div><label>Command</label><input id="parserCommand" class="mono" value="show ip interface brief"></div>
-     <div><label>Custom tag</label><input id="parserTag" value="dc-core"></div>
-     <div><label>Login username</label><input id="parserUser" readonly></div>
-     <div><label>Version</label><input id="parserVersion" readonly value="system maintained"></div>
+    <h1 class="page">TextFSM Parsers</h1>
+    <p class="sub">Create a TextFSM parser for one command, test it live on sample raw output, and assign it to <b>Device Group(s)</b> while saving. The Save button at the end shows the exact name it saves as.</p>
+    <form class="frame" id="tff"><h2>Create TextFSM parser</h2>
+    <div class="grid">
+     <div><label>Vendor (dropdown)<select id="parserVendor"><option value="cisco">Cisco — cisco</option><option value="juniper">Juniper — juniper</option><option value="arista">Arista — arista</option><option value="nokia">Nokia — nokia</option><option value="extreme">Extreme — extreme</option><option value="huawei">Huawei — huawei</option><option value="fortinet">Fortinet — fortinet</option><option value="paloalto">Palo Alto Networks — paloalto</option><option value="linux">Linux — linux</option></select></label></div>
+     <div><label>Command — for which command is this parser?<input type="text" id="parserCommand" class="mono" spellcheck="false" placeholder="show ip interface brief" value="show ip interface brief"></label></div>
+     <div><label>Custom tag (free text)<input type="text" id="parserTag" class="mono" spellcheck="false" placeholder="dc-core / prod / lab" value="dc-core"></label></div>
+     <div><label>Login username (system filled)<input type="text" id="parserUser" class="mono" readonly aria-readonly="true"></label></div>
+     <div><label>Version (maintained by system)<input type="text" id="parserVersion" class="mono" readonly aria-readonly="true"></label></div>
     </div>
-    <label>Raw output</label><textarea id="parserRaw" class="mono" rows="6">GigabitEthernet1/0/1 10.0.0.1 YES manual up up
-GigabitEthernet1/0/2 unassigned YES unset administratively down down</textarea>
-    <label>TextFSM template</label><textarea id="parserTemplate" class="mono" rows="7">Value INTERFACE (\S+)
-Value IP (\S+)
-Value STATUS (.+)
+    <h3>Device Group — select while saving</h3>
+    <p class="muted">The saved parser is assigned to the group(s) you tick here. <b>More than 100 groups is fine</b> — search by group name or OS, only the first 30 matches are shown at a time, and groups you already selected stay selected even when the search hides them.</p>
+    <div class="gpick">
+      <div class="gbar"><input type="search" id="groupSearch" placeholder="Search groups… e.g. Catalyst, iosxe, Branch site 042" aria-label="Search Device Groups" autocomplete="off">
+      <button type="button" class="btn" id="groupSelectVisible">Select visible</button>
+      <button type="button" class="btn" id="groupClearSelected">Clear selected</button></div>
+      <div id="groupChips"></div>
+      <div id="groupPicker" class="glist" role="group" aria-label="Device Groups"></div>
+      <div class="muted" id="groupCount" role="status" style="margin-top:6px"></div>
+    </div>
+    <div class="two">
+     <div><label>Sample raw output — paste real device output<textarea id="parserRaw" rows="10" spellcheck="false" placeholder="Paste command output here">Interface              IP-Address      OK? Method Status                Protocol
+GigabitEthernet0/0     10.20.4.1       YES manual up                    up
+GigabitEthernet0/1     unassigned      YES unset  administratively down down
+Vlan10                 10.20.4.2       YES manual up                    up</textarea></label></div>
+     <div><label>TextFSM template<textarea id="parserTemplate" rows="10" spellcheck="false" placeholder="Value INTERFACE (\S+)">Value INTERFACE (\S+)
+Value IP_ADDRESS (\S+)
+Value STATUS (administratively down|up|down)
+Value PROTOCOL (up|down)
 
 Start
-  ^${INTERFACE}\s+${IP}\s+YES\s+\S+\s+${STATUS}$$ -> Record</textarea>
-    <div class="row"><button class="btn" id="parserTest">Test parse</button><span class="status" id="parserMsg"></span></div>
-    <pre class="log show" id="parserRecords">Not tested yet.</pre>
-    <h2>Save to Device Groups</h2>
-    <div class="grid"><div><label>Search groups</label><input id="groupSearch" placeholder="Search 100+ groups…"></div></div>
-    <div id="groupPicker"></div><div id="groupChips" class="row"></div>
-    <div class="row"><button class="btn primary" id="parserSave">Save parser</button></div>
-    </section>
-    <section class="frame"><h2>Saved parsers</h2><div id="parserList"></div></section>
+  ^Interface\s+IP-Address -> Next
+  ^${INTERFACE}\s+${IP_ADDRESS}\s+YES\s+\w+\s+${STATUS}\s+${PROTOCOL} -> Record</textarea></label></div>
+    </div>
+    <div id="parserPreview" aria-live="polite"></div>
+    <div class="err" id="parserMsg" role="alert"></div>
+    <p><button type="submit" class="btn p" id="parserSave">Save parser as</button></p>
+    </form>
+    <div class="frame"><h2 id="savedParsersTitle">Saved TextFSM parsers (0)</h2><div id="parserList"></div><div id="parserDetail"></div></div>
    </section>
    <section id="viewUsers" class="hidden">
     <h1>Users</h1><p class="sub">Identity accounts and roles. Admin only.</p>
@@ -609,11 +690,37 @@ function show(v){for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden'
  else{loadEvents();loadProfiles()}}
 for(const[n,id]of VIEWS)$('nav'+id).onclick=e=>{e.preventDefault();show(n)};
 for(const g of['Network','Identity'])$('grp'+g).onclick=()=>{const k=$('kids'+g),open=k.classList.toggle('hidden')===false;$('grp'+g).setAttribute('aria-expanded',open)};
-async function loadDevices(){try{const r=await fetch('/api/devices');const d=await r.json();const devs=d.devices||[];$('devEmpty').classList.toggle('hidden',devs.length>0);$('devTbl').classList.toggle('hidden',!devs.length);
-$('unCount').textContent=devs.filter(x=>x.collection_status==='stuck').length?'('+devs.filter(x=>x.collection_status==='stuck').length+')':'';
-$('devBody').innerHTML=devs.map(x=>{const id=x.identity||{};const snaps=(x.snapshots||[]).map(sn=>`<details><summary class="mono">${esc(sn.command)} → ${esc(sn.parser_name||'raw only')} · ${sn.size_bytes} bytes · ${esc((sn.sha256||'').slice(0,12))}</summary><pre class="log show">${esc(sn.raw||(sn.raw_hidden?'raw hidden for your role':sn.error||''))}</pre><pre class="log show">${esc(JSON.stringify(sn.parsed||[],null,2))}</pre></details>`).join('');
-return `<tr class="dev"><td><span class="host mono">${x.ip}</span><span class="host"><small>${esc(x.hostname||'')}</small></span></td><td>${esc(id.vendor||x.vendor||'—')} / ${esc(id.os||x.os||'—')} / ${esc(id.version||x.os_version||'—')}<br><small>${esc(id.hardware||x.hardware||'')}</small></td><td>${esc(x.group_name||'—')}</td><td>${esc(x.collection_status||'not collected')}<br><button class="btn" data-collect="${x.ip}">Collect</button>${snaps}</td><td data-l="Type">${esc(x.device_type||'Unknown')}</td><td data-l="ICMP">${pill(x.icmp,true)}</td><td data-l="SSH">${pill(x.ssh,true)}</td><td data-l="SNMP">${pill(x.snmp,true)}</td><td data-l="Credential">${esc(x.credential_profile_name||x.credential_profile_id||'—')}</td><td data-l="Found in" class="mono">${esc(x.found_in||'')}</td><td data-l="Via">${esc(x.via||'')}</td><td><button class="btn" data-del="${x.ip}">Remove</button></td></tr>`}).join('')}catch(e){}}
-$('devBody').onclick=async e=>{const c=e.target.closest('[data-collect]');if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});setTimeout(loadDevices,1000);return}const b=e.target.closest('[data-del]');if(b){await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});loadDevices()}};
+function statusPill(st){const map={done:['ok','done'],running:['warn','running'],queued:['warn','queued'],stuck:['bad','stuck — fix regex'],error:['bad','error'],partial:['warn','partial'],skipped:['warn','skipped'],'no group':['warn','no group']};
+ const[cls,label]=map[st]||['',st||'not collected'];return `<span class="pill ${cls}">${esc(label)}</span>`}
+async function loadDevices(){try{const r=await fetch('/api/devices');const d=await r.json();importedDevices=d.devices||[];
+ $('devEmpty').classList.toggle('hidden',importedDevices.length>0);$('devTbl').classList.toggle('hidden',!importedDevices.length);
+ $('unCount').textContent=importedDevices.filter(x=>x.collection_status==='stuck').length?'('+importedDevices.filter(x=>x.collection_status==='stuck').length+')':'';
+ $('devBody').innerHTML=importedDevices.map(x=>{const id=x.identity||{};const stuck=x.collection_status==='stuck';
+  return `<tr><td class="mono">${esc(x.ip)}<br>${esc(x.hostname||'')}</td>
+  <td>${id.vendor?esc(id.vendor)+' · '+esc(id.os||'')+' '+esc(id.version||'')+'<br><span class="muted mono">os tag: '+esc(id.os_tag||'')+'</span>':stuck?'<span class="pill bad">missing: '+esc((x.identify_missing||[]).join(', '))+'</span>':'—'}</td>
+  <td class="hideS">${id.hardware?esc(id.hardware):stuck?'<span class="pill bad">hardware ✕</span>':'—'}</td>
+  <td class="hideS">${esc(x.group_name||'—')}</td><td>${statusPill(x.collection_status)}</td>
+  <td><button class="btn" data-devview="${esc(x.ip)}">View</button> <button class="btn" data-collect="${esc(x.ip)}">Re-run</button></td></tr>`}).join('');
+ renderDeviceDetail();if(collector.groups.length)renderGroups()}catch(e){}}
+function renderDeviceDetail(){const x=importedDevices.find(d=>d.ip===openDevice);if(!x){$('devDetail').innerHTML='';return}
+ const id=x.identity||{},stuck=x.collection_status==='stuck';
+ const outs=(x.snapshots||[]).map((sn,i)=>`<details ${i?'':'open'}><summary><code>${esc(sn.command)}</code> ${sn.error?'<span class="pill bad">blocked</span>':sn.parser_name?'<span class="pill ok">parser: '+esc(sn.parser_name)+'</span>':'<span class="pill warn">raw only — no parser mapped</span>'}</summary><pre>${esc(sn.raw||(sn.raw_hidden?'raw hidden for your role':sn.error||''))}</pre>${sn.parsed?.length?`<pre>${esc(JSON.stringify(sn.parsed,null,2))}</pre>`:''}</details>`).join('');
+ $('devDetail').innerHTML=`<div class="frame"><h2>${esc(x.hostname||x.ip)}</h2>
+ ${stuck?`<p class="note"><b>Stuck — not in any Device Group.</b> Missing: <b>${esc((x.identify_missing||[]).join(', '))}</b>. No group commands run until vendor, OS, version and hardware are all filled. Fix the regex in <b>Unidentified Devices</b> and save — this device re-runs and moves into its group by itself.</p>
+ <h3>Raw output — one block per command</h3>${(x.identify_outputs||[]).map((o,i)=>`<div class="rawhead"><b>Command ${i+1}: ${esc(o.command)}</b></div><pre class="rawout">${esc(o.raw||o.error||'')}</pre>`).join('')}
+ <p><button class="btn p" id="devFixRx">Fix regex in Unidentified Devices</button></p>`:''}
+ <h3>Steps</h3><ol><li>Imported ${esc(x.ip)}${x.found_in?' from '+esc(x.found_in):''}${x.via?' via '+esc(x.via):''}</li>
+ <li>${id.vendor?'Identified '+esc(id.vendor)+' · '+esc(id.os||'')+' '+esc(id.version||'')+' · '+esc(id.hardware||''):stuck?'Identify stuck — missing '+esc((x.identify_missing||[]).join(', ')):'Not identified yet'}</li>
+ <li>${x.group_name?'Device Group: '+esc(x.group_name):'No Device Group'}</li><li>Collection: ${esc(x.collection_status||'not collected')}</li></ol>
+ <h3>Outputs</h3>${outs||'<p class="muted">No output.</p>'}
+ <div class="row"><button class="btn" data-collect="${esc(x.ip)}">Re-run</button><button class="btn" data-del="${esc(x.ip)}">Remove</button></div></div>`;
+ const fix=$('devFixRx');if(fix)fix.onclick=()=>show('unidentified')}
+$('devBody').onclick=async e=>{const v=e.target.closest('[data-devview]'),c=e.target.closest('[data-collect]');
+ if(v){openDevice=openDevice===v.dataset.devview?null:v.dataset.devview;renderDeviceDetail();return}
+ if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});setTimeout(loadDevices,1000)}};
+$('devDetail').onclick=async e=>{const c=e.target.closest('[data-collect]'),b=e.target.closest('[data-del]');
+ if(c){await api('/api/devices/'+c.dataset.collect+'/collect',{});setTimeout(loadDevices,1000);return}
+ if(b){await fetch('/api/devices/'+b.dataset.del,{method:'DELETE'});openDevice=null;loadDevices()}};
 async function loadEvents(){try{const r=await fetch('/api/events?limit=20');const d=await r.json();
  $('events').textContent=(d.events||[]).slice().reverse().map(e=>`#${e.seq} ${e.ts} ${e.type}`+(e.data&&e.data.ip?' '+e.data.ip:'')+(e.data&&e.data.found!=null?' found='+e.data.found:'')+(e.data&&e.data.error?' — '+e.data.error:'')).join('\n')||'No events yet.'}catch(e){}}
 
@@ -737,120 +844,292 @@ $('logFilters').onclick=e=>{const b=e.target.closest('[data-cat]');if(!b)return;
 $('logsRefresh').onclick=loadLogs;
 $('logsDownload').onclick=async()=>{try{await api('/api/logs/exported',{count:lastLogs.length,category:logCat||'all'})}catch(e){}const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(lastLogs,null,2)],{type:'application/json'}));a.download='molecule-logs.json';a.click()};
 // ---- Collector UI ----
+// Exact Molecule SSH Collector POC fields/colors/layout, wired to real APIs.
 let collector={identify:[],groups:[],parsers:[],unidentified:[],username:''},selectedGroups=new Set(),editingGroup=null,collectorLoadSeq=0;
+let groupTab='groups',editingIdentify=null,identifyDraft=null,groupMsgText='',parserViewId=null,parserPreview={records:[],errors:[]},parserTestSeq=0,importedDevices=[],openDevice=null;
 const asArr=x=>Array.isArray(x)?x:[],asObj=x=>x&&typeof x==='object'&&!Array.isArray(x)?x:{},asStr=x=>x==null?'':String(x);
+const OS_TAGS=[['junos','Junos'],['ios-xe','IOS-XE'],['nx-os','NX-OS'],['eos','Arista EOS'],['vrp','Huawei VRP'],['fortios','FortiOS'],['pan-os','PAN-OS'],['sr-os','Nokia SR OS'],['sr-linux','Nokia SR Linux'],['exos','Extreme EXOS'],['voss','Extreme VOSS'],['linux','Linux']];
+const osName=t=>(OS_TAGS.find(x=>x[0]===t)||[])[1]||t||'';
+const vendorForTag=t=>({'ios-xe':'Cisco','nx-os':'Cisco',junos:'Juniper',eos:'Arista',vrp:'Huawei',fortios:'Fortinet','pan-os':'Palo Alto','sr-os':'Nokia','sr-linux':'Nokia',exos:'Extreme',voss:'Extreme',linux:'Linux'}[t]||'');
+const RXF=[['vendor','Vendor'],['os','OS'],['version','Version'],['hardware','Hardware']];
 function normalizeCollector(d){d=asObj(d);const out={identify:[],groups:[],parsers:[],unidentified:[],username:asStr(d.username),raw_visible:!!d.raw_visible};
  out.identify=asArr(d.identify).map((r,i)=>{r=asObj(r);const rx=asObj(r.regex);return{id:asStr(r.id)||'rule-'+(i+1),name:asStr(r.name)||'Unnamed rule',commands:asArr(r.commands).map(asStr).filter(Boolean),match_words:asArr(r.match_words).map(asStr).filter(Boolean),os_tag:asStr(r.os_tag),enabled:r.enabled!==false,regex:{vendor:asStr(rx.vendor),os:asStr(rx.os),version:asStr(rx.version),hardware:asStr(rx.hardware)}}});
- out.groups=asArr(d.groups).map((g,i)=>{g=asObj(g);return{id:asStr(g.id)||'grp-legacy-'+(i+1),name:asStr(g.name)||'Unnamed group',vendor:asStr(g.vendor),os_tag:asStr(g.os_tag),version_regex:asStr(g.version_regex),hardware_regex:asStr(g.hardware_regex),sensitive_commands_acknowledged:!!g.sensitive_commands_acknowledged,commands:asArr(g.commands).map(m=>{m=asObj(m);return{command:asStr(m.command),parser_id:asStr(m.parser_id)}}).filter(m=>m.command)}});
+ out.groups=asArr(d.groups).map((g,i)=>{g=asObj(g);return{id:asStr(g.id)||'grp-legacy-'+(i+1),name:asStr(g.name)||'Unnamed group',vendor:asStr(g.vendor),os_tag:asStr(g.os_tag),enabled:g.enabled!==false,priority:Number.isFinite(+g.priority)?+g.priority:100,model:asStr(g.model)||'*',min_version:asStr(g.min_version),max_version:asStr(g.max_version),version_regex:asStr(g.version_regex),hardware_regex:asStr(g.hardware_regex),sensitive_commands_acknowledged:!!g.sensitive_commands_acknowledged,commands:asArr(g.commands).map(m=>{m=asObj(m);return{command:asStr(m.command),parser_id:asStr(m.parser_id)}}).filter(m=>m.command)}});
  out.parsers=asArr(d.parsers).map((x,i)=>{x=asObj(x);return{...x,id:asStr(x.id)||'parser-legacy-'+(i+1),name:asStr(x.name)||'Unnamed parser',vendor:asStr(x.vendor),command:asStr(x.command),custom_tag:asStr(x.custom_tag),username:asStr(x.username),version:+x.version||1,template:asStr(x.template),raw:asStr(x.raw),group_ids:asArr(x.group_ids).map(asStr).filter(Boolean),records:asArr(x.records)}});
  out.unidentified=asArr(d.unidentified).map(asObj);return out}
-function renderCollector(){renderIdentify();renderGroups();renderUnidentified();renderParsers();renderGroupPicker();updateParserSave()}
+function renderCollector(){$('identifyPane').classList.toggle('hidden',groupTab!=='identify');$('groupsPane').classList.toggle('hidden',groupTab!=='groups');
+ $('gtabIdentify').setAttribute('aria-pressed',groupTab==='identify');$('gtabGroups').setAttribute('aria-pressed',groupTab==='groups');
+ renderIdentify();renderGroups();renderUnidentified();renderParsers();renderGroupPicker();updateParserSave()}
 async function loadCollector(){const seq=++collectorLoadSeq;try{const r=await fetch('/api/collector/state');const d=await r.json().catch(()=>({}));
  if(!r.ok)throw new Error(d.error||('collector state HTTP '+r.status));
- if(seq!==collectorLoadSeq)return collector; // stale response must not overwrite newer saves
+ if(seq!==collectorLoadSeq)return collector;
  collector=normalizeCollector(d);selectedGroups=new Set([...selectedGroups].filter(id=>collector.groups.some(g=>g.id===id)));
- $('parserUser').value=collector.username||me?.username||'';renderCollector();return collector}
+ $('parserUser').value=collector.username||me?.username||'';renderCollector();testParserPreview();return collector}
  catch(e){if(seq===collectorLoadSeq){const msg='Collector load failed: '+e.message;$('groupMsg').textContent=msg;$('identifyMsg').textContent=msg;$('parserMsg').textContent=msg}return collector}}
-function renderIdentify(openLast=false){$('identifyList').innerHTML=collector.identify.map((r,i)=>`<details ${i===0||(openLast&&i===collector.identify.length-1)?'open':''}><summary><b>${esc(r.name)}</b> · ${esc(r.os_tag)} · ${(r.commands||[]).map(esc).join(' + ')}</summary>
- <div class="grid"><div><label>Name</label><input data-idf="${i}:name" value="${esc(r.name)}"></div>
- <div><label>OS tag</label><input data-idf="${i}:os_tag" value="${esc(r.os_tag)}"></div>
- <div><label>Match words (comma)</label><input data-idf="${i}:match_words" value="${esc((r.match_words||[]).join(', '))}"></div>
- <div><label>Enabled</label><select data-idf="${i}:enabled"><option value="true" ${r.enabled?'selected':''}>yes</option><option value="false" ${!r.enabled?'selected':''}>no</option></select></div></div>
- <label>Commands (one per line)</label><textarea class="mono" rows="2" data-idf="${i}:commands">${esc((r.commands||[]).join('\n'))}</textarea>
- <div class="grid">${['vendor','os','version','hardware'].map(f=>`<div><label>${f} regex</label><input class="mono" data-idrx="${i}:${f}" value="${esc(r.regex?.[f]||'')}"></div>`).join('')}</div>
- <button class="btn" data-idup="${i}">↑</button><button class="btn" data-iddown="${i}">↓</button><button class="btn" data-iddel="${i}">Delete rule</button></details>`).join('')}
-function collectIdentify(){document.querySelectorAll('[data-idf]').forEach(el=>{const[i,k]=el.dataset.idf.split(':');const r=collector.identify[+i];if(!r)return;
- if(k==='commands')r.commands=el.value.split('\n').map(x=>x.trim()).filter(Boolean);
- else if(k==='match_words')r.match_words=el.value.split(',').map(x=>x.trim()).filter(Boolean);
- else if(k==='enabled')r.enabled=el.value==='true';else r[k]=el.value});
- document.querySelectorAll('[data-idrx]').forEach(el=>{const[i,f]=el.dataset.idrx.split(':');const r=collector.identify[+i];if(r){r.regex=asObj(r.regex);r.regex[f]=el.value}})}
-$('identifyList').onclick=e=>{collectIdentify();const up=e.target.closest('[data-idup]'),dn=e.target.closest('[data-iddown]'),del=e.target.closest('[data-iddel]');
- if(up&&+up.dataset.idup>0){const i=+up.dataset.idup;[collector.identify[i-1],collector.identify[i]]=[collector.identify[i],collector.identify[i-1]]}
- else if(dn&&+dn.dataset.iddown<collector.identify.length-1){const i=+dn.dataset.iddown;[collector.identify[i+1],collector.identify[i]]=[collector.identify[i],collector.identify[i+1]]}
- else if(del)collector.identify.splice(+del.dataset.iddel,1);else return;renderIdentify()};
-$('addIdentify').onclick=()=>{collectIdentify();collector.identify.push({id:'rule-'+Date.now(),name:'New rule',commands:['show version'],match_words:[],os_tag:'',enabled:true,regex:{vendor:'',os:'',version:'',hardware:''}});renderIdentify(true);$('identifyMsg').textContent='New Identify rule added below — edit it, then Save Identify rules.';document.querySelector('#identifyList details:last-of-type input')?.focus()};
-$('saveIdentify').onclick=async e=>{collectIdentify();e.currentTarget.disabled=true;try{await api('/api/collector/identify',{identify:collector.identify});await loadCollector();$('identifyMsg').textContent='✓ saved, stuck devices re-running'}catch(err){$('identifyMsg').textContent=err.message}finally{e.currentTarget.disabled=false}};
-function renderGroups(){$('groupList').innerHTML=collector.groups.map(g=>`<div class="row"><b>${esc(g.name)}</b><span>${esc(g.vendor)} · ${esc(g.os_tag)} · ${(g.commands||[]).length} commands</span><button class="btn" data-gedit="${g.id}">Edit</button><button class="btn" data-gdel="${g.id}">Delete</button></div>`).join('')||'<div class="empty">No groups.</div>'}
-$('groupList').onclick=async e=>{const ed=e.target.closest('[data-gedit]'),del=e.target.closest('[data-gdel]');
- if(ed)editGroup(collector.groups.find(g=>g.id===ed.dataset.gedit));
- if(del&&confirm('Delete group?')){try{const r=await fetch('/api/collector/groups/'+encodeURIComponent(del.dataset.gdel),{method:'DELETE'});if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);collector.groups=collector.groups.filter(g=>g.id!==del.dataset.gdel);renderCollector();await loadCollector()}catch(err){$('groupMsg').textContent=err.message}}};
+$('gtabIdentify').onclick=()=>{groupTab='identify';renderCollector()};
+$('gtabGroups').onclick=()=>{groupTab='groups';renderCollector()};
+// Identify — POC table + Edit form
+function extractOne(pattern,text){if(!pattern||!pattern.trim())return{value:'',error:'regex is empty'};
+ try{const m=String(text||'').match(new RegExp(pattern,'im'));if(!m)return{value:''};return{value:(m[1]!==undefined?m[1]:m[0]).trim()}}
+ catch(e){return{value:'',error:'invalid regex: '+e.message}}}
+function rxPreview(rx,text){const vals={},missing=[],errors=[];
+ for(const[k,label]of RXF){const r=extractOne(rx[k],text);vals[k]=r.value;if(r.error)errors.push(label+': '+r.error);if(!r.value)missing.push(label)}
+ return `<p>${RXF.map(([k,label])=>vals[k]?`<span class="pill ok">${label}: ${esc(vals[k])}</span>`:`<span class="pill bad">${label} ✕ missing</span>`).join(' ')}</p>`+
+ (errors.length?`<p class="note" style="background:var(--badbg);color:var(--bad)">${errors.map(esc).join('<br>')}</p>`:'')+
+ (missing.length?`<p class="note"><b>✕ Stuck:</b> ${missing.join(', ')} not filled — device does not move into any Device Group.</p>`:`<p><span class="pill ok">✓ All 4 filled — moves into Device Group</span></p>`)}
+function renderIdentify(){
+ $('identifyList').innerHTML=collector.identify.map((r,i)=>`<tr${i===editingIdentify?' style="background:var(--soft)"':''}><td class="muted">${i+1}</td>
+ <td><input type="checkbox" data-iton="${i}" ${r.enabled?'checked':''} aria-label="Enable identify rule ${i+1}"></td>
+ <td class="mono">${r.commands.map((c,j)=>`${j+1}. ${esc(c)}`).join('<br>')}</td><td class="mono">${esc(r.match_words.join(', '))}</td>
+ <td><span class="pill">${esc(r.os_tag)}</span><br><span class="muted">${esc(osName(r.os_tag))}</span></td>
+ <td class="hideS mono">${RXF.map(([k,l])=>l+': '+esc(r.regex[k])).join('<br>')}</td>
+ <td><button class="btn" data-idup="${i}" ${i?'':'disabled'} aria-label="Move up">↑</button> <button class="btn" data-iddown="${i}" ${i<collector.identify.length-1?'':'disabled'} aria-label="Move down">↓</button> <button class="btn" data-idedit="${i}">Edit</button> <button class="btn" data-iddel="${i}">Delete</button></td></tr>`).join('');
+ renderIdentifyEdit()}
+function renderIdentifyEdit(){const box=$('identifyEdit');if(editingIdentify===null||!identifyDraft){box.innerHTML='';return}
+ const r=identifyDraft,isNew=editingIdentify<0;
+ box.innerHTML=`<form class="frame" id="idf"><h2>${isNew?'Add identify rule':'Edit identify rule'}</h2><div class="grid">
+ <label>Initial commands — one per line, add a 2nd / 3rd line if one command is not enough<textarea id="idCmds" rows="3" spellcheck="false" placeholder="show version&#10;show inventory">${esc(r.commands.join('\n'))}</textarea></label>
+ <label>Match words (comma separated, any one matches)<input type="text" id="idMatch" class="mono" value="${esc(r.match_words.join(', '))}" placeholder="JUNOS, Juniper"></label>
+ <label>OS tag it moves into<select id="idOs">${OS_TAGS.map(([k,v])=>`<option value="${k}" ${k===r.os_tag?'selected':''}>${k} — ${v}</option>`).join('')}</select></label></div>
+ <h3>Regex extract — all four must fill, or the device gets stuck</h3>
+ <p class="muted">Each regex runs on the combined output of the commands above; <b>capture group 1</b> <code>(...)</code> is the value taken. Empty capture = field missing = device stuck, not moved into any Device Group.</p>
+ <div class="grid">${RXF.map(([k,l])=>`<label>${l} regex<input type="text" id="idRx_${k}" class="mono" spellcheck="false" value="${esc(r.regex[k])}" placeholder="${k==='vendor'?'(Cisco)':k==='os'?'(IOS XE)':k==='version'?'Version\\s+([\\d.]+)':'PID:\\s*([^,]+)'}"></label>`).join('')}</div>
+ <label>Test output — sample combined output, edit or paste real device output<textarea id="idTestOut" rows="6" spellcheck="false" placeholder="Paste show version output here to test the regex">${esc(r.test_output||'')}</textarea></label>
+ <div class="rxprev" id="idPreview" aria-live="polite">${rxPreview(r.regex,r.test_output||'')}</div>
+ <div class="err" id="idErr" role="alert"></div>
+ <p class="muted">Saving re-runs every stuck device automatically — if all four fields now fill, it moves into its Device Group by itself.</p>
+ <button type="submit" class="btn p" id="saveIdentify">Save identify rule</button> <button type="button" class="btn" id="idCancel">Cancel</button></form>`;
+ const sync=()=>{identifyDraft.commands=$('idCmds').value.split('\n').map(x=>x.trim()).filter(Boolean);
+  identifyDraft.match_words=$('idMatch').value.split(',').map(x=>x.trim()).filter(Boolean);identifyDraft.os_tag=$('idOs').value;
+  for(const[k]of RXF)identifyDraft.regex[k]=$('idRx_'+k).value;identifyDraft.test_output=$('idTestOut').value;
+  $('idPreview').innerHTML=rxPreview(identifyDraft.regex,identifyDraft.test_output)};
+ box.oninput=sync;box.onchange=sync;
+ $('idCancel').onclick=()=>{editingIdentify=null;identifyDraft=null;renderIdentify()};
+ $('idf').onsubmit=async e=>{e.preventDefault();sync();
+  if(!identifyDraft.commands.length||!identifyDraft.match_words.length){$('idErr').textContent='Commands and match words are required.';return}
+  for(const[k,l]of RXF){if(k==='hardware'&&identifyDraft.os_tag==='linux')continue;
+   if(!identifyDraft.regex[k].trim()){$('idErr').textContent=l+' regex is required.';return}
+   try{new RegExp(identifyDraft.regex[k])}catch(err){$('idErr').textContent=l+' regex invalid: '+err.message;return}}
+  const rule={...identifyDraft};delete rule.test_output;
+  if(!rule.name||rule.name==='New rule')rule.name=osName(rule.os_tag)||rule.os_tag;
+  if(editingIdentify<0)collector.identify.push(rule);else collector.identify[editingIdentify]=rule;
+  const btn=$('saveIdentify');btn.disabled=true;
+  try{await api('/api/collector/identify',{identify:collector.identify});editingIdentify=null;identifyDraft=null;await loadCollector();
+   $('identifyMsg').textContent='✓ saved, stuck devices re-running'}
+  catch(err){$('idErr').textContent=err.message;btn.disabled=false}}}
+async function saveIdentifyRules(msg){try{await api('/api/collector/identify',{identify:collector.identify});await loadCollector();$('identifyMsg').textContent=msg}
+ catch(e){$('identifyMsg').textContent=e.message;await loadCollector()}}
+$('identifyList').onclick=e=>{const ed=e.target.closest('[data-idedit]'),up=e.target.closest('[data-idup]'),dn=e.target.closest('[data-iddown]'),del=e.target.closest('[data-iddel]');
+ if(ed){editingIdentify=+ed.dataset.idedit;identifyDraft=JSON.parse(JSON.stringify(collector.identify[editingIdentify]));
+  const stuck=collector.unidentified.find(d=>d.identity?.rule_id===identifyDraft.id);
+  identifyDraft.test_output=stuck?(stuck.identify_outputs||[]).map(o=>o.raw||'').join('\n'):'';renderIdentify();$('idCmds')?.focus();return}
+ if(up&&+up.dataset.idup>0){const i=+up.dataset.idup;[collector.identify[i-1],collector.identify[i]]=[collector.identify[i],collector.identify[i-1]];saveIdentifyRules('✓ rule moved')}
+ else if(dn&&+dn.dataset.iddown<collector.identify.length-1){const i=+dn.dataset.iddown;[collector.identify[i+1],collector.identify[i]]=[collector.identify[i],collector.identify[i+1]];saveIdentifyRules('✓ rule moved')}
+ else if(del&&confirm('Delete Identify rule?')){collector.identify.splice(+del.dataset.iddel,1);editingIdentify=null;identifyDraft=null;saveIdentifyRules('✓ rule deleted')}};
+$('identifyList').onchange=e=>{const t=e.target.closest('[data-iton]');if(t){collector.identify[+t.dataset.iton].enabled=t.checked;saveIdentifyRules('✓ saved')}};
+$('addIdentify').onclick=()=>{editingIdentify=-1;identifyDraft={id:'rule-'+Date.now(),name:'New rule',commands:['show version',''],match_words:[],os_tag:'junos',enabled:true,regex:{vendor:'',os:'',version:'',hardware:''},test_output:''};
+ renderIdentify();$('identifyMsg').textContent='';$('idCmds')?.focus()};
+// Device Groups — POC table, mapping inside Edit
+const parsersForGroup=id=>collector.parsers.filter(p=>p.group_ids.map(String).includes(String(id)));
+const parserById=id=>collector.parsers.find(p=>p.id===id);
+function mappedIn(parserId){const out=[];collector.groups.forEach(g=>g.commands.forEach(m=>{if(m.parser_id===parserId)out.push(g.name+': '+m.command)}));return out}
+function renderGroups(){
+ $('groupMsgBox').innerHTML=groupMsgText&&!editingGroup?`<p class="note" ${groupMsgText.startsWith('✓')?'style="background:var(--okbg);color:var(--ok)"':''}>${esc(groupMsgText)}</p>`:'';
+ $('groupList').innerHTML=collector.groups.map(g=>{const matches=importedDevices.filter(d=>d.group_id===g.id||d.group_name===g.name);
+  return `<tr${editingGroup&&editingGroup.id===g.id?' style="background:var(--soft)"':''}>
+  <td><input type="checkbox" data-gon="${g.id}" ${g.enabled?'checked':''} aria-label="Enable group"></td>
+  <td>${esc(g.name)}${editingGroup&&editingGroup.id===g.id?' <span class="pill ok">editing — mapping in form below</span>':''}<br><span class="muted">priority ${g.priority} · ${parsersForGroup(g.id).length} saved parser(s) for this group</span></td>
+  <td class="mono hideS">${esc(osName(g.os_tag))} <span class="pill">${esc(g.os_tag)}</span><br>model ${esc(g.model||'*')}${g.min_version||g.max_version?`<br>${esc(g.min_version||'any')} to ${esc(g.max_version||'any')}`:''}</td>
+  <td class="mono hideS">${g.commands.map(m=>esc(m.command)+' → '+(m.parser_id?esc(parserById(m.parser_id)?.name||m.parser_id):'<span class="pill warn">no parser (raw only)</span>')).join('<br>')||'—'}</td>
+  <td class="hideS">${matches.map(d=>esc(d.hostname||d.ip)).join('<br>')||'—'}</td>
+  <td><button class="btn p editbtn" data-gedit="${g.id}">Edit</button></td></tr>`}).join('')||'<tr><td colspan="6"><div class="empty">No groups.</div></td></tr>'}
+$('groupList').onclick=e=>{const ed=e.target.closest('[data-gedit]');if(ed)editGroup(collector.groups.find(g=>g.id===ed.dataset.gedit))};
+$('groupList').onchange=async e=>{const t=e.target.closest('[data-gon]');if(!t)return;const g=collector.groups.find(x=>x.id===t.dataset.gon);if(!g)return;
+ g.enabled=t.checked;try{await api('/api/collector/groups',g);groupMsgText='✓ saved '+g.name;await loadCollector()}catch(err){groupMsgText=err.message;await loadCollector()}};
 const newClientId=p=>p+'-'+(globalThis.crypto?.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(16).slice(2));
-$('newGroup').onclick=()=>editGroup({id:newClientId('grp'),name:'',vendor:'Cisco',os_tag:'',version_regex:'',hardware_regex:'',commands:[{command:'show lldp neighbors',parser_id:''}],sensitive_commands_acknowledged:false});
-function editGroup(g){g=normalizeCollector({groups:[g]}).groups[0];if(!g.id)g.id=newClientId('grp');editingGroup=JSON.parse(JSON.stringify(g));if(!editingGroup.commands.length)editingGroup.commands=[{command:'show lldp neighbors',parser_id:''}];const parsers=collector.parsers.filter(p=>asArr(p.group_ids).map(String).includes(String(g.id)));
- $('groupEdit').innerHTML=`<section class="frame"><h2>Edit group + mapping</h2><div class="grid">
- <div><label>Name</label><input id="gName" value="${esc(g.name)}"></div><div><label>Vendor</label><input id="gVendor" value="${esc(g.vendor)}"></div>
- <div><label>OS tag</label><input id="gTag" value="${esc(g.os_tag)}"></div><div><label>Version regex</label><input id="gVer" class="mono" value="${esc(g.version_regex||'')}"></div>
- <div><label>Hardware regex</label><input id="gHw" class="mono" value="${esc(g.hardware_regex||'')}"></div></div>
- <h2>Command ↔ Parser mapping</h2><p class="note">Only parsers saved to this group are in dropdown. Other group parsers hidden.</p>
- <div id="gCmds">${editingGroup.commands.map((m,i)=>cmdRow(m,i,parsers)).join('')}</div>
- <label class="note"><input type="checkbox" id="gSensitiveAck" ${g.sensitive_commands_acknowledged?'checked':''}>
- I understand sensitive config output — commands like <span class="mono">show running-config</span> return full device
- config. Output is secret-redacted before storage and raw is role-gated, but redaction is pattern-based:
- check your vendor config format first. Required to save such commands.</label>
- <div class="row"><button class="btn" id="gAddCmd">Add command</button><button class="btn primary" id="gSave">Save group + mapping</button><span class="status" id="gMsg"></span></div></section>`;
- $('gAddCmd').onclick=()=>{syncGroupEdit();editingGroup.commands.push({command:'show version',parser_id:''});editGroup(editingGroup)};
- $('gCmds').onclick=e=>{const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit();editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
- $('gSave').onclick=async e=>{syncGroupEdit();const btn=e.currentTarget;if(btn.disabled)return;btn.disabled=true;
+$('newGroup').onclick=()=>editGroup({id:newClientId('grp'),name:'',vendor:'',os_tag:'junos',enabled:true,priority:100,model:'*',min_version:'',max_version:'',version_regex:'',hardware_regex:'',commands:[{command:'',parser_id:''}],sensitive_commands_acknowledged:false});
+function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidden=collector.parsers.length-avail.length;
+ const usedBy={};editingGroup.commands.forEach((m,i)=>{if(m.parser_id)usedBy[m.parser_id]=i});
+ const rows=editingGroup.commands.map((m,i)=>{const sel=m.parser_id?parserById(m.parser_id):null;
+  const mismatch=sel&&slugUi(m.command.split('|')[0])!==slugUi(sel.command);
+  const opts=`<option value="" ${!m.parser_id?'selected':''}>— No parser (raw output only) —</option>`+
+   avail.map(p=>{const taken=usedBy[p.id]!==undefined&&usedBy[p.id]!==i;
+    return `<option value="${p.id}" ${p.id===m.parser_id?'selected':''} ${taken?'disabled':''}>${esc(p.name)} · for: ${esc(p.command)}${taken?' — already mapped to “'+esc(editingGroup.commands[usedBy[p.id]].command)+'” (one-to-one)':''}</option>`}).join('');
+  return `<div class="maprow">
+   <div><label>Command ${i+1} — typed once, here<input type="text" class="mapcmd mono" data-gcmd="${i}" spellcheck="false" placeholder="show lldp neighbors" value="${esc(m.command)}" aria-label="Command ${i+1}"></label>
+   <div class="mapstat">${m.parser_id?'<span class="pill ok">✓ mapped 1 : 1</span>':'<span class="pill warn">no parser — raw only</span>'}${mismatch?' <span class="pill warn">parser was created for “'+esc(sel.command)+'” — check this pairing</span>':''}</div></div>
+   <div class="maparrow" aria-hidden="true">→</div>
+   <div><label>Saved parser — only parsers saved to “${esc(isNew?'this new group':g.name)}”<select class="mapparser mono" data-gparser="${i}" aria-label="Parser for command ${i+1}">${opts}</select></label>
+   <div class="mapstat muted">${avail.length} parser(s) of this group in this dropdown${hidden?' · '+hidden+' parser(s) saved to other group(s) hidden':''}</div></div>
+   <div><button type="button" class="btn" data-cmdel="${i}" aria-label="Remove command ${i+1}">Remove</button></div></div>`}).join('');
+ return `<h3>Command ↔ Parser mapping (one-to-one)</h3>
+ <p class="muted">Type each command <b>once, here</b> — there is no separate commands box and no separate mapping panel, so nothing is typed twice and no space is wasted. Example: <code>show lldp neighbors</code> → pick its saved parser from the dropdown. <b>Only parsers saved to ${isNew?'this group':('“'+esc(g.name)+'”')} are visible in the dropdown</b> (${avail.length} parser(s)); ${hidden} parser(s) saved to other group(s) do not appear here. A parser already mapped to one command is disabled in the other dropdowns, so the same parser cannot be mapped twice in this group. No parser = raw output saved, not parsed.</p>
+ ${avail.length?'':`<p class="note">${isNew?'Save this group first, then create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving. After that, click <b>Edit</b> on the group and the parser appears in this dropdown.':'No parser is saved to “'+esc(g.name)+'” yet, so the dropdown has nothing to pick. First create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving — then click <b>Edit</b> here again and it appears in this dropdown.'} <button type="button" class="btn" id="goTextfsm">Go to TextFSM Parsers</button></p>`}
+ ${rows||'<p class="muted">No command yet — add one below.</p>'}
+ <div class="row"><button type="button" class="btn" id="gAddCmd">+ Add command</button></div>`}
+function editGroup(g){if(!g)return;g=normalizeCollector({groups:[g]}).groups[0];if(!g.id)g.id=newClientId('grp');
+ editingGroup=JSON.parse(JSON.stringify(g));if(!editingGroup.commands.length)editingGroup.commands=[{command:'',parser_id:''}];
+ const isNew=!collector.groups.some(x=>x.id===g.id);renderGroups();
+ $('groupEdit').innerHTML=`<form class="frame" id="gf"><h2>${isNew?'New group':'Edit group — '+esc(g.name)}</h2><div class="grid">
+ <label>Name<input type="text" id="gName" value="${esc(g.name)}"></label>
+ <label>OS tag (set by Identify)<select id="gTag">${OS_TAGS.map(([k,v])=>`<option value="${k}" ${k===g.os_tag?'selected':''}>${k} — ${v}</option>`).join('')}</select></label>
+ <label>Model (* = any)<input type="text" id="gModel" value="${esc(g.model||'*')}"></label>
+ <label>Minimum version<input type="text" id="gMin" value="${esc(g.min_version||'')}"></label>
+ <label>Maximum version<input type="text" id="gMax" value="${esc(g.max_version||'')}"></label>
+ <label>Priority (lowest first)<input type="number" id="gPriority" value="${g.priority}"></label></div>
+ ${mappingSection(g,isNew)}
+ <label class="note" style="display:block"><input type="checkbox" id="gSensitiveAck" ${g.sensitive_commands_acknowledged?'checked':''}>
+ I understand sensitive config output — commands like <span class="mono">show running-config</span> return full device config. Output is secret-redacted before storage and raw is role-gated, but redaction is pattern-based: check your vendor config format first. Required to save such commands.</label>
+ <p class="muted">One Save below saves the group rule and this mapping together.</p>
+ <div class="err" id="gMsg" role="alert"></div>
+ <div class="row"><button type="submit" class="btn p" id="gSave">Save group + mapping</button>
+ <button type="button" class="btn" id="gDiscard">Discard unsaved changes</button>
+ <button type="button" class="btn" id="gCancel">Cancel</button>
+ ${isNew?'':'<button type="button" class="btn" id="gDelete">Delete group</button>'}</div></form>`;
+ $('gSave').disabled=false;$('gAddCmd').onclick=()=>{syncGroupEdit();editingGroup.commands.push({command:'',parser_id:''});editGroup(editingGroup)};
+ $('groupEdit').onclick=e=>{const d=e.target.closest('[data-cmdel]');if(d){syncGroupEdit();editingGroup.commands.splice(+d.dataset.cmdel,1);editGroup(editingGroup)}};
+ const go=$('goTextfsm');if(go)go.onclick=()=>show('parsers');
+ $('gDiscard').onclick=()=>{const orig=collector.groups.find(x=>x.id===editingGroup.id);orig?editGroup(orig):$('newGroup').onclick()};
+ $('gCancel').onclick=()=>{editingGroup=null;$('groupEdit').innerHTML='';renderGroups()};
+ const del=$('gDelete');if(del)del.onclick=async()=>{if(!confirm('Delete group?'))return;
+  try{const r=await fetch('/api/collector/groups/'+encodeURIComponent(editingGroup.id),{method:'DELETE'});
+   if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
+   editingGroup=null;$('groupEdit').innerHTML='';groupMsgText='✓ group deleted';await loadCollector()}catch(err){$('gMsg').textContent=err.message}};
+ $('gf').onsubmit=async e=>{e.preventDefault();syncGroupEdit();const btn=$('gSave');if(btn.disabled)return;btn.disabled=true;
   try{const d=await api('/api/collector/groups',editingGroup);const saved=normalizeCollector({groups:[d.group||editingGroup]}).groups[0];
-   editingGroup=saved;const ix=collector.groups.findIndex(x=>x.id===saved.id);ix>=0?collector.groups[ix]=saved:collector.groups.push(saved);
-   renderGroups();renderGroupPicker();await loadCollector();
-   const fresh=collector.groups.find(x=>x.id===saved.id)||saved;editGroup(fresh);
-   $('groupMsg').textContent='✓ saved '+fresh.name;$('gMsg').textContent='✓ saved — saving again updates this group'}
-  catch(err){$('gMsg').textContent=err.message}finally{const b=$('gSave');if(b)b.disabled=false}}}
-function cmdRow(m,i,parsers){return `<div class="grid"><div><label>Command</label><input class="mono" data-gcmd="${i}" value="${esc(m.command)}"></div>
- <div><label>Parser</label><select data-gparser="${i}"><option value="">Raw only</option>${parsers.map(p=>`<option value="${p.id}" ${p.id===m.parser_id?'selected':''}>${esc(p.name)}</option>`).join('')}</select></div>
- <div><button class="btn" data-cmdel="${i}">Remove</button></div></div>`}
-function syncGroupEdit(){if(!editingGroup)return;editingGroup.commands=asArr(editingGroup.commands);editingGroup.name=$('gName').value;editingGroup.vendor=$('gVendor').value;editingGroup.os_tag=$('gTag').value;
- editingGroup.version_regex=$('gVer').value;editingGroup.hardware_regex=$('gHw').value;
+   const ix=collector.groups.findIndex(x=>x.id===saved.id);ix>=0?collector.groups[ix]=saved:collector.groups.push(saved);
+   groupMsgText='✓ Saved '+saved.name+' (group + mapping together)';await loadCollector();
+   editGroup(collector.groups.find(x=>x.id===saved.id)||saved);$('gMsg').style.color='var(--ok)';$('gMsg').textContent=groupMsgText}
+  catch(err){$('gMsg').textContent=err.message;btn.disabled=false}}}
+function globRegex(p){if(!p||p==='*')return'';return '^'+p.split('*').map(x=>x.replace(/[.+?^${}()|[\]\\]/g,'\\$&')).join('.*')+'$'}
+function syncGroupEdit(){if(!editingGroup)return;editingGroup.name=$('gName').value.trim();editingGroup.os_tag=$('gTag').value;
+ editingGroup.vendor=vendorForTag(editingGroup.os_tag);editingGroup.model=$('gModel').value.trim()||'*';
+ editingGroup.min_version=$('gMin').value.trim();editingGroup.max_version=$('gMax').value.trim();
+ editingGroup.priority=+$('gPriority').value||100;
+ editingGroup.hardware_regex=globRegex(editingGroup.model);editingGroup.version_regex='';
  editingGroup.sensitive_commands_acknowledged=$('gSensitiveAck')?.checked||false;
- document.querySelectorAll('[data-gcmd]').forEach(el=>{if(editingGroup.commands[+el.dataset.gcmd])editingGroup.commands[+el.dataset.gcmd].command=el.value});
- document.querySelectorAll('[data-gparser]').forEach(el=>{if(editingGroup.commands[+el.dataset.gparser])editingGroup.commands[+el.dataset.gparser].parser_id=el.value})}
+ editingGroup.commands=editingGroup.commands.map((m,i)=>({command:document.querySelector(`[data-gcmd="${i}"]`)?.value.trim()||'',
+  parser_id:document.querySelector(`[data-gparser="${i}"]`)?.value||''})).filter(m=>m.command)}
+// Unidentified Devices — POC stuck form
+function rawBlocks(outputs){return (outputs||[]).map((o,i)=>`<div class="rawhead"><b>Command ${i+1}: ${esc(o.command)}</b><button type="button" class="btn" data-copyraw="${i}">Copy raw</button></div><pre class="rawout" data-rawblock="${i}">${esc(o.raw||o.error||'')}</pre>`).join('')||'<p class="muted">No raw output.</p>'}
 function renderUnidentified(){$('unCount').textContent=collector.unidentified.length?'('+collector.unidentified.length+')':'';
- $('unList').innerHTML=collector.unidentified.map((d,di)=>{const rule=collector.identify.find(r=>r.id===d.identity?.rule_id)||collector.identify[0]||{regex:{}};
- return `<section class="frame"><h2>${esc(d.ip)} ${esc(d.hostname||'')}</h2><p class="note">Missing: ${esc((d.identify_missing||[]).join(', '))} ${esc(d.identify_error||'')}</p>
- ${(d.identify_outputs||[]).map((o,i)=>`<h3>Command ${i+1}: <span class="mono">${esc(o.command)}</span></h3><pre class="log show" data-raw="${di}">${esc(o.raw||o.error||'')}</pre>`).join('')}
- <div class="row">${['vendor','os','version','hardware'].map(f=>`<button class="btn" data-use="${di}:${f}">Use selection → ${f} regex</button>`).join('')}</div>
- <div class="grid">${['vendor','os','version','hardware'].map(f=>`<div><label>${f} regex</label><input class="mono" id="unrx-${di}-${f}" value="${esc(rule.regex?.[f]||'')}"></div>`).join('')}</div>
- <div class="row"><button class="btn primary" data-unfix="${di}">Save regex + re-run</button><span class="status" id="unmsg-${di}"></span></div></section>`}).join('')||'<div class="empty">No unidentified devices.</div>'}
-$('unList').onclick=async e=>{const use=e.target.closest('[data-use]'),fix=e.target.closest('[data-unfix]');
+ if(!collector.unidentified.length){$('unList').innerHTML='<div class="frame"><div class="empty"><b>Nothing stuck</b>Every imported device filled vendor, OS, version and hardware and moved into its Device Group.</div></div>';return}
+ $('unList').innerHTML=collector.unidentified.map((d,di)=>{const rule=collector.identify.find(r=>r.id===d.identity?.rule_id)||collector.identify[0]||{regex:{},commands:[],os_tag:''};
+  const raw=(d.identify_outputs||[]).map(o=>o.raw||'').join('\n');
+  const missing=(d.identify_missing||[]).map(f=>({vendor:'Vendor',os:'OS',version:'Version',hardware:'Hardware'}[f]||f));
+  return `<form class="frame nif" data-unform="${di}"><h2>${esc(d.hostname||d.ip)} <span class="mono muted">${esc(d.ip)}</span> <span class="pill bad">stuck — fix regex</span></h2>
+  <p class="note"><b>Stuck — not in any Device Group.</b> Missing: <b>${esc(missing.join(', ')||'unknown')}</b>. Identify rule · OS tag <span class="mono">${esc(rule.os_tag)}</span> · commands: <code>${rule.commands.map(esc).join('</code>, <code>')}</code>${d.identify_error?' · '+esc(d.identify_error):''}</p>
+  <h3>1 · Raw output — use this to create the regex</h3>
+  <p class="muted">Exact output the device gave, <b>one raw block per command</b>. The regex below runs on all of these outputs combined. Select the exact text you want (for example the version <code>4.30.1F</code>), then use step 2 — or copy the raw output and write the regex yourself.</p>
+  ${rawBlocks(d.identify_outputs)}
+  <div class="selbox"><b>2 · Create regex from selected raw text</b>
+  <div class="muted">Select text in a raw block above, then click which field it is. A regex with capture group <code>(...)</code> is created for you (version numbers are generalised to <code>\\d+</code>) — edit it if needed, check the live result in step 3, then save.</div>
+  <div class="row">${RXF.map(([k,l])=>`<button type="button" class="btn" data-use="${di}:${k}">Use selection → ${l} regex</button>`).join('')}</div>
+  <div class="selmsg muted" id="selmsg-${di}" aria-live="polite">No raw text selected yet.</div></div>
+  <h3>3 · Fix regex here — all four must fill</h3>
+  <div class="grid">${RXF.map(([k,l])=>`<label>${l} regex<input type="text" class="mono" spellcheck="false" id="unrx-${di}-${k}" value="${esc(rule.regex?.[k]||'')}"></label>`).join('')}</div>
+  <div class="rxprev" id="unprev-${di}" aria-live="polite">${rxPreview(rule.regex||{},raw)}</div>
+  <div class="err" id="unmsg-${di}" role="alert"></div>
+  <p><button type="submit" class="btn p">Save regex — re-run &amp; move into group</button></p></form>`}).join('')}
+$('unList').oninput=e=>{const form=e.target.closest('[data-unform]');if(!form)return;const di=+form.dataset.unform;
+ const d=collector.unidentified[di],raw=(d.identify_outputs||[]).map(o=>o.raw||'').join('\n'),rx={};
+ for(const[k]of RXF)rx[k]=$('unrx-'+di+'-'+k).value;$('unprev-'+di).innerHTML=rxPreview(rx,raw)};
+$('unList').onclick=async e=>{const copy=e.target.closest('[data-copyraw]'),use=e.target.closest('[data-use]');
+ if(copy){const pre=copy.closest('form').querySelector(`[data-rawblock="${copy.dataset.copyraw}"]`);
+  try{await navigator.clipboard.writeText(pre.textContent);copy.textContent='Copied'}catch(_){const r=document.createRange();r.selectNodeContents(pre);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r)}return}
  if(use){const[di,f]=use.dataset.use.split(':');const sel=window.getSelection().toString().trim();
-  if(!sel){alert('Select text in raw output first');return}
+  if(!sel){$('selmsg-'+di).textContent='Select text in a raw block above first.';return}
+  const before=window.getSelection().anchorNode?.textContent||'';
   const escRe=sel.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/\d+/g,'\\d+');
-  $('unrx-'+di+'-'+f).value='('+escRe+')';return}
- if(fix){const di=+fix.dataset.unfix,d=collector.unidentified[di];
-  let rule=collector.identify.find(r=>r.id===d.identity?.rule_id)||collector.identify[0];
-  if(!rule)return;for(const f of['vendor','os','version','hardware'])rule.regex[f]=$('unrx-'+di+'-'+f).value;
-  try{await api('/api/collector/identify',{identify:collector.identify});$('unmsg-'+di).textContent='✓ saved, re-running';setTimeout(()=>{loadCollector();loadDevices()},2000)}catch(err){$('unmsg-'+di).textContent=err.message}}};
-function slugUi(s){return s.trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'')}
-function updateParserSave(){const v=slugUi($('parserVendor').value),c=slugUi($('parserCommand').value),t=slugUi($('parserTag').value),u=slugUi($('parserUser').value||'admin');
- const ver=collector.parsers.filter(p=>slugUi(p.vendor)===v&&slugUi(p.command)===c&&slugUi(p.custom_tag)===t&&slugUi(p.username)===u).reduce((m,p)=>Math.max(m,p.version||0),0)+1;
- $('parserVersion').value='v'+ver+' (system maintained)';
+  $('unrx-'+di+'-'+f).value='('+escRe+')';$('selmsg-'+di).textContent='Created '+f+' regex from selection.';
+  $('unList').dispatchEvent(new Event('input',{bubbles:true}));return}};
+$('unList').onsubmit=async e=>{e.preventDefault();const di=+e.target.dataset.unform,d=collector.unidentified[di];
+ let rule=collector.identify.find(r=>r.id===d.identity?.rule_id)||collector.identify[0];if(!rule)return;
+ for(const[k]of RXF)rule.regex[k]=$('unrx-'+di+'-'+k).value;
+ try{await api('/api/collector/identify',{identify:collector.identify});
+  $('unmsg-'+di).style.color='var(--ok)';$('unmsg-'+di).textContent='✓ saved, re-running';
+  setTimeout(()=>{loadCollector();loadDevices()},2000)}catch(err){$('unmsg-'+di).textContent=err.message}};
+// TextFSM Parsers — POC create form + saved table
+function slugUi(s){return String(s||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'')}
+function slugTagUi(s){return String(s||'').trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'')}
+function updateParserSave(){const v=slugUi($('parserVendor').value),c=slugUi($('parserCommand').value),t=slugTagUi($('parserTag').value),u=slugUi($('parserUser').value||me?.username||'admin');
+ const ver=collector.parsers.filter(p=>slugUi(p.vendor)===v&&slugUi(p.command)===c&&slugTagUi(p.custom_tag)===t&&slugUi(p.username)===u).reduce((m,p)=>Math.max(m,p.version||0),0)+1;
+ $('parserVersion').value='v'+ver;
  $('parserSave').textContent=`Save parser as ${v}_${c}_v${ver}_${t}_${u}`}
+let parserTestTimer=null;
+function scheduleParserTest(){clearTimeout(parserTestTimer);parserTestTimer=setTimeout(testParserPreview,250)}
+async function testParserPreview(){const seq=++parserTestSeq;
+ try{const d=await api('/api/collector/parsers/test',{template:$('parserTemplate').value,raw:$('parserRaw').value});
+  if(seq!==parserTestSeq)return;parserPreview={records:d.records||[],errors:d.errors||[]}}
+ catch(e){if(seq!==parserTestSeq)return;parserPreview={records:[],errors:[e.message]}}
+ renderParserPreview()}
+function renderParserPreview(records=parserPreview.records,errors=parserPreview.errors){
+ let h='<h3>Live test — records parsed from sample raw output</h3>';
+ if(errors.length)h+=`<p class="note" style="background:var(--badbg);color:var(--bad)">${errors.map(esc).join('<br>')}</p>`;
+ if(!records.length){$('parserPreview').innerHTML=h+'<p class="note">✕ 0 records — fix the template or sample output. A parser is saved only when the live test parses at least 1 record.</p>';return}
+ const cols=[...new Set(records.flatMap(r=>Object.keys(r)))];
+ h+=`<p><span class="pill ok">✓ ${records.length} record(s)</span> <span class="muted">columns: ${cols.map(esc).join(', ')}</span></p>
+ <div class="scroll"><table><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr>
+ ${records.map(r=>`<tr>${cols.map(c=>`<td class="mono">${esc(Array.isArray(r[c])?r[c].join(', '):r[c]??'')}</td>`).join('')}</tr>`).join('')}</table></div>
+ <details><summary>Records as JSON</summary><pre>${esc(JSON.stringify(records,null,2))}</pre></details>`;
+ $('parserPreview').innerHTML=h}
 for(const id of['parserVendor','parserCommand','parserTag'])$(id).oninput=updateParserSave;
-$('parserTest').onclick=async()=>{try{const d=await api('/api/collector/parsers/test',{template:$('parserTemplate').value,raw:$('parserRaw').value});
- $('parserRecords').textContent=JSON.stringify(d.records,null,2);$('parserMsg').textContent='✓ '+d.records.length+' record(s)'}catch(e){$('parserMsg').textContent=e.message}};
-function renderGroupPicker(){const q=($('groupSearch').value||'').toLowerCase();
- const matches=collector.groups.filter(g=>!q||(g.name+' '+g.os_tag+' '+g.vendor).toLowerCase().includes(q));
- $('groupPicker').innerHTML=`<p class="note">Showing ${Math.min(30,matches.length)} of ${matches.length} groups · ${selectedGroups.size} selected</p>`+
- matches.slice(0,30).map(g=>`<label class="probe"><input type="checkbox" data-pick="${g.id}" ${selectedGroups.has(g.id)?'checked':''}> ${esc(g.name)} <small>${esc(g.os_tag)}</small></label>`).join('');
- $('groupChips').innerHTML=[...selectedGroups].map(id=>{const g=collector.groups.find(x=>x.id===id);return g?`<button class="chip" data-unpick="${id}">${esc(g.name)} ×</button>`:''}).join('')}
+for(const id of['parserRaw','parserTemplate'])$(id).oninput=scheduleParserTest;
+function filteredGroups(){const q=($('groupSearch').value||'').trim().toLowerCase();
+ return collector.groups.filter(g=>!q||g.name.toLowerCase().includes(q)||g.os_tag.toLowerCase().includes(q)||osName(g.os_tag).toLowerCase().includes(q))}
+function renderGroupPicker(){const all=filteredGroups(),shown=all.slice(0,30);
+ $('groupChips').innerHTML=selectedGroups.size?`<div class="selchips">${[...selectedGroups].map(id=>{const g=collector.groups.find(x=>x.id===id);
+  return g?`<span class="selchip">${esc(g.name)}<button type="button" data-unpick="${id}" aria-label="Remove ${esc(g.name)}">×</button></span>`:''}).join('')}</div>`
+  :'<div class="muted" style="margin-top:8px">No Device Group selected yet.</div>';
+ $('groupPicker').innerHTML=shown.length?shown.map(g=>`<label class="gitem"><input type="checkbox" data-pick="${g.id}" ${selectedGroups.has(g.id)?'checked':''}> <span>${esc(g.name)}</span> <span class="pill">${esc(g.os_tag)}</span></label>`).join('')
+  :`<div class="empty">No Device Group matches “${esc($('groupSearch').value)}”. Clear the search to see all ${collector.groups.length} groups.</div>`;
+ $('groupCount').textContent=`Showing ${Math.min(30,all.length)} of ${all.length} matching group(s) · ${collector.groups.length} group(s) total${all.length>30?' — type in search to narrow it down':''} · ${selectedGroups.size} selected (selected groups stay selected even when search hides them)`}
 $('groupSearch').oninput=renderGroupPicker;
 $('groupPicker').onchange=e=>{const c=e.target.closest('[data-pick]');if(!c)return;c.checked?selectedGroups.add(c.dataset.pick):selectedGroups.delete(c.dataset.pick);renderGroupPicker()};
 $('groupChips').onclick=e=>{const c=e.target.closest('[data-unpick]');if(c){selectedGroups.delete(c.dataset.unpick);renderGroupPicker()}};
-$('parserSave').onclick=async e=>{const btn=e.currentTarget;if(btn.disabled)return;btn.disabled=true;
+$('groupSelectVisible').onclick=()=>{filteredGroups().slice(0,30).forEach(g=>selectedGroups.add(g.id));renderGroupPicker()};
+$('groupClearSelected').onclick=()=>{selectedGroups.clear();renderGroupPicker()};
+$('tff').onsubmit=async e=>{e.preventDefault();const btn=$('parserSave');if(btn.disabled)return;
+ if(!selectedGroups.size){$('parserMsg').textContent='Select at least one Device Group while saving.';return}
+ btn.disabled=true;
  try{const d=await api('/api/collector/parsers',{vendor:$('parserVendor').value,command:$('parserCommand').value,
- custom_tag:$('parserTag').value,template:$('parserTemplate').value,raw:$('parserRaw').value,group_ids:[...selectedGroups]});
- const saved=normalizeCollector({parsers:[d.parser]}).parsers[0];
- const ix=collector.parsers.findIndex(x=>x.id===saved.id);ix>=0?collector.parsers[ix]=saved:collector.parsers.push(saved);
- renderParsers();updateParserSave();await loadCollector();
- $('parserMsg').textContent='✓ saved '+saved.name}
- catch(err){$('parserMsg').textContent=err.message}finally{btn.disabled=false;updateParserSave()}};
-function renderParsers(){$('parserList').innerHTML=collector.parsers.map(p=>`<div class="row"><span class="mono">${esc(p.name)}</span><span>${(p.group_ids||[]).map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join(', ')}</span>
- <button class="btn" data-pview="${p.id}">View</button><button class="btn" data-pdel="${p.id}">Delete</button></div><pre class="log" id="pv-${p.id}">${esc(p.template)}\n\n${esc(JSON.stringify(p.records||[],null,2))}</pre>`).join('')||'<div class="empty">No parsers yet.</div>'}
-$('parserList').onclick=async e=>{const v=e.target.closest('[data-pview]'),d=e.target.closest('[data-pdel]');
- if(v)$('pv-'+v.dataset.pview).classList.toggle('show');
- if(d&&confirm('Delete parser?')){try{const r=await fetch('/api/collector/parsers/'+encodeURIComponent(d.dataset.pdel),{method:'DELETE'});if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);collector.parsers=collector.parsers.filter(p=>p.id!==d.dataset.pdel);renderParsers();await loadCollector()}catch(err){$('parserMsg').textContent=err.message}}};
-
+  custom_tag:$('parserTag').value,template:$('parserTemplate').value,raw:$('parserRaw').value,group_ids:[...selectedGroups]});
+  const saved=normalizeCollector({parsers:[d.parser]}).parsers[0];
+  const ix=collector.parsers.findIndex(x=>x.id===saved.id);ix>=0?collector.parsers[ix]=saved:collector.parsers.push(saved);
+  parserViewId=saved.id;renderParsers();updateParserSave();await loadCollector();
+  $('parserMsg').style.color='var(--ok)';$('parserMsg').textContent='✓ Added '+saved.name+' (v'+saved.version+') to '+saved.group_ids.length+' group(s)'}
+ catch(err){$('parserMsg').style.color='';$('parserMsg').textContent=err.message}finally{btn.disabled=false;updateParserSave()}};
+function renderParsers(){$('parserSave').disabled=false;$('parserCount').textContent=collector.parsers.length?'('+collector.parsers.length+')':'';
+ $('savedParsersTitle').textContent=`Saved TextFSM parsers (${collector.parsers.length})`;
+ if(!collector.parsers.length){$('parserList').innerHTML='<p class="muted">No parser saved yet.</p>';$('parserDetail').innerHTML='';return}
+ $('parserList').innerHTML=`<div class="scroll"><table><tr><th>Saved parser</th><th>Vendor / command</th><th>Version</th><th class="hideS">Custom tag</th><th class="hideS">Created by</th><th>Device Group(s)</th><th></th></tr>
+ ${collector.parsers.map(p=>{const mapped=mappedIn(p.id);return `<tr><td class="mono"><b>${esc(p.name)}</b><br><span class="muted">${(p.records||[]).length} record(s) in live test</span></td>
+ <td>${esc(p.vendor)}<br><code>${esc(p.command)}</code></td>
+ <td><span class="pill ok">v${p.version}</span><br><span class="muted">system</span></td>
+ <td class="hideS mono">${esc(p.custom_tag)}</td><td class="hideS mono">${esc(p.username)}</td>
+ <td>${p.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join('<br>')||'—'}<br>${mapped.length?'<span class="pill ok">mapped 1 : 1</span><br><span class="muted mono">'+mapped.map(esc).join('<br>')+'</span>':'<span class="pill warn">not mapped yet</span><br><span class="muted">Click Edit on that group in Device Groups — mapping is inside Edit (it appears only in that group\'s dropdown)</span>'}</td>
+ <td><button type="button" class="btn" data-pview="${p.id}">${parserViewId===p.id?'Hide':'View'}</button> <button type="button" class="btn" data-pload="${p.id}">Load as new version</button> <button type="button" class="btn" data-pcopy="${p.id}">Copy name</button> <button type="button" class="btn" data-pdel="${p.id}">Delete</button></td></tr>`}).join('')}
+ </table></div>`;
+ const vp=collector.parsers.find(p=>p.id===parserViewId);
+ $('parserDetail').innerHTML=vp?`<h3 class="mono">${esc(vp.name)}</h3><p class="muted">Vendor <b>${esc(vp.vendor)}</b> · command <code>${esc(vp.command)}</code> · version <b>v${vp.version}</b> (system) · custom tag <b>${esc(vp.custom_tag)}</b> · created by <b>${esc(vp.username)}</b> · Device Group(s): <b>${vp.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join(', ')}</b> · Command ↔ parser mapping: <b>${mappedIn(vp.id).length?mappedIn(vp.id).map(esc).join('; '):'not mapped yet — map it one-to-one in Device Groups'}</b></p>
+ <div class="two"><div><h3>TextFSM template</h3><pre>${esc(vp.template)}</pre></div><div><h3>Sample raw output</h3><pre>${esc(vp.raw)}</pre></div></div>
+ <div id="parserViewPreview"></div>`:'';
+ if(vp){const cols=[...new Set((vp.records||[]).flatMap(r=>Object.keys(r)))];
+  $('parserViewPreview').innerHTML=`<h3>Live test — records parsed from sample raw output</h3><p><span class="pill ok">✓ ${(vp.records||[]).length} record(s)</span> <span class="muted">columns: ${cols.map(esc).join(', ')}</span></p>
+  <div class="scroll"><table><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr>${(vp.records||[]).map(r=>`<tr>${cols.map(c=>`<td class="mono">${esc(Array.isArray(r[c])?r[c].join(', '):r[c]??'')}</td>`).join('')}</tr>`).join('')}</table></div>
+  <details><summary>Records as JSON</summary><pre>${esc(JSON.stringify(vp.records||[],null,2))}</pre></details>`}}
+$('parserList').onclick=async e=>{const v=e.target.closest('[data-pview]'),load=e.target.closest('[data-pload]'),copy=e.target.closest('[data-pcopy]'),d=e.target.closest('[data-pdel]');
+ if(v){parserViewId=parserViewId===v.dataset.pview?null:v.dataset.pview;renderParsers();return}
+ if(load){const p=collector.parsers.find(x=>x.id===load.dataset.pload);if(!p)return;
+  $('parserVendor').value=slugUi(p.vendor);$('parserCommand').value=p.command;$('parserTag').value=p.custom_tag;
+  $('parserRaw').value=p.raw;$('parserTemplate').value=p.template;selectedGroups=new Set(p.group_ids);
+  renderGroupPicker();updateParserSave();testParserPreview();window.scrollTo({top:0,behavior:'smooth'});return}
+ if(copy){const p=collector.parsers.find(x=>x.id===copy.dataset.pcopy);
+  try{await navigator.clipboard.writeText(p.name);copy.textContent='Copied'}catch(_){$('parserMsg').textContent=p.name}return}
+ if(d&&confirm('Delete parser?')){try{const r=await fetch('/api/collector/parsers/'+encodeURIComponent(d.dataset.pdel),{method:'DELETE'});
+  if(!r.ok)throw new Error((await r.json().catch(()=>({}))).error||r.status);
+  collector.parsers=collector.parsers.filter(p=>p.id!==d.dataset.pdel);if(parserViewId===d.dataset.pdel)parserViewId=null;
+  renderParsers();await loadCollector()}catch(err){$('parserMsg').textContent=err.message}}};
 boot();
 </script>
 </body>
