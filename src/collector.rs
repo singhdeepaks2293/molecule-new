@@ -167,7 +167,8 @@ pub fn evaluate_rule(rule:&Value,raw:&str)->(bool,Value,Vec<String>){
      // Linux fallback is final line; a lone uname line is not hardware.
      Some(v) if !(f=="hardware"&&rule["id"].as_str()==Some("linux")
        &&v.starts_with("Linux "))=>id[f]=json!(v),
-     _=>missing.push(f.to_string())}}
+     _ if !(f=="hardware"&&rule["id"].as_str()==Some("linux"))=>missing.push(f.to_string()),
+     _=>{}}}
  (matched,id,missing)}
 pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
  let groups=state["groups"].as_array()?;
@@ -470,10 +471,10 @@ Static hostname: web-prod-01\nOperating System: Ubuntu 24.04 LTS\nHardware Model
   let(_,id,missing)=evaluate_rule(r,raw);
   assert!(missing.is_empty(),"{id} {missing:?}");
   assert_eq!(id["hardware"],"ProLiant DL380 Gen10");
-  // neither: stuck (missing hardware), never hostname
+  // neither: hardware optional Linux, never hostname
   let raw="Linux db-02 5.15.0 x86_64\nPRETTY_NAME=\"Debian GNU/Linux 12\"\nVERSION_ID=\"12\"";
   let(_,id,missing)=evaluate_rule(r,raw);
-  assert_eq!(missing,vec!["hardware"]);assert_eq!(id["hardware"],"");
+  assert!(missing.is_empty());assert_eq!(id["hardware"],"");
   // old seeded rule repaired on load, custom regex kept
   let mut old=default_state();
   let r=old["identify"].as_array_mut().unwrap().iter_mut().find(|r|r["id"]=="linux").unwrap();
