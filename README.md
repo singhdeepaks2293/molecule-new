@@ -210,3 +210,37 @@ import, seal/unseal, secrets absent from events/devices/vault files);
 lab k3s rollout at `192.168.1.18:30880` (health `vault:true`, awaiting
 user Initialize); prod discovery works. Not yet verified: live SNMP
 device-type classification on the real switch.
+
+## SSH collector (Device Groups / Unidentified Devices / TextFSM Parsers)
+
+Left tabs: Devices, Discovery, Vault, Device Groups, Unidentified
+Devices, TextFSM Parsers, Identity, Logs. Discovery/Vault/Identity/Logs
+unchanged.
+
+After Discovery import, collection runs automatically: Discovery leases
+the device SSH credential from Vault and runs Identify rules in order
+(multiple commands per rule, combined raw output). Vendor/OS/version/
+hardware must all be filled by the rule regexes; otherwise the device
+stays stuck in Unidentified Devices with raw output shown — select text
+to create a regex, fix it, save, and the device re-runs into its group.
+Identified devices match a Device Group (vendor/OS tag/version/hardware
+regex) and run the group's commands; raw snapshots (SHA-256, size) and
+TextFSM-parsed records are shown in Devices.
+
+Device Groups Edit contains the one-to-one Command ↔ Parser mapping;
+the parser dropdown only lists parsers saved to that group. TextFSM
+Parsers: vendor dropdown, command, custom tag, login username, system
+version; saved as `vendor_command_version_customtag_username` (Save
+button shows the exact name), searchable Device Group picker (first 30
+matches shown, works past 100 groups, selected chips persist).
+
+State persists in Postgres `collector_state` (or `collector.json` file
+fallback); snapshots/identity live on the device record. Events:
+collection.started/completed/failed/skipped, device.identified,
+device.unidentified, device.no_group, identify.updated,
+device_group.saved/deleted, parser.created/deleted. Secrets never in
+UI/events/snapshots. Read-only commands only.
+
+Verified: cargo test + fake-SSH E2E (import → stuck on missing version
+→ fix regex → All EOS → parser create/map → parsed LLDP record).
+Real switch SSH + packet capture not yet done.

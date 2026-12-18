@@ -832,6 +832,25 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
                 } else { "Jump host reachable. snmpget available." };
                 return Ok(json!({"ok": true, "message": msg}));
             }
+            if path == "/internal/collect" {
+                let ip=body["ip"].as_str().unwrap_or("").to_string();
+                ip.parse::<Ipv4Addr>().map_err(|_|"bad ip".to_string())?;
+                let profile_id=body["profile_id"].as_str().unwrap_or("");
+                if profile_id.is_empty(){return Err("SSH credential profile required".into())}
+                let prof=vault_lease(profile_id)?;let f=&prof["fields"];
+                let jump=match prof["type"].as_str().unwrap_or("") {
+                  "ssh"=>Jump{ip:ip.clone(),port:Some(22),user:f["username"].as_str().unwrap_or("").into(),auth:"password".into(),secret:f["password"].as_str().unwrap_or("").into()},
+                  "ssh_key"=>Jump{ip:ip.clone(),port:Some(22),user:f["username"].as_str().unwrap_or("").into(),auth:"key".into(),secret:f["private_key"].as_str().unwrap_or("").into()},
+                  t=>return Err(format!("profile is {t}, not SSH"))};
+                let mut outs=vec![];
+                for c in body["commands"].as_array().cloned().unwrap_or_default(){
+                  let cmd=c.as_str().unwrap_or("").trim().to_string();
+                  molecule_new::collector::validate_command(&cmd)?;
+                  match ssh_cmd(&jump,&cmd,Duration::from_secs(30)){
+                    Ok((ok,stdout,stderr))=>outs.push(json!({"command":cmd,"ok":ok,"raw":stdout,"error":if ok{String::new()}else{stderr.chars().take(500).collect::<String>()}})),
+                    Err(e)=>outs.push(json!({"command":cmd,"ok":false,"raw":"","error":e}))}}
+                return Ok(json!({"ip":ip,"outputs":outs}));
+            }
             if path == "/api/scan" {
                 let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
                 resolve_profiles(&mut payload)?;

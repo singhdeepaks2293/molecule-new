@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::sync::Once;
+pub mod collector;
 
 pub const ROLES: [&str; 8] = ["admin", "operator", "viewer", "provisioning",
     "operations", "l1", "l2", "l3"];
@@ -26,6 +27,8 @@ pub fn can(role: &str, perm: &str) -> bool {
         "view" | "logs.view" | "vault.list" => ROLES.contains(&role),
         "discovery.run" => role != "viewer" && ROLES.contains(&role),
         "device.import" => net_full || matches!(role, "provisioning" | "l2"),
+        "collector.run" => net_full || matches!(role,"provisioning"|"l2"|"operations"),
+        "collector.write" => net_full || matches!(role,"provisioning"|"l2"),
         "device.remove" => net_full || role == "operations",
         "vault.seal" => net_full || matches!(role, "provisioning" | "l2"),
         "vault.profile.write" => net_full || role == "provisioning",
@@ -35,7 +38,7 @@ pub fn can(role: &str, perm: &str) -> bool {
 }
 pub fn roles_json() -> Value {
     let perms = ["view", "discovery.run", "device.import", "device.remove",
-        "vault.list", "vault.seal", "vault.profile.write", "identity.admin", "logs.view"];
+        "vault.list", "vault.seal", "collector.run", "collector.write", "vault.profile.write", "identity.admin", "logs.view"];
     json!({"roles": ROLES.iter().map(|r| json!({
         "id": r, "label": role_label(r), "mfa_required": *r != "viewer",
         "permissions": perms.iter().filter(|p| can(r, p)).collect::<Vec<_>>(),
@@ -160,6 +163,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, username TEXT NOT NULL,
   created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL,
   last_seen BIGINT NOT NULL, ip TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS collector_state (
+  id INT PRIMARY KEY, data JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');

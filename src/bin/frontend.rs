@@ -239,6 +239,9 @@ fn validate_session(token: &str) -> Option<Value> {
 fn required_perm(method: &str, path: &str) -> Option<&'static str> {
     match (method, path) {
         ("POST", "/api/import") => Some("device.import"),
+        ("POST", p) if p.starts_with("/api/collector/") => Some("collector.write"),
+        ("DELETE", p) if p.starts_with("/api/collector/") => Some("collector.write"),
+        ("POST", p) if p.starts_with("/api/devices/") && p.ends_with("/collect") => Some("collector.run"),
         ("DELETE", p) if p.starts_with("/api/devices/") => Some("device.remove"),
         ("POST", "/api/scan") | ("POST", "/api/jump/test") => Some("discovery.run"),
         ("POST", p) if p.starts_with("/api/scan/") => Some("discovery.run"),
@@ -278,6 +281,108 @@ fn import_devices(body: &Value) -> Result<Value, String> {
     save(&vals)?;
     Ok(json!({"imported": devices.len(), "total": vals.len()}))
 }
+
+// ---- Collector state / orchestration ----------------------------------
+fn collector_file()->std::path::PathBuf{data_dir().join("collector.json")}
+fn load_collector()->Value{
+ if molecule_new::database_url().is_some(){
+  if let Ok(mut c)=molecule_new::db(){
+   if let Ok(rows)=c.query("SELECT data FROM collector_state WHERE id=1",&[]){
+    if let Some(r)=rows.first(){return r.get::<_,Value>(0)}}}}
+ std::fs::read_to_string(collector_file()).ok().and_then(|x|serde_json::from_str(&x).ok())
+  .unwrap_or_else(molecule_new::collector::default_state)}
+fn save_collector(v:&Value)->Result<(),String>{
+ molecule_new::collector::validate_state(v)?;
+ if molecule_new::database_url().is_some(){
+  let mut c=molecule_new::db()?;
+  c.execute("INSERT INTO collector_state(id,data) VALUES(1,$1) ON CONFLICT(id) DO UPDATE SET data=$1,updated_at=now()",&[v]).map_err(|e|e.to_string())?;
+  return Ok(())}
+ let f=collector_file();let tmp=f.with_extension("json.tmp");
+ std::fs::write(&tmp,serde_json::to_string_pretty(v).unwrap()).map_err(|e|e.to_string())?;
+ std::fs::rename(&tmp,&f).map_err(|e|e.to_string())}
+fn run_commands(ip:&str,profile:&str,commands:&[String])->Result<Vec<Value>,String>{
+ let body=json!({"ip":ip,"profile_id":profile,"commands":commands}).to_string();
+ let (code,b)=proxy("POST","/internal/collect",body.as_bytes())?;
+ let v:Value=serde_json::from_slice(&b).unwrap_or_else(|_|json!({}));
+ if code!=200{return Err(v["error"].as_str().unwrap_or("collect failed").to_string())}
+ Ok(v["outputs"].as_array().cloned().unwrap_or_default())}
+fn update_device(ip:&str,f:impl Fn(&mut Value)){
+ let mut devs=load();for d in &mut devs{if d["ip"].as_str()==Some(ip){f(d)}}let _=save(&devs);}
+fn collect_device(ip:String,actor_name:String){
+ ACTOR.with(|a|*a.borrow_mut()=actor_name);
+ let corr=new_id("collect");
+ let dev=load().into_iter().find(|d|d["ip"].as_str()==Some(&ip));
+ let Some(dev)=dev else{return};
+ let profile=dev["credential_profile_id"].as_str().unwrap_or("").to_string();
+ update_device(&ip,|d|{d["collection_status"]=json!("running")});
+ emit("collection.started",&corr,json!({"ip":ip}));
+ if profile.is_empty(){
+  update_device(&ip,|d|{d["collection_status"]=json!("skipped");d["identity_status"]=json!("unidentified");
+   d["identify_missing"]=json!(["vendor","os","version","hardware"]);d["identify_error"]=json!("SSH credential profile required")});
+  emit("collection.skipped",&corr,json!({"ip":ip,"error":"SSH credential profile required"}));return}
+ let state=load_collector();
+ let mut identity:Option<Value>=None;let mut stuck:Option<(Value,Vec<Value>,Vec<String>)>=None;
+ let mut last_outputs:Vec<Value>=vec![];
+ for rule in state["identify"].as_array().cloned().unwrap_or_default(){
+  if rule["enabled"].as_bool()==Some(false){continue}
+  let cmds:Vec<String>=rule["commands"].as_array().cloned().unwrap_or_default().iter()
+   .filter_map(|c|c.as_str().map(|x|x.to_string())).collect();
+  let outs=match run_commands(&ip,&profile,&cmds){Ok(o)=>o,Err(e)=>{
+    update_device(&ip,|d|{d["collection_status"]=json!("error");d["identity_status"]=json!("unidentified");d["identify_error"]=json!(e)});
+    emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
+  last_outputs=outs.clone();
+  let raw=outs.iter().map(|o|o["raw"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
+  let (matched,id,missing)=molecule_new::collector::evaluate_rule(&rule,&raw);
+  if !matched{continue}
+  if missing.is_empty(){identity=Some(id);
+   update_device(&ip,|d|{d["identify_outputs"]=json!(outs)});break}
+  stuck=Some((id,outs,missing));break;
+ }
+ let Some(identity)=identity else{
+  let (id,outs,missing)=stuck.unwrap_or_else(||(json!({"vendor":"","os":"","version":"","hardware":"","os_tag":""}),last_outputs,
+   vec!["vendor".into(),"os".into(),"version".into(),"hardware".into()]));
+  update_device(&ip,|d|{d["collection_status"]=json!("stuck");d["identity_status"]=json!("unidentified");
+   d["identity"]=id.clone();d["identify_outputs"]=json!(outs);d["identify_missing"]=json!(missing);
+   d["group_id"]=json!("");d["group_name"]=json!("")});
+  emit("device.unidentified",&corr,json!({"ip":ip,"missing":missing,"rule_id":id["rule_id"]}));
+  return};
+ emit("device.identified",&corr,json!({"ip":ip,"vendor":identity["vendor"],"os":identity["os"],
+  "version":identity["version"],"hardware":identity["hardware"],"os_tag":identity["os_tag"]}));
+ let group=molecule_new::collector::match_group(&state,&identity).cloned();
+ let Some(group)=group else{
+  update_device(&ip,|d|{d["collection_status"]=json!("stuck");d["identity_status"]=json!("identified");
+   d["identity"]=identity.clone();d["identify_missing"]=json!(["device_group"])});
+  emit("device.no_group",&corr,json!({"ip":ip,"os_tag":identity["os_tag"]}));return};
+ let mappings=group["commands"].as_array().cloned().unwrap_or_default();
+ let cmds:Vec<String>=mappings.iter().filter_map(|m|m["command"].as_str().map(|x|x.to_string())).collect();
+ let outs=match run_commands(&ip,&profile,&cmds){Ok(o)=>o,Err(e)=>{
+   update_device(&ip,|d|{d["collection_status"]=json!("error");d["identify_error"]=json!(e)});
+   emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
+ let parsers=state["parsers"].as_array().cloned().unwrap_or_default();
+ let mut snapshots=vec![];let mut partial=false;
+ for (m,o) in mappings.iter().zip(outs.iter()){
+  let raw=o["raw"].as_str().unwrap_or("").to_string();
+  let pid=m["parser_id"].as_str().unwrap_or("");
+  let parser=parsers.iter().find(|p|p["id"].as_str()==Some(pid));
+  let (parsed,perr)=match parser{Some(p)=>match molecule_new::collector::textfsm_parse(p["template"].as_str().unwrap_or(""),&raw){
+     Ok(r)=>(json!(r),String::new()),Err(e)=>(json!([]),e)},None=>(json!([]),String::new())};
+  if o["ok"].as_bool()!=Some(true)||!perr.is_empty(){partial=true}
+  snapshots.push(json!({"id":new_id("snap"),"command":m["command"],"parser_id":pid,
+   "parser_name":parser.map(|p|p["name"].clone()).unwrap_or(json!("")),
+   "ok":o["ok"],"raw":raw,"parsed":parsed,"parse_error":perr,"error":o["error"],
+   "size_bytes":raw.len(),"sha256":molecule_new::sha256_hex(&raw),
+   "collected_at":molecule_new::now_secs()}));}
+ let status=if partial{"partial"}else{"done"};
+ update_device(&ip,|d|{d["collection_status"]=json!(status);d["identity_status"]=json!("identified");
+  d["identity"]=identity.clone();d["vendor"]=identity["vendor"].clone();d["os"]=identity["os"].clone();
+  d["os_version"]=identity["version"].clone();d["hardware"]=identity["hardware"].clone();
+  d["group_id"]=group["id"].clone();d["group_name"]=group["name"].clone();
+  d["identify_missing"]=json!([]);d["snapshots"]=json!(snapshots)});
+ emit("collection.completed",&corr,json!({"ip":ip,"group_id":group["id"],"status":status,
+  "commands":cmds.len()}));
+}
+fn spawn_collect(ip:String){let a=actor();std::thread::spawn(move||collect_device(ip,a));}
+
 fn handle(mut stream: TcpStream, store: Store) {
     let mut buf = Vec::new(); let mut tmp = [0u8; 8192]; let mut header_end = None;
     while header_end.is_none() {
@@ -402,6 +507,8 @@ fn handle(mut stream: TcpStream, store: Store) {
                         "credential_profile_id": d["credential_profile_id"],
                         "via": d["via"], "found_in": d["found_in"], "total": v["total"]}));
                 }
+                for d in body["devices"].as_array().cloned().unwrap_or_default(){
+                    if let Some(ip)=d["ip"].as_str(){spawn_collect(ip.to_string())}}
                 respond_json(&mut stream, 200, &v)
             }
             Err(e) => { emit("device.import.failed", &new_id("import"),
@@ -424,6 +531,83 @@ fn handle(mut stream: TcpStream, store: Store) {
             emit("device.delete.failed", &new_id("remove"), json!({"ip": ip, "error": "not found"}));
         }
         return respond_json(&mut stream, 200, &json!({"ok": true, "total": vals.len()}));
+    }
+
+    if path.starts_with("/api/collector/") || (method=="POST" && path.starts_with("/api/devices/") && path.ends_with("/collect")) {
+        let _g=store.lock().unwrap();
+        if method=="GET" && path=="/api/collector/state" {
+            let st=load_collector();let devs=load();
+            let un:Vec<Value>=devs.iter().filter(|d|d["identity_status"].as_str()==Some("unidentified")||d["collection_status"].as_str()==Some("stuck")).cloned().collect();
+            return respond_json(&mut stream,200,&json!({"identify":st["identify"],"groups":st["groups"],"parsers":st["parsers"],"unidentified":un,"username":actor()}));
+        }
+        if method=="POST" && path=="/api/collector/identify" {
+            let mut st=load_collector();st["identify"]=body["identify"].clone();
+            return match save_collector(&st){Ok(())=>{emit("identify.updated",&new_id("identify"),json!({"rules":body["identify"].as_array().map(|a|a.len())}));
+              // rerun stuck devices with fixed regex
+              for d in load(){if d["collection_status"].as_str()==Some("stuck"){if let Some(ip)=d["ip"].as_str(){spawn_collect(ip.to_string())}}}
+              respond_json(&mut stream,200,&json!({"ok":true}))}
+             Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
+        if method=="POST" && path=="/api/collector/groups" {
+            let mut st=load_collector();let mut g=body.clone();
+            if g["id"].as_str().unwrap_or("").is_empty(){g["id"]=json!(new_id("grp"))}
+            let mut groups=st["groups"].as_array().cloned().unwrap_or_default();
+            if let Some(x)=groups.iter_mut().find(|x|x["id"]==g["id"]){*x=g.clone()}else{groups.push(g.clone())}
+            st["groups"]=json!(groups);
+            return match save_collector(&st){Ok(())=>{emit("device_group.saved",&new_id("group"),json!({"group_id":g["id"],"name":g["name"]}));
+              respond_json(&mut stream,200,&json!({"ok":true,"group":g}))}
+             Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
+        if method=="DELETE" && path.starts_with("/api/collector/groups/") {
+            let id=path.trim_start_matches("/api/collector/groups/").to_string();
+            let mut st=load_collector();
+            st["groups"]=json!(st["groups"].as_array().cloned().unwrap_or_default().into_iter().filter(|g|g["id"].as_str()!=Some(&id)).collect::<Vec<_>>());
+            return match save_collector(&st){Ok(())=>{emit("device_group.deleted",&new_id("group"),json!({"group_id":id}));
+              respond_json(&mut stream,200,&json!({"ok":true}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
+        if method=="POST" && path=="/api/collector/parsers/test" {
+            return match molecule_new::collector::textfsm_parse(body["template"].as_str().unwrap_or(""),body["raw"].as_str().unwrap_or("")){
+             Ok(r)=>respond_json(&mut stream,200,&json!({"records":r})),
+             Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
+        if method=="POST" && path=="/api/collector/parsers" {
+            let vendor=body["vendor"].as_str().unwrap_or("").trim().to_string();
+            let command=body["command"].as_str().unwrap_or("").trim().to_string();
+            let tag=body["custom_tag"].as_str().unwrap_or("").trim().to_string();
+            if vendor.is_empty()||tag.is_empty(){return respond_json(&mut stream,400,&json!({"error":"vendor and custom tag required"}))}
+            if let Err(e)=molecule_new::collector::validate_command(&command){return respond_json(&mut stream,400,&json!({"error":e}))}
+            let records=match molecule_new::collector::textfsm_parse(body["template"].as_str().unwrap_or(""),body["raw"].as_str().unwrap_or("")){
+             Ok(r) if !r.is_empty()=>r,Ok(_)=>return respond_json(&mut stream,400,&json!({"error":"parser must parse at least 1 record"})),
+             Err(e)=>return respond_json(&mut stream,400,&json!({"error":e}))};
+            let group_ids=body["group_ids"].as_array().cloned().unwrap_or_default();
+            if group_ids.is_empty(){return respond_json(&mut stream,400,&json!({"error":"select at least one Device Group"}))}
+            let mut st=load_collector();let user=actor();
+            let version=molecule_new::collector::next_version(&st,&vendor,&command,&tag,&user);
+            let name=molecule_new::collector::parser_name(&vendor,&command,version,&tag,&user);
+            let parser=json!({"id":new_id("parser"),"name":name,"vendor":vendor,"command":command,
+             "version":version,"custom_tag":tag,"username":user,"template":body["template"],
+             "raw":body["raw"],"group_ids":group_ids,"records":records,"created_at":molecule_new::now_secs()});
+            let mut parsers=st["parsers"].as_array().cloned().unwrap_or_default();parsers.push(parser.clone());st["parsers"]=json!(parsers);
+            return match save_collector(&st){Ok(())=>{emit("parser.created",&new_id("parser"),json!({"parser_id":parser["id"],"name":parser["name"],"version":version}));
+              respond_json(&mut stream,200,&json!({"ok":true,"parser":parser}))}
+             Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
+        if method=="DELETE" && path.starts_with("/api/collector/parsers/") {
+            let id=path.trim_start_matches("/api/collector/parsers/").to_string();
+            let mut st=load_collector();
+            st["parsers"]=json!(st["parsers"].as_array().cloned().unwrap_or_default().into_iter().filter(|p|p["id"].as_str()!=Some(&id)).collect::<Vec<_>>());
+            // clear mappings to deleted parser
+            if let Some(groups)=st["groups"].as_array_mut(){for g in groups{if let Some(cmds)=g["commands"].as_array_mut(){
+              for m in cmds{if m["parser_id"].as_str()==Some(&id){m["parser_id"]=json!("")}}}}}
+            return match save_collector(&st){Ok(())=>{emit("parser.deleted",&new_id("parser"),json!({"parser_id":id}));
+              respond_json(&mut stream,200,&json!({"ok":true}))}Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
+        if method=="POST" && path.starts_with("/api/devices/") && path.ends_with("/collect") {
+            let ip=path.trim_start_matches("/api/devices/").trim_end_matches("/collect").to_string();
+            spawn_collect(ip.clone());
+            return respond_json(&mut stream,200,&json!({"ok":true,"ip":ip,"status":"running"}));
+        }
+        return respond_json(&mut stream,404,&json!({"error":"not found"}));
     }
     if path.starts_with("/api/vault/") {
         // Lease redemption is discovery->vault only, never via browser.
