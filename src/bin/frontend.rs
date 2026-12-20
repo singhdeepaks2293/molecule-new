@@ -656,20 +656,41 @@ fn apply_no_group(d:&mut Value,identity:&Value,rejections:&Value){
  d["collection_status"]=json!("stuck");d["identity_status"]=json!("identified");
  d["identity"]=identity.clone();d["identify_missing"]=json!(["device_group"]);
  d["group_id"]=json!("");d["group_name"]=json!("");
+ d["group_match_reason"]=json!("");d["group_overlap_warning"]=json!("");
+ d["group_move_pending"]=json!(null);
  d["group_rejections"]=rejections.clone();
  mark_data_stale(d);}
+/// Overlapping-group move that has been requested (group save /
+/// restore) but not yet completed by a successful collection under
+/// the new group. While pending, failures keep the old group_id/name
+/// and last-good snapshots/tabs/identifiers flagged stale.
+fn pending_move(d:&Value)->Option<Value>{
+ let p=&d["group_move_pending"];
+ if p.is_object()&&p["to_group_id"].as_str().unwrap_or("")
+   !=p["from_group_id"].as_str().unwrap_or(""){Some(p.clone())}else{None}}
+fn mark_move_failed(d:&mut Value,error:&str){
+ if let Some(mut p)=pending_move(d){
+  p["error"]=json!(error);d["group_move_pending"]=p;
+  d["identify_error"]=json!(format!("group move pending: {error}"));
+  mark_data_stale(d)}}
 fn collect_device(ip:String,actor_name:String){
  ACTOR.with(|a|*a.borrow_mut()=actor_name);
  let corr=new_id("collect");
  let dev=load().into_iter().find(|d|d["ip"].as_str()==Some(&ip));
  let Some(dev)=dev else{return};
  let profile=dev["credential_profile_id"].as_str().unwrap_or("").to_string();
+ let prev_group_id=dev["group_id"].as_str().unwrap_or("").to_string();
+ let prev_group_name=dev["group_name"].as_str().unwrap_or("").to_string();
+ let had_pending=pending_move(&dev).is_some();
  update_device(&ip,|d|{d["collection_status"]=json!("running")});
  emit("collection.started",&corr,json!({"ip":ip}));
  if profile.is_empty(){
-  update_device(&ip,|d|{d["collection_status"]=json!("skipped");d["identity_status"]=json!("unidentified");
-   d["identify_missing"]=json!(["vendor","os","version","hardware"]);d["identify_error"]=json!("SSH credential profile required");
-   mark_data_stale(d)});
+  update_device(&ip,|d|{d["collection_status"]=json!("skipped");
+   if had_pending{mark_move_failed(d,"SSH credential profile required")}
+   else{d["identity_status"]=json!("unidentified");
+    d["identify_missing"]=json!(["vendor","os","version","hardware"]);
+    d["identify_error"]=json!("SSH credential profile required");
+    mark_data_stale(d)}});
   emit("collection.skipped",&corr,json!({"ip":ip,"error":"SSH credential profile required"}));return}
  let state=load_collector();
  let mut identity:Option<Value>=None;let mut stuck:Option<(Value,Vec<Value>,Vec<String>)>=None;
@@ -679,15 +700,21 @@ fn collect_device(ip:String,actor_name:String){
   let cmds:Vec<String>=rule["commands"].as_array().cloned().unwrap_or_default().iter()
    .filter_map(|c|c.as_str().map(|x|x.to_string())).collect();
   let outs=match run_commands(&dev,&cmds){Ok(o)=>o,Err(e)=>{
-    update_device(&ip,|d|{d["collection_status"]=json!("error");d["identity_status"]=json!("unidentified");d["identify_error"]=json!(e);mark_data_stale(d)});
+    update_device(&ip,|d|{d["collection_status"]=json!("error");
+     if had_pending{mark_move_failed(d,&e)}
+     else{d["identity_status"]=json!("unidentified");
+      d["identify_error"]=json!(e);mark_data_stale(d)}});
     emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
   // Wrong credentials: stop now. Trying every remaining rule would mean
   // ~20 failed logins and can lock the device account.
   if auth_failed(&outs){
    let err="SSH authentication failed — stopped to avoid account lockout; check credential profile";
    let safe=redact_outputs(&outs);
-   update_device(&ip,|d|{d["collection_status"]=json!("error");d["identity_status"]=json!("unidentified");
-    d["identify_error"]=json!(err);d["identify_outputs"]=json!(safe);mark_data_stale(d)});
+   update_device(&ip,|d|{d["collection_status"]=json!("error");
+    d["identify_outputs"]=json!(safe);
+    if had_pending{mark_move_failed(d,err)}
+    else{d["identity_status"]=json!("unidentified");
+     d["identify_error"]=json!(err);mark_data_stale(d)}});
    emit("collection.failed",&corr,json!({"ip":ip,"error":err,"auth_failed":true}));return}
   last_outputs=outs.clone();
   let raw=outs.iter().map(|o|o["raw"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n");
@@ -703,29 +730,60 @@ fn collect_device(ip:String,actor_name:String){
   let (id,outs,missing)=stuck.unwrap_or_else(||(json!({"vendor":"","os":"","version":"","hardware":"","os_tag":""}),
    redact_outputs(&last_outputs),
    vec!["vendor".into(),"os".into(),"version".into(),"hardware".into()]));
-  update_device(&ip,|d|{d["collection_status"]=json!("stuck");d["identity_status"]=json!("unidentified");
-   d["identity"]=id.clone();d["identify_outputs"]=json!(outs);d["identify_missing"]=json!(missing);
-   d["group_id"]=json!("");d["group_name"]=json!("");mark_data_stale(d)});
+  update_device(&ip,|d|{d["identify_outputs"]=json!(outs);
+   if had_pending{d["collection_status"]=json!("error");
+    mark_move_failed(d,&format!(
+      "identity no longer fills {} — old group and data kept",
+      missing.join(", ")))}
+   else{d["collection_status"]=json!("stuck");
+    d["identity_status"]=json!("unidentified");
+    d["identity"]=id.clone();d["identify_missing"]=json!(missing);
+    d["group_id"]=json!("");d["group_name"]=json!("");
+    d["group_match_reason"]=json!("");d["group_overlap_warning"]=json!("");
+    mark_data_stale(d)}});
   emit("device.unidentified",&corr,json!({"ip":ip,"missing":missing,"rule_id":id["rule_id"]}));
   return};
  emit("device.identified",&corr,json!({"ip":ip,"vendor":identity["vendor"],"os":identity["os"],
   "version":identity["version"],"hardware":identity["hardware"],"os_tag":identity["os_tag"]}));
- let group=molecule_new::collector::match_group(&state,&identity).cloned();
+ let outcome=molecule_new::collector::match_group_explain(
+   &state,&identity,&prev_group_id);
+ let (group,match_reason,overlap_warning)=match &outcome{
+  Some(m)=>(Some(m.group.clone()),m.reason.clone(),m.warning.clone()),
+  None=>(None,String::new(),String::new())};
  let Some(group)=group else{
   // Logs must say WHY each group rejected the device, not just os_tag.
   let rejections=molecule_new::collector::group_rejections(&state,&identity);
-  update_device(&ip,|d|apply_no_group(d,&identity,&rejections));
+  if had_pending{
+   // Move target vanished/no longer matches: keep old group + data.
+   update_device(&ip,|d|{d["collection_status"]=json!("error");
+    d["identity_status"]=json!("identified");d["identity"]=identity.clone();
+    d["identify_missing"]=json!([]);d["group_rejections"]=rejections.clone();
+    mark_move_failed(d,
+      "no matching Device Group now — old group and data kept")});
+   emit("device.group_move_failed",&corr,json!({"ip":ip,
+     "from_group_id":prev_group_id,"from_group_name":prev_group_name,
+     "error":"no matching Device Group now"}));}
+  else{update_device(&ip,|d|apply_no_group(d,&identity,&rejections));}
+  let groups_total=state["groups"].as_array().map(|a|a.len()).unwrap_or(0);
   emit("device.no_group",&corr,json!({"ip":ip,"vendor":identity["vendor"],"os":identity["os"],
    "os_tag":identity["os_tag"],"version":identity["version"],"hardware":identity["hardware"],
+   "groups_total":groups_total,
+   "reason":if groups_total==0{
+     molecule_new::collector::NO_DEVICE_GROUP_CREATED}
+    else{"no matching Device Group"},
    "rejections":rejections}));return};
  let mappings=group["commands"].as_array().cloned().unwrap_or_default();
  let cmds:Vec<String>=mappings.iter().filter_map(|m|m["command"].as_str().map(|x|x.to_string())).collect();
  let outs=match run_commands(&dev,&cmds){Ok(o)=>o,Err(e)=>{
-   update_device(&ip,|d|{d["collection_status"]=json!("error");d["identify_error"]=json!(e);mark_data_stale(d)});
+   update_device(&ip,|d|{d["collection_status"]=json!("error");
+    if had_pending{mark_move_failed(d,&e)}
+    else{d["identify_error"]=json!(e);mark_data_stale(d)}});
    emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
  if auth_failed(&outs){
   let err="SSH authentication failed — stopped to avoid account lockout; check credential profile";
-  update_device(&ip,|d|{d["collection_status"]=json!("error");d["identify_error"]=json!(err);mark_data_stale(d)});
+  update_device(&ip,|d|{d["collection_status"]=json!("error");
+   if had_pending{mark_move_failed(d,err)}
+   else{d["identify_error"]=json!(err);mark_data_stale(d)}});
   emit("collection.failed",&corr,json!({"ip":ip,"error":err,"auth_failed":true}));return}
  let parsers=state["parsers"].as_array().cloned().unwrap_or_default();
  let mut snapshots=vec![];let mut partial=false;
@@ -751,13 +809,49 @@ fn collect_device(ip:String,actor_name:String){
  let filled_tabs:Vec<String>=device_tabs.as_object()
    .map(|o|o.keys().cloned().collect()).unwrap_or_default();
  let collected_at=molecule_new::now_secs();
+ let new_group_id=group["id"].as_str().unwrap_or("").to_string();
+ let group_change=!prev_group_id.is_empty()&&new_group_id!=prev_group_id;
+ if partial&&group_change{
+  // Atomic group move: a partial collection under the NEW group does
+  // not complete the move. Old group_id/name, snapshots, tabs and
+  // identifiers stay as last-good, flagged stale, move pending.
+  // (Same-group partial keeps existing semantics below.)
+  let err=format!("collection under new group '{}' was partial     (failed command/parser) — old group '{}' and its data kept",
+    group["name"].as_str().unwrap_or(""),prev_group_name);
+  update_device(&ip,|d|{d["collection_status"]=json!("partial");
+   d["identity_status"]=json!("identified");d["identity"]=identity.clone();
+   d["identify_missing"]=json!([]);d["group_rejections"]=json!([]);
+   if pending_move(d).is_none(){
+    d["group_move_pending"]=json!({"from_group_id":prev_group_id,
+      "from_group_name":prev_group_name,"to_group_id":new_group_id,
+      "to_group_name":group["name"],"reason":match_reason,
+      "requested_at":collected_at,"error":""})}
+   mark_move_failed(d,&err)});
+  emit("collection.completed",&corr,json!({"ip":ip,
+    "group_id":prev_group_id,"attempted_group_id":new_group_id,
+    "status":status,"commands":cmds.len(),"device_tabs":filled_tabs,
+    "group_move_pending":true}));
+  emit("device.group_move_failed",&corr,json!({"ip":ip,
+    "from_group_id":prev_group_id,"from_group_name":prev_group_name,
+    "to_group_id":new_group_id,"to_group_name":group["name"],
+    "reason":match_reason,"error":err}));
+  mark_identifiers_stale(&ip);
+  return}
  update_device(&ip,|d|{d["collection_status"]=json!(status);d["identity_status"]=json!("identified");
   d["device_tabs"]=device_tabs.clone();d["last_collected_at"]=json!(collected_at);
   d["identity"]=identity.clone();d["vendor"]=identity["vendor"].clone();d["os"]=identity["os"].clone();
   d["os_version"]=identity["version"].clone();d["hardware"]=identity["hardware"].clone();
   d["group_id"]=group["id"].clone();d["group_name"]=group["name"].clone();
+  d["group_match_reason"]=json!(match_reason);
+  d["group_overlap_warning"]=json!(overlap_warning);
+  d["group_move_pending"]=json!(null);
   d["identify_missing"]=json!([]);d["group_rejections"]=json!([]);d["snapshots"]=json!(snapshots);
   d["identify_error"]=json!("");clear_data_stale(d,collected_at)});
+ if group_change||prev_group_id.is_empty(){
+  emit("device.group_changed",&corr,json!({"ip":ip,
+    "from_group_id":prev_group_id,"from_group_name":prev_group_name,
+    "to_group_id":new_group_id,"to_group_name":group["name"],
+    "reason":match_reason,"overlap_warning":overlap_warning}));}
  emit("collection.completed",&corr,json!({"ip":ip,"group_id":group["id"],"status":status,
   "commands":cmds.len(),"device_tabs":filled_tabs}));
  // Identifier index: successful collection rebuilds this device's
@@ -817,6 +911,22 @@ fn pump_collect_queue(){
    eprintln!("collect queue: could not spawn collection thread");
    if let Some(q)=lock_collect_queue().as_mut(){q.finish(&ip_on_spawn_fail)}
    return;}}}
+/// Record requested group moves before recollecting, so a failed /
+/// partial / auth / no-group collection keeps the old group and its
+/// last-good data flagged stale instead of blanking it.
+fn set_pending_moves(moves:&Value){
+ for m in moves.as_array().cloned().unwrap_or_default(){
+  let from=m["from_group_id"].as_str().unwrap_or("");
+  let to=m["to_group_id"].as_str().unwrap_or("");
+  if from.is_empty()||from==to{continue}
+  if let Some(ip)=m["ip"].as_str(){
+   let m=m.clone();
+   update_device(ip,move|d|{d["group_move_pending"]=json!({
+     "from_group_id":m["from_group_id"],
+     "from_group_name":m["from_group_name"],
+     "to_group_id":m["to_group_id"],"to_group_name":m["to_group_name"],
+     "reason":m["reason"],"requested_at":molecule_new::now_secs(),
+     "error":""})});}}}
 /// B1 bulk trigger: one collection.requeued event, then queue devices.
 fn requeue_devices(ips:Vec<String>,reason:&str,group_id:&str){
  emit("collection.requeued",&new_id("requeue"),
@@ -1075,6 +1185,40 @@ fn handle(mut stream: TcpStream, store: Store) {
               respond_json(&mut stream,200,&json!({"ok":true}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
+        if method=="POST" && path=="/api/collector/groups/preview" {
+            // Exact backend match logic, no save: GUI shows moves /
+            // stays / overlap ambiguity and asks confirm before saving.
+            // collector.write gated by required_perm above.
+            let mut st=load_collector();let mut g=body.clone();
+            if g["id"].as_str().unwrap_or("").is_empty(){
+              g["id"]=json!(new_id("grp"))}
+            let mut groups=st["groups"].as_array().cloned().unwrap_or_default();
+            if let Some(x)=groups.iter_mut().find(|x|x["id"]==g["id"]){
+              *x=g.clone()}else{groups.push(g.clone())}
+            st["groups"]=json!(groups);
+            {let gid=g["id"].as_str().unwrap_or("").to_string();
+             let mapped:Vec<String>=g["commands"].as_array().cloned()
+              .unwrap_or_default().iter()
+              .filter_map(|m|m["parser_id"].as_str().map(str::to_string))
+              .filter(|x|!x.is_empty()).collect();
+             if let Some(parsers)=st["parsers"].as_array_mut(){
+              for p in parsers{
+               if p["builtin"].as_bool()==Some(true)
+                 &&mapped.iter().any(|id|p["id"].as_str()==Some(id.as_str())){
+                if let Some(ids)=p["group_ids"].as_array_mut(){
+                 if !ids.iter().any(|x|x.as_str()==Some(gid.as_str())){
+                  ids.push(json!(gid));}}}}}}
+            molecule_new::collector::normalize_state(&mut st);
+            if let Err(e)=molecule_new::collector::validate_state(&st){
+              return respond_json(&mut stream,400,&json!({"error":e}))}
+            let pv=molecule_new::collector::group_save_preview(
+              &st,&load(),&g);
+            return respond_json(&mut stream,200,&json!({"ok":true,
+              "moves":pv["moves"],"stays":pv["stays"],
+              "ambiguous":pv["ambiguous"],"leaving":pv["leaving"],
+              "requeued":pv["recollect_ips"].as_array()
+                .map(|a|a.len()).unwrap_or(0)}));
+        }
         if method=="POST" && path=="/api/collector/groups" {
             let mut st=load_collector();let mut g=body.clone();
             if g["id"].as_str().unwrap_or("").is_empty(){g["id"]=json!(new_id("grp"))}
@@ -1105,14 +1249,66 @@ fn handle(mut stream: TcpStream, store: Store) {
               "command_parser_mapping":g["commands"].as_array().cloned().unwrap_or_default().iter().map(|m|json!({
                 "command":m["command"],"parser_id":m["parser_id"],
                 "device_tab":m["device_tab"],"field_map":m["field_map"]})).collect::<Vec<_>>() }));
-              // B1: members + stuck no_group devices recollect by
-              // themselves; no manual Re-run needed after a group edit.
+              // Members + stuck no_group + targeted would-win moves
+              // (e.g. broad-group device now in a narrower range)
+              // recollect by themselves; not a same-OS sweep.
               let gid=g["id"].as_str().unwrap_or("").to_string();
-              let ips=molecule_new::collector::recollect_after_group_save(&load(),&g);
+              let mut norm=st.clone();
+              molecule_new::collector::normalize_state(&mut norm);
+              let pv=molecule_new::collector::group_save_preview(
+                &norm,&load(),&g);
+              set_pending_moves(&pv["moves"]);
+              let ips:Vec<String>=pv["recollect_ips"].as_array()
+                .map(|a|a.iter().filter_map(|x|x.as_str()
+                  .map(str::to_string)).collect()).unwrap_or_default();
               let requeued=ips.len();
               requeue_devices(ips,"group_saved",&gid);
               respond_json(&mut stream,200,&json!({"ok":true,"group":g,
-                "warnings":warnings,"requeued":requeued}))}
+                "warnings":warnings,"requeued":requeued,
+                "moves":pv["moves"],"ambiguous":pv["ambiguous"],
+                "leaving":pv["leaving"]}))}
+             Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
+        }
+        if method=="POST" && path=="/api/collector/groups/restore-defaults" {
+            // Explicit only: load/normalize never resurrects deleted
+            // groups. Adds missing builtin defaults, keeps existing
+            // groups/parsers, then recollects stuck no_group devices.
+            // collector.write gated by required_perm above.
+            let mut st=load_collector();
+            let added=molecule_new::collector::restore_default_groups(&mut st);
+            return match save_collector(&st){Ok(warnings)=>{
+              emit("device_groups.defaults_restored",&new_id("group"),
+                json!({"added":added,"added_count":added.len()}));
+              // Stuck no_group + targeted would-win moves into the
+              // restored defaults; existing groups untouched.
+              let devs=load();let mut ips:Vec<String>=vec![];
+              let mut moves:Vec<Value>=vec![];
+              let mut ambiguous:Vec<Value>=vec![];
+              for gid in &added{
+               if let Some(g)=st["groups"].as_array()
+                 .and_then(|a|a.iter().find(|x|x["id"].as_str()
+                   ==Some(gid.as_str()))){
+                let pv=molecule_new::collector::group_save_preview(
+                  &st,&devs,g);
+                for m in pv["moves"].as_array().cloned().unwrap_or_default(){
+                  if !moves.iter().any(|x|x["ip"]==m["ip"]){
+                    moves.push(m)}}
+                for m in pv["ambiguous"].as_array().cloned()
+                  .unwrap_or_default(){
+                  if !ambiguous.iter().any(|x|x["ip"]==m["ip"]){
+                    ambiguous.push(m)}}
+                for ip in pv["recollect_ips"].as_array()
+                  .cloned().unwrap_or_default(){
+                  if let Some(ip)=ip.as_str(){
+                    if !ips.contains(&ip.to_string()){
+                      ips.push(ip.to_string())}}}}}
+              set_pending_moves(&json!(moves));
+              let requeued=ips.len();
+              requeue_devices(ips,"default_groups_restored","");
+              respond_json(&mut stream,200,&json!({"ok":true,
+                "added":added,"added_count":added.len(),
+                "warnings":warnings,"requeued":requeued,
+                "moves":moves,"ambiguous":ambiguous}))}
              Err(e)=>respond_json(&mut stream,400,&json!({"error":e}))};
         }
         if method=="POST" && path=="/api/collector/groups/delete" {

@@ -95,6 +95,16 @@ Parsers appears in its dropdown without clicking Edit again
   stuck in **Unidentified Devices** with the raw output per command:
   select text to create a regex, fix it, save, and the device
   re-runs into its group. No group commands run while stuck.
+  Identified-but-no-group is a separate state (not regex-stuck):
+  Devices/detail/Unidentified show "stuck — no group" with the
+  reason — explicitly "no Device Group has been created yet" when
+  the group list is empty — and `collector.write` users get
+  **Create Device Group for <OS>** (prefilled All <OS>, identity
+  vendor/OS tag, model `*`, priority 100, suggested built-in
+  identity commands pre-mapped parser/tab/fields; brand-new-group
+  save retains and server-assigns those built-in parsers) and
+  **Restore default groups** when empty. Viewer/L1 see no buttons.
+  Device Groups + Discovery warn "No Device Groups yet" while empty.
   Authentication failure stops collection immediately (one password
   prompt) to avoid device lockouts.
 - **Device Groups** (`2 · Device Groups — Edit: command → parser → device tab`):
@@ -122,14 +132,22 @@ Parsers appears in its dropdown without clicking Edit again
   field (vendor is derived from the OS tag), so vendor mismatch
   never rejects a group whose OS tag matches exactly; vendor only
   gates tag-less groups and otherwise is a specificity tie-breaker.
-  Specificity at equal priority: hardware regex > exact model >
-  glob model > version regex > bounded version range > OS tag >
-  vendor (Catalyst 9300 beats generic All IOS-XE; an exact-model
-  group beats `model *`). When nothing matches, `device.no_group`
-  carries the identity plus per-group rejection reasons
-  (disabled/model/version/os_tag/vendor/regex), also stored on the
-  device as `group_rejections` and cleared on successful collection;
-  `no_group` also clears the stale `group_id`/`group_name`.
+  **Overlapping groups**: priority (lowest) first; at equal
+  priority hardware/model specificity, then narrower contained
+  version range (14–14.5 beats 13–15 for 14.2 at same model;
+  13.5 stays broad), then version regex > bounded range > OS tag >
+  vendor (Catalyst 9300 beats generic All IOS-XE; exact model beats
+  `model *`). Partial-overlap ranges (neither contains the other)
+  and exact ties at equal priority/specificity are ambiguous: no
+  silent steal — current group kept (else first tied),
+  `group_overlap_warning` shown, explicit priority resolves it.
+  `group_match_reason` explains why a device is in its group.
+  When nothing matches, `device.no_group` carries identity,
+  `groups_total`, explicit `reason` (empty-list wording above) and
+  per-group rejection reasons, also stored as `group_rejections`
+  and cleared on successful collection; `no_group` also clears the
+  stale `group_id`/`group_name` (unless a requested group move is
+  pending — then old group/data stay, see below).
 - **Collection**: group commands run over SSH (direct, or nested SSH
   through the jump host; device secret never in argv). Raw snapshots
   are secret-redacted before storage (size + SHA-256 of the redacted
@@ -148,9 +166,26 @@ Parsers appears in its dropdown without clicking Edit again
   Firewall state auto-columns); `collection.completed` lists filled
   tabs. Outputs pair to commands by name, not position (missing
   output = failed snapshot + `partial`); `/internal/collect` returns
-  exactly one entry per command on every path. **Group save/delete
-  requeues member devices only** (plus stuck no-group on save; never
-  same-OS-tag devices in other groups) through a
+  exactly one entry per command on every path. **Group save**
+  requeues members + stuck no-group + targeted would-move devices
+  (stored identity would now win into the saved group; never a
+  same-OS sweep); delete requeues former members. GUI save first
+  calls `POST /api/collector/groups/preview` (same match logic,
+  `collector.write`) and confirms MOVE/STAY/LEAVE/AMBIGUOUS +
+  data consequence before saving when anything moves; save
+  response carries `moves`/`ambiguous`/`leaving`/`requeued`.
+  **Restore default groups**
+  (`POST /api/collector/groups/restore-defaults`, explicit only,
+  never on load) adds only missing built-in defaults, never
+  overwrites/deletes existing groups/parsers, emits
+  `device_groups.defaults_restored`, recollects stuck/would-move.
+  **Atomic group move**: only a `done` collection under the new
+  group switches group/snapshots/tabs/identifiers together (old
+  latest snapshots replaced, no history) + `device.group_changed`;
+  error/auth/no-group/`partial` under the new group keeps old
+  group + last-good data stale with `group_move_pending` +
+  `device.group_move_failed`. Same-group partial unchanged.
+  Recollection runs through a
   queue capped at 4 concurrent collections, one in-flight per device,
   rerun-after-finish as the triggering user if a trigger lands
   mid-collection, one `collection.requeued` event per bulk trigger.
@@ -201,8 +236,9 @@ Parsers appears in its dropdown without clicking Edit again
   Events: `collection.started/completed/failed/skipped`,
   `collection.requeued`,
   `device.identified`, `device.unidentified`, `device.no_group`,
+  `device.group_changed`, `device.group_move_failed`,
   `identify.updated`, `device_group.saved/deleted`,
-  `parser.created/deleted`.
+  `device_groups.defaults_restored`, `parser.created/deleted`.
 
 ## Lab test (2026-12-18, lab k3s `192.168.1.18:30880`)
 

@@ -261,8 +261,19 @@ stuck on `running` after the backend completes; polling only
 re-renders when the visible data changed and preserves expanded
 command outputs, the selected sub-tab and scroll position. A stuck
 device never counts as identified: the list shows captured
-vendor/OS/hardware plus missing-field chips, a no-group device says
-"no matching Device Group" with the first rejection reason, and an
+vendor/OS/hardware plus missing-field chips. An identified device
+with no matching group is **not** regex-stuck: it says "stuck — no
+group" with the rejection reason (or "no Device Group has been
+created yet" when there are no groups at all — never an empty
+reason), and users with `collector.write` get **Create Device Group
+for <OS>** (prefilled All <OS>, identity vendor/OS tag, model `*`,
+priority 100, suggested built-in identity commands pre-mapped with
+parser/tab/field linking; saving a brand-new group keeps those
+built-in parsers and assigns them to the group) plus, when no groups
+exist, **Restore default groups**. The same banner/buttons appear in
+device detail and Unidentified Devices; Viewer/L1 see neither button
+and are told to ask a collector-write user. No group commands run
+while no-group. An
 error device shows its `identify_error` under the pill and as a
 detail banner. Stuck/error pills are red, partial/running amber.
 Re-run needs `collector.run`, Remove needs `device.remove`
@@ -315,11 +326,26 @@ entry per requested command on every path (direct, jump, mid-list
 failure, auth stop — remaining commands are marked not-run, never
 retried with more logins).
 **Saving or deleting a Device Group recollects its devices by
-itself** — only members, plus stuck `no_group` devices on save (new
-rules may match them), former members on delete (they re-match or
-land in no-group with rejection reasons). Same-OS-tag devices in
-other groups are **not** recollected: saving "All IOS-XE" does not
-SSH into every IOS-XE device. At most **4 collections run at
+itself** — members, stuck `no_group` devices on save, former members
+on delete, and **targeted would-move devices**: a device in another
+group whose stored identity would now win into the saved group (e.g.
+a new narrower version range) is recollected and moves without a
+manual Re-run. Same-OS-tag devices that would not move are **not**
+recollected: saving "All IOS-XE" does not SSH into every IOS-XE
+device. Before saving, the GUI calls
+`POST /api/collector/groups/preview` (exact backend match logic,
+`collector.write`) and, when devices move/leave or overlap is
+ambiguous, shows a confirmation listing MOVE/STAY/LEAVE/AMBIGUOUS
+devices with reasons and the data consequence; cancelling saves
+nothing. The save response carries `moves`/`ambiguous`/`leaving`/
+`requeued`. **Restore default groups**
+(`POST /api/collector/groups/restore-defaults`, `collector.write`,
+explicit click only — never on load, deleting every group may be
+deliberate) adds only missing built-in default groups, never
+overwrites/deletes existing groups or parsers, emits
+`device_groups.defaults_restored`, and recollects stuck no-group
+plus would-move devices. Device Groups and Discovery show a "No
+Device Groups yet" warning while the list is empty. At most **4 collections run at
 once** (the rest show `queued`); one in-flight collection per device,
 and a trigger arriving while a device is already collecting runs it
 once more afterwards, attributed to the user who triggered it,
@@ -333,7 +359,19 @@ good snapshots/`device_tabs` but sets `data_stale:true` +
 `last_good_collected_at`; the device page banners "Showing data from
 the last successful collection on <date>" and greys the tables, and
 `no_group` clears the stale `group_id`/`group_name`. The next
-successful collection clears `data_stale`.
+successful collection clears `data_stale`. **Group moves are
+atomic**: identity is unchanged; only a successful (`done`)
+collection under the new group switches `group_id`/`group_name`,
+snapshots, `device_tabs` and identifiers/topology together (old
+latest snapshots are replaced — no snapshot history is kept) and
+emits `device.group_changed` (from/to/reason). If a requested move
+collection errors, auth-fails, lands no-group, or is `partial`
+under the new group, the move does **not** complete: the old group
+and last-good snapshots/tabs/identifiers stay, flagged stale, with
+`group_move_pending` showing the target and failure reason, and
+`device.group_move_failed` is emitted. Same-group `partial` keeps
+its existing semantics (new snapshots/tabs stored, identifiers
+stale).
 Mappings saved before field linking existed auto-link with the
 suggested tab/fields on load. The parser dropdown only lists parsers saved to that group; a parser
 saved in TextFSM Parsers appears in the still-open Edit dropdown on
@@ -363,12 +401,24 @@ State persists in Postgres `collector_state` (or `collector.json` file
 fallback); snapshots/identity live on the device record. Events:
 collection.started/completed/failed/skipped, collection.requeued,
 device.identified,
-device.unidentified, device.no_group, identify.updated,
-device_group.saved/deleted, parser.created/deleted.
+device.unidentified, device.no_group, device.group_changed,
+device.group_move_failed, identify.updated,
+device_group.saved/deleted, device_groups.defaults_restored,
+parser.created/deleted.
 
 Collector safety (bug-fix round):
-- Group match is by specificity (hardware regex > exact/glob model >
-  version regex > bounded version range > OS tag > vendor): Catalyst
+- **Overlapping groups**: explicit priority (lowest) wins first.
+  At equal priority: hardware/model specificity, then the **narrower
+  contained version range** (IOS 14–14.5 model 2960 beats IOS 13–15
+  model 2960 for a 14.2 device; 13.5 stays in the broad group), then
+  version regex > bounded range > OS tag > vendor. Partially
+  overlapping ranges where neither contains the other, and exact
+  ties, at equal priority/specificity are **ambiguous**: the device
+  is not silently stolen — its current group is kept (otherwise the
+  first tied group), `group_overlap_warning` is shown in Devices,
+  and the fix is an explicit priority. Devices list/detail show
+  `group_match_reason` ("why: narrower version range …" /
+  "priority 10 beats 100 …"). Catalyst
   9300 (`C9300` + `17.x`) beats generic All IOS-XE and an exact-model
   group beats a generic `model *` group, regardless of group order;
   already-seeded empty Catalyst regexes are repaired on load (user
@@ -377,9 +427,12 @@ Collector safety (bug-fix round):
   lab router (vendor `Drones`, os_tag `eos`, model `DRN-7050X`,
   version `0.1`) matches the EOS group despite its stored vendor
   `Arista`; vendor only gates groups with no OS tag. When nothing
-  matches, `device.no_group` carries the identity plus per-group
-  rejection `reasons` (disabled/model/version/os_tag/vendor/regex),
-  also stored on the device as `group_rejections`.
+  matches, `device.no_group` carries the identity, `groups_total`,
+  an explicit `reason` ("no Device Group has been created yet …"
+  when the group list is empty, else "no matching Device Group")
+  plus per-group rejection `reasons`
+  (disabled/model/version/os_tag/vendor/regex), also stored on the
+  device as `group_rejections`.
 - Device-store mutations are serialized (lock + single-row Postgres
   upsert, unique temp files); one in-flight collection per device, so
   parallel imports cannot overwrite each other's identity/snapshots.

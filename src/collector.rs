@@ -185,16 +185,22 @@ pub fn evaluate_rule(rule:&Value,raw:&str)->(bool,Value,Vec<String>){
 /// — a Drones EOS lab router (vendor Drones, os_tag eos) belongs in the
 /// EOS group. Vendor only gates groups with no OS tag, and otherwise is
 /// a specificity tie-breaker.
-fn evaluate_group(g:&Value,identity:&Value)->(Vec<String>,(i32,i32,i32,i32,i32,i32)){
- let ver_cmp=|a:&str,b:&str|{let n=|x:&str|x.split(|c:char|!c.is_ascii_digit())
+pub fn version_cmp(a:&str,b:&str)->std::cmp::Ordering{
+ let n=|x:&str|x.split(|c:char|!c.is_ascii_digit())
    .filter(|p|!p.is_empty()).filter_map(|p|p.parse::<u64>().ok()).collect::<Vec<_>>();
-  let (x,y)=(n(a),n(b));for i in 0..x.len().max(y.len()){
-   match x.get(i).unwrap_or(&0).cmp(y.get(i).unwrap_or(&0)){
-    std::cmp::Ordering::Equal=>continue,o=>return o}}std::cmp::Ordering::Equal};
- let glob_match=|pat:&str,val:&str|{if pat.is_empty()||pat=="*"{return true}
-  let re=pat.split('*').map(regex::escape).collect::<Vec<_>>().join(".*");
-  regex::RegexBuilder::new(&format!("^{re}$")).case_insensitive(true).build()
-   .map(|r|r.is_match(val)).unwrap_or(false)};
+ let (x,y)=(n(a),n(b));
+ for i in 0..x.len().max(y.len()){
+  match x.get(i).unwrap_or(&0).cmp(y.get(i).unwrap_or(&0)){
+   std::cmp::Ordering::Equal=>continue,o=>return o}}
+ std::cmp::Ordering::Equal}
+pub fn glob_match(pat:&str,val:&str)->bool{
+ if pat.is_empty()||pat=="*"{return true}
+ let re=pat.split('*').map(regex::escape).collect::<Vec<_>>().join(".*");
+ regex::RegexBuilder::new(&format!("^{re}$")).case_insensitive(true).build()
+  .map(|r|r.is_match(val)).unwrap_or(false)}
+fn evaluate_group(g:&Value,identity:&Value)->(Vec<String>,(i32,i32,i32,i32,i32,i32)){
+ let ver_cmp=version_cmp;
+ let glob_match=glob_match;
  let field=|k:&str|identity[k].as_str().unwrap_or("").trim();
  let (vendor_id,hardware,ver)=(field("vendor"),field("hardware"),field("version"));
  // Identity os_tag wins; fall back to the raw OS string ("eos").
@@ -234,26 +240,126 @@ fn evaluate_group(g:&Value,identity:&Value)->(Vec<String>,(i32,i32,i32,i32,i32,i
 /// Why every group rejected this identity (eligible groups omitted).
 /// Emitted with device.no_group so Logs explain the stuck device instead
 /// of only naming its OS tag.
+pub const NO_DEVICE_GROUP_CREATED:&str=
+ "no Device Group has been created yet — create a Device Group for this OS (or restore the default groups), then this identified device will move into it and collect";
 pub fn group_rejections(state:&Value,identity:&Value)->Value{
+ // Empty groups is not a regex problem and not "every group rejected":
+ // say so explicitly, or Logs/UI show an empty reason and tell the
+ // user to fix a regex that already filled every identity field.
+ if state["groups"].as_array().map(|a|a.is_empty()).unwrap_or(true){
+  return json!([{"group_id":"","group_name":"",
+    "reasons":[NO_DEVICE_GROUP_CREATED]}])}
  let mut out=vec![];
  for g in state["groups"].as_array().cloned().unwrap_or_default(){
   let (reasons,_)=evaluate_group(&g,identity);
   if !reasons.is_empty(){
    out.push(json!({"group_id":g["id"],"group_name":g["name"],"reasons":reasons}))}}
  json!(out)}
-pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
+fn range_bounds(g:&Value)->(String,String){
+ (g["min_version"].as_str().unwrap_or("").trim().to_string(),
+  g["max_version"].as_str().unwrap_or("").trim().to_string())}
+fn range_label(g:&Value)->String{
+ let (min,max)=range_bounds(g);
+ format!("{}–{}",if min.is_empty(){"any"}else{&min},
+   if max.is_empty(){"any"}else{&max})}
+/// Does range a fully contain range b? Empty bound = unbounded.
+fn range_contains(a:&Value,b:&Value)->bool{
+ let (amin,amax)=range_bounds(a);let (bmin,bmax)=range_bounds(b);
+ let lo=amin.is_empty()||(!bmin.is_empty()
+   &&version_cmp(&amin,&bmin)!=std::cmp::Ordering::Greater);
+ let hi=amax.is_empty()||(!bmax.is_empty()
+   &&version_cmp(&amax,&bmax)!=std::cmp::Ordering::Less);
+ lo&&hi}
+fn range_narrower(a:&Value,b:&Value)->bool{
+ range_contains(b,a)&&!range_contains(a,b)}
+fn range_partial_overlap(a:&Value,b:&Value)->bool{
+ !range_contains(a,b)&&!range_contains(b,a)}
+type Spec=(i32,i32,i32,i32,i32,i32);
+/// Greater = a is the better match. Order: explicit priority (lowest),
+/// hardware/model specificity, narrower contained version range, then
+/// version regex / bounded range / OS tag / vendor specificity.
+/// Partially overlapping ranges decide nothing here; if everything
+/// else also ties the pair is ambiguous (see match_group_explain).
+fn compare_candidates(a:(&Value,Spec),b:(&Value,Spec))->std::cmp::Ordering{
+ use std::cmp::Ordering::*;
+ let pa=a.0["priority"].as_i64().unwrap_or(100);
+ let pb=b.0["priority"].as_i64().unwrap_or(100);
+ if pa!=pb{return pb.cmp(&pa)}
+ if a.1.0!=b.1.0{return a.1.0.cmp(&b.1.0)}
+ if a.1.1!=b.1.1{return a.1.1.cmp(&b.1.1)}
+ if range_narrower(a.0,b.0){return Greater}
+ if range_narrower(b.0,a.0){return Less}
+ if a.1.2!=b.1.2{return a.1.2.cmp(&b.1.2)}
+ if a.1.3!=b.1.3{return a.1.3.cmp(&b.1.3)}
+ if a.1.4!=b.1.4{return a.1.4.cmp(&b.1.4)}
+ a.1.5.cmp(&b.1.5)}
+pub struct GroupMatch<'a>{
+ pub group:&'a Value,
+ pub reason:String,
+ pub ambiguous:Vec<Value>,
+ pub warning:String}
+/// Match with explanation. Overlapping groups: priority first, then
+/// hardware/model, then narrower contained version range (14–14.5
+/// beats 13–15 at same priority/model), then remaining specificity.
+/// Exact ties and partially overlapping ranges at equal
+/// priority/specificity are ambiguous: the device is NOT silently
+/// stolen — its current group wins if it is among the tied groups,
+/// otherwise the first tied group in state order — and a warning
+/// says to set an explicit priority to resolve it.
+pub fn match_group_explain<'a>(state:&'a Value,identity:&Value,
+    current_group_id:&str)->Option<GroupMatch<'a>>{
  let groups=state["groups"].as_array()?;
- // Lowest priority number wins; at equal priority the most specific
- // group wins (exact model DRN-7050X beats generic All EOS model *,
- // Catalyst 9300 beats All IOS-XE) regardless of group order.
- let mut best:Option<(&Value,i64,(i32,i32,i32,i32,i32,i32))>=None;
- for g in groups{
-  let (reasons,spec)=evaluate_group(g,identity);
-  if !reasons.is_empty(){continue}
-  let priority=g["priority"].as_i64().unwrap_or(100);
-  if best.map(|(_,p,s)|priority<p||(priority==p&&spec>s)).unwrap_or(true){
-   best=Some((g,priority,spec))}}
- best.map(|(g,_,_)|g)}
+ let eligible:Vec<(&Value,Spec)>=groups.iter()
+  .filter_map(|g|{let (reasons,spec)=evaluate_group(g,identity);
+    if reasons.is_empty(){Some((g,spec))}else{None}}).collect();
+ if eligible.is_empty(){return None}
+ // Maximal candidates: nobody strictly better than them.
+ let maximal:Vec<(&Value,Spec)>=eligible.iter().cloned().filter(|c|
+   !eligible.iter().any(|o|compare_candidates(*o,*c)
+     ==std::cmp::Ordering::Greater)).collect();
+ let chosen=maximal.iter()
+  .find(|(g,_)|g["id"].as_str()==Some(current_group_id))
+  .cloned().unwrap_or(maximal[0]);
+ let ambiguous:Vec<Value>=if maximal.len()>1{
+   maximal.iter().map(|(g,_)|json!({"group_id":g["id"],
+     "group_name":g["name"],
+     "priority":g["priority"].as_i64().unwrap_or(100),
+     "min_version":g["min_version"],"max_version":g["max_version"]}))
+    .collect()}else{vec![]};
+ let (reason,warning)=if maximal.len()>1{
+   let partial=maximal.iter().any(|(g,_)|*g!=chosen.0
+     &&range_partial_overlap(g,chosen.0));
+   let names=maximal.iter()
+     .filter_map(|(g,_)|g["name"].as_str()).collect::<Vec<_>>().join(", ");
+   let kept=if chosen.0["id"].as_str()==Some(current_group_id)
+     &&!current_group_id.is_empty(){"kept current group"}
+    else{"kept first group"};
+   let why=if partial{"partially overlapping version ranges"}
+     else{"exact tie"};
+   (format!("{why} ({names}) — {kept} '{}'; set an explicit priority to resolve",
+      chosen.0["name"].as_str().unwrap_or("")),
+    format!("overlap ambiguity: {why} between {names} at the same priority/specificity — {kept}; set an explicit priority (lowest wins) to resolve"))}
+  else if eligible.len()==1{("only matching group".to_string(),String::new())}
+  else{
+   // Best runner-up explains why the winner won.
+   let runner=eligible.iter().filter(|(g,_)|*g!=chosen.0)
+     .max_by(|a,b|compare_candidates(**a,**b)
+       .then_with(||std::cmp::Ordering::Equal)).unwrap();
+   let pa=chosen.0["priority"].as_i64().unwrap_or(100);
+   let pb=runner.0["priority"].as_i64().unwrap_or(100);
+   let rname=runner.0["name"].as_str().unwrap_or("");
+   let reason=if pa!=pb{
+     format!("priority {pa} beats {pb} ('{rname}')")}
+    else if chosen.1.0!=runner.1.0||chosen.1.1!=runner.1.1{
+     format!("more specific hardware/model than '{rname}'")}
+    else if range_narrower(chosen.0,runner.0){
+     format!("narrower version range {} inside {} ('{rname}')",
+       range_label(chosen.0),range_label(runner.0))}
+    else{format!("more specific rule than '{rname}'")};
+   (reason,String::new())};
+ Some(GroupMatch{group:chosen.0,reason,ambiguous,warning})}
+pub fn match_group<'a>(state:&'a Value,identity:&Value)->Option<&'a Value>{
+ match_group_explain(state,identity,"").map(|m|m.group)}
 /// Repair already-seeded state: Catalyst 9300 shipped with empty regexes and
 /// could never win. Fill them only when still empty (user edits are kept).
 pub fn normalize_state(state:&mut Value){
@@ -800,18 +906,73 @@ pub fn pair_outputs(mappings:&[Value],outputs:&[Value])->Vec<(Value,Value)>{
     .unwrap_or_else(||json!({"command":cmd,"ok":false,"raw":"",
       "auth_failed":false,"error":"no output returned"}));
   (m.clone(),out)}).collect()}
-/// B1: devices to recollect after a group save — only its members and
-/// stuck no_group devices the new rules may now match. Deliberately NOT
-/// every identified device with the group's OS tag: saving "All IOS-XE"
-/// must not SSH into every IOS-XE device in other groups.
-pub fn recollect_after_group_save(devices:&[Value],group:&Value)->Vec<String>{
- let group_id=group["id"].as_str().unwrap_or("");
- devices.iter().filter(|d|
-   d["group_id"].as_str()==Some(group_id)
-   ||(d["collection_status"].as_str()==Some("stuck")
-     &&d["identify_missing"].as_array().map(|a|
-       a.iter().any(|x|x.as_str()==Some("device_group"))).unwrap_or(false)))
-  .filter_map(|d|d["ip"].as_str().map(str::to_string)).collect()}
+/// Impact preview for saving `saved` (state must already contain the
+/// candidate group): which known devices move into it, stay, leave it,
+/// or are overlap-ambiguous. Computed from stored identities with the
+/// exact match logic, so GUI preview and backend recollect agree.
+/// `recollect_ips` = current members + stuck no_group + targeted
+/// would-win moves — never a same-OS sweep.
+pub fn group_save_preview(state:&Value,devices:&[Value],saved:&Value)->Value{
+ let gid=saved["id"].as_str().unwrap_or("");
+ let (mut moves,mut stays,mut ambiguous,mut leaving,mut ips)
+   =(vec![],vec![],vec![],vec![],vec![]);
+ for d in devices{
+  let ip=d["ip"].as_str().unwrap_or("");if ip.is_empty(){continue}
+  let cur=d["group_id"].as_str().unwrap_or("");
+  let stuck_no_group=d["collection_status"].as_str()==Some("stuck")
+    &&d["identify_missing"].as_array().map(|a|a.iter()
+      .any(|x|x.as_str()==Some("device_group"))).unwrap_or(false);
+  let identity=&d["identity"];
+  let known=identity.is_object()
+    &&(!identity["os_tag"].as_str().unwrap_or("").is_empty()
+      ||!identity["vendor"].as_str().unwrap_or("").is_empty());
+  let outcome=if known{match_group_explain(state,identity,cur)}else{None};
+  let entry=|to_id:&str,to_name:&str,reason:&str|json!({
+    "ip":ip,"hostname":d["hostname"],
+    "from_group_id":cur,"from_group_name":d["group_name"],
+    "to_group_id":to_id,"to_group_name":to_name,"reason":reason});
+  let mut recollect=cur==gid||stuck_no_group;
+  match &outcome{
+   Some(m)=>{
+    let winner=m.group["id"].as_str().unwrap_or("");
+    let wname=m.group["name"].as_str().unwrap_or("");
+    if winner==gid&&cur!=gid{
+      moves.push(entry(gid,saved["name"].as_str().unwrap_or(""),&m.reason));
+      recollect=true}
+    else if cur==gid&&winner==gid{
+      stays.push(entry(gid,wname,&m.reason))}
+    else if cur==gid{
+      leaving.push(entry(winner,wname,&m.reason))}
+    else if evaluate_group(saved,identity).0.is_empty(){
+      // Matches the saved group but another group still wins: stays.
+      stays.push(entry(cur,d["group_name"].as_str().unwrap_or(""),
+        &format!("stays: {wname} wins ({})",m.reason)))}
+    else if !cur.is_empty()
+      &&saved["os_tag"].as_str().unwrap_or("")
+        .eq_ignore_ascii_case(identity["os_tag"].as_str().unwrap_or(""))
+      &&glob_match(saved["model"].as_str().unwrap_or("*"),
+        identity["hardware"].as_str().unwrap_or("")){
+      // Same OS/model population but outside the saved rule (e.g.
+      // 13.5 vs narrow 14-14.5): explicitly stays where it is.
+      stays.push(entry(cur,d["group_name"].as_str().unwrap_or(""),
+        &format!("stays in {wname}: outside saved group rule")))}
+    if m.ambiguous.iter().any(|a|a["group_id"].as_str()==Some(gid)){
+      let mut e=entry(winner,wname,&m.reason);
+      e["ambiguous_groups"]=json!(m.ambiguous);
+      e["warning"]=json!(m.warning);
+      ambiguous.push(e)}}
+   None=>{
+    if cur==gid&&known{
+      leaving.push(entry("","no matching Device Group",
+        "saved group no longer matches this identity"))}}}
+  if recollect&&!ips.contains(&ip.to_string()){ips.push(ip.to_string())}}
+ json!({"moves":moves,"stays":stays,"ambiguous":ambiguous,
+   "leaving":leaving,"recollect_ips":ips})}
+pub fn recollect_after_group_save(state:&Value,devices:&[Value],
+    group:&Value)->Vec<String>{
+ group_save_preview(state,devices,group)["recollect_ips"].as_array()
+  .map(|a|a.iter().filter_map(|x|x.as_str().map(str::to_string)).collect())
+  .unwrap_or_default()}
 /// B1: devices to recollect after group deletion — only former members,
 /// so they re-match another group or land in no_group with reasons.
 /// Same-OS-tag devices in other groups are not logged into.
@@ -819,6 +980,38 @@ pub fn recollect_after_group_delete(devices:&[Value],deleted:&[String])->Vec<Str
  devices.iter().filter(|d|
    d["group_id"].as_str().map(|g|deleted.iter().any(|x|x==g)).unwrap_or(false))
   .filter_map(|d|d["ip"].as_str().map(str::to_string)).collect()}
+/// Explicit "Restore default groups": add only builtin default groups
+/// whose id is missing. Never overwrites/deletes existing groups or
+/// parsers, and never runs on load (deleting every group is a valid
+/// deliberate state). Builtin parsers mapped by a restored group are
+/// (re)assigned to it. Returns ids actually added.
+pub fn restore_default_groups(state:&mut Value)->Vec<String>{
+ let (defaults,builtin_parsers)=crate::builtin::builtin_groups_parsers();
+ if !state["groups"].is_array(){state["groups"]=json!([])}
+ if !state["parsers"].is_array(){state["parsers"]=json!([])}
+ // Builtin parsers are read-only/shareable; make sure they exist.
+ if let Some(parsers)=state["parsers"].as_array_mut(){
+  for b in &builtin_parsers{
+   if !parsers.iter().any(|x|x["id"]==b["id"]){parsers.push(b.clone())}}}
+ let mut added=vec![];
+ for g in defaults{
+  let gid=g["id"].as_str().unwrap_or("").to_string();
+  if gid.is_empty()
+    ||state["groups"].as_array().map(|a|a.iter().any(|x|x["id"].as_str()==Some(&gid))).unwrap_or(false){
+   continue}
+  let mapped:Vec<String>=g["commands"].as_array().cloned().unwrap_or_default()
+   .iter().filter_map(|m|m["parser_id"].as_str().map(str::to_string))
+   .filter(|x|!x.is_empty()).collect();
+  if let Some(parsers)=state["parsers"].as_array_mut(){
+   for parser in parsers{
+    if mapped.iter().any(|id|parser["id"].as_str()==Some(id.as_str())){
+     if !parser["group_ids"].is_array(){parser["group_ids"]=json!([])}
+     if let Some(ids)=parser["group_ids"].as_array_mut(){
+      if !ids.iter().any(|x|x.as_str()==Some(gid.as_str())){
+       ids.push(json!(gid));}}}}}
+  if let Some(groups)=state["groups"].as_array_mut(){groups.push(g)}
+  added.push(gid)}
+ added}
 pub fn validate_state(state:&Value)->Result<(),String>{
  for (label,key) in [("Identify rule","identify"),("Device Group","groups"),("parser","parsers")]{
   let mut seen=HashSet::new();
@@ -1400,7 +1593,8 @@ interface GigabitEthernet1/0/1";
    json!({"ip":"10.0.0.4","group_id":"","collection_status":"stuck",
      "identify_missing":["version"]}),
    json!({"ip":"10.0.0.5","group_id":"g1","collection_status":"error"})];
-  assert_eq!(recollect_after_group_save(&devs,
+  let st=json!({"groups":[{"id":"g1","os_tag":"eos","enabled":true}]});
+  assert_eq!(recollect_after_group_save(&st,&devs,
       &json!({"id":"g1","os_tag":"eos"})),
     vec!["10.0.0.1","10.0.0.3","10.0.0.5"]);
   // Same OS tag but another group: NOT recollected on save or delete —
@@ -1410,12 +1604,72 @@ interface GigabitEthernet1/0/1";
     "identity":{"os_tag":"ios-xe"}}),
    json!({"ip":"10.0.0.7","group_id":"g9","collection_status":"done",
     "identity":{"os_tag":"ios-xe"}})];
-  assert_eq!(recollect_after_group_save(&devs2,
+  // other/g9 tie exactly: current group kept, no silent steal.
+  let st2=json!({"groups":[
+    {"id":"other","os_tag":"ios-xe","enabled":true,"priority":100},
+    {"id":"g9","os_tag":"ios-xe","enabled":true,"priority":100}]});
+  assert_eq!(recollect_after_group_save(&st2,&devs2,
       &json!({"id":"g9","os_tag":"ios-xe"})),vec!["10.0.0.7"]);
   assert_eq!(recollect_after_group_delete(&devs,&["g1".into(),"g2".into()]),
     vec!["10.0.0.1","10.0.0.2","10.0.0.5"]);
   assert_eq!(recollect_after_group_delete(&devs2,&["g9".into()]),
     vec!["10.0.0.7"]);}
+ #[test]fn overlapping_groups_narrower_priority_ambiguity(){
+  let grp=|id:&str,min:&str,max:&str,prio:i64|json!({"id":id,"name":id,
+    "vendor":"Cisco","os_tag":"ios-xe","model":"2960","enabled":true,
+    "priority":prio,"min_version":min,"max_version":max,"commands":[]});
+  let id14=json!({"vendor":"Cisco","os":"IOS-XE","os_tag":"ios-xe",
+    "version":"14.2","hardware":"2960"});
+  // Broad 13-15 exists first; narrow 14-14.5 same priority/model wins
+  // for 14.2 (narrower contained range), broad keeps 13.5.
+  let st=json!({"groups":[grp("broad","13","15",100),
+    grp("narrow","14","14.5",100)]});
+  let m=match_group_explain(&st,&id14,"broad").unwrap();
+  assert_eq!(m.group["id"],"narrow");
+  assert!(m.reason.contains("narrower version range 14–14.5"),"{}",m.reason);
+  assert!(m.ambiguous.is_empty()&&m.warning.is_empty());
+  let id13=id14.clone();let mut id13=id13;id13["version"]=json!("13.5");
+  assert_eq!(match_group(&st,&id13).unwrap()["id"],"broad");
+  // Explicit priority overrides narrowness.
+  let st=json!({"groups":[grp("broad","13","15",10),
+    grp("narrow","14","14.5",100)]});
+  let m=match_group_explain(&st,&id14,"narrow").unwrap();
+  assert_eq!(m.group["id"],"broad");
+  assert!(m.reason.contains("priority 10 beats 100"),"{}",m.reason);
+  // Partial overlap, neither contains the other: ambiguous, current
+  // group kept (no silent steal), warning demands a priority.
+  let st=json!({"groups":[grp("a","13","14.5",100),
+    grp("b","14","15",100)]});
+  let m=match_group_explain(&st,&id14,"a").unwrap();
+  assert_eq!(m.group["id"],"a");
+  assert_eq!(m.ambiguous.len(),2);
+  assert!(m.warning.contains("partially overlapping"),"{}",m.warning);
+  assert!(m.warning.contains("priority"),"{}",m.warning);
+  // Same ambiguity with no current group: first deterministically.
+  assert_eq!(match_group(&st,&id14).unwrap()["id"],"a");
+  // Exact tie: ambiguous, current kept.
+  let st=json!({"groups":[grp("a","13","15",100),
+    grp("b","13","15",100)]});
+  let m=match_group_explain(&st,&id14,"b").unwrap();
+  assert_eq!(m.group["id"],"b");
+  assert!(m.warning.contains("exact tie"),"{}",m.warning);
+  // Preview/recollect: 14.2 in broad moves to narrow, 13.5 stays,
+  // unrelated same-OS device in another winning group untouched.
+  let st=json!({"groups":[grp("broad","13","15",100),
+    grp("narrow","14","14.5",100)]});
+  let devs=vec![
+   json!({"ip":"10.0.0.1","hostname":"sw14","group_id":"broad",
+     "group_name":"broad","collection_status":"done","identity":id14}),
+   json!({"ip":"10.0.0.2","hostname":"sw13","group_id":"broad",
+     "group_name":"broad","collection_status":"done","identity":id13})];
+  let saved=st["groups"][1].clone();
+  let pv=group_save_preview(&st,&devs,&saved);
+  assert_eq!(pv["moves"].as_array().unwrap().len(),1);
+  assert_eq!(pv["moves"][0]["ip"],"10.0.0.1");
+  assert_eq!(pv["moves"][0]["from_group_id"],"broad");
+  assert!(pv["moves"][0]["reason"].as_str().unwrap()
+    .contains("narrower"));
+  assert_eq!(pv["recollect_ips"],json!(["10.0.0.1"]));}
  #[test]fn normalize_leaves_saved_mapping_alone(){
   // Deliberately saved (linking_saved) mapping on a non-suggested tab
   // with nothing linked must not be re-suggested on load (B6), while
@@ -1480,5 +1734,57 @@ interface GigabitEthernet1/0/1";
   assert!(validate_command("ip neigh show").is_ok());
   assert!(validate_command("ip neigh add 10.0.0.2 lladdr aa:bb:cc:dd:ee:ff dev eth0").is_err());
   assert!(validate_command("ip neigh flush dev eth0").is_err());}
+
+ #[test]fn empty_groups_rejection_and_restore_defaults(){
+  let id=json!({"vendor":"Arista","os":"EOS","os_tag":"eos",
+    "version":"4.30.1F","hardware":"DCS-7050"});
+  // No groups at all: explicit reason, never an empty list.
+  let mut s=default_state();s["groups"]=json!([]);
+  assert!(match_group(&s,&id).is_none());
+  let r=group_rejections(&s,&id);
+  assert_eq!(r.as_array().unwrap().len(),1,"{r}");
+  assert!(r[0]["reasons"][0].as_str().unwrap()
+    .contains("no Device Group has been created yet"),"{r}");
+  // Normalize must NOT resurrect deliberately deleted groups.
+  normalize_state(&mut s);
+  assert!(s["groups"].as_array().unwrap().is_empty(),
+    "normalize auto-restored deleted groups");
+  // Explicit restore adds the missing defaults and they match.
+  let added=restore_default_groups(&mut s);
+  assert!(added.iter().any(|x|x=="all-eos"),"{added:?}");
+  assert_eq!(match_group(&s,&id).unwrap()["id"],"all-eos");
+  validate_state(&s).unwrap();
+  // Second restore is a no-op; existing custom group/parser untouched.
+  let mut s2=default_state();
+  s2["groups"]=json!([{"id":"mine","name":"Mine","vendor":"Arista",
+    "os_tag":"eos","enabled":true,"priority":5,"model":"*",
+    "min_version":"","max_version":"","version_regex":"",
+    "hardware_regex":"","commands":[]}]);
+  s2["parsers"].as_array_mut().unwrap().push(json!({"id":"my-parser",
+    "name":"mine","command":"show version","group_ids":["mine"],
+    "template":"Value VERSION (\\S+)\\n\\nStart\\n  ^x ${VERSION} -> Record"}));
+  // Simulate delete_groups stripping builtin assignment to all-eos.
+  for parser in s2["parsers"].as_array_mut().unwrap(){
+   if let Some(ids)=parser["group_ids"].as_array_mut(){
+    ids.retain(|x|x.as_str()!=Some("all-eos"));}}
+  let added=restore_default_groups(&mut s2);
+  assert!(added.iter().any(|x|x=="all-eos"));
+  let groups=s2["groups"].as_array().unwrap();
+  assert!(groups.iter().any(|g|g["id"]=="mine"&&g["name"]=="Mine"
+    &&g["priority"]==5),"custom group overwritten: {groups:?}");
+  assert!(s2["parsers"].as_array().unwrap().iter()
+    .any(|x|x["id"]=="my-parser"),"custom parser deleted");
+  // Restored group's builtin parsers are assigned to it again.
+  let eos=groups.iter().find(|g|g["id"]=="all-eos").unwrap();
+  for m in eos["commands"].as_array().unwrap(){
+   let pid=m["parser_id"].as_str().unwrap_or("");
+   if pid.is_empty(){continue}
+   let parser=s2["parsers"].as_array().unwrap().iter()
+     .find(|x|x["id"].as_str()==Some(pid)).unwrap();
+   assert!(parser["group_ids"].as_array().unwrap().iter()
+     .any(|x|x.as_str()==Some("all-eos")),"{parser}");}
+  validate_state(&s2).unwrap();
+  assert!(restore_default_groups(&mut s2).is_empty(),
+    "restore not idempotent");}
 
 }

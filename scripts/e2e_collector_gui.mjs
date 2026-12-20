@@ -78,6 +78,7 @@ let server = {
   unidentified: null, username: 'admin',
 };
 let groupPosts = 0;
+let previewNext = null, previewCalls = 0, restoreCalls = 0;
 let deviceServer = [], deviceFetches = 0, deviceFetchFailures = 0;
 let collectCalls = 0, collectNextStatus = 'running';
 const api = async (path, body) => {
@@ -88,13 +89,33 @@ const api = async (path, body) => {
   }
   if (path === '/api/collector/parsers/test') return { records: [{ NEIGHBOR: 'switch2' }], errors: [] };
   if (path === '/api/collector/identify') { server.identify = body.identify; return { ok: true }; }
+  if (path === '/api/collector/groups/preview') {
+    previewCalls++;
+    return previewNext || { ok: true, moves: [], stays: [], ambiguous: [], leaving: [], requeued: 0 };
+  }
+  if (path === '/api/collector/groups/restore-defaults') {
+    restoreCalls++;
+    if (!server.groups.some(g => g.id === 'all-eos')) {
+      server.groups.push({ id: 'all-eos', name: 'All EOS', vendor: 'Arista',
+        os_tag: 'eos', model: '*', enabled: true, priority: 100, commands: [] });
+      return { ok: true, added: ['all-eos'], added_count: 1, requeued: 1, moves: [], ambiguous: [] };
+    }
+    return { ok: true, added: [], added_count: 0, requeued: 0, moves: [], ambiguous: [] };
+  }
   if (path === '/api/collector/groups') {
     groupPosts++;
+    // server assigns mapped builtin parsers to the saved group
+    for (const m of (body.commands || [])) {
+      const p = server.parsers.find(x => x.id === m.parser_id && x.builtin);
+      if (p && body.id && !(p.group_ids || []).includes(body.id)) {
+        p.group_ids = [...(p.group_ids || []), body.id];
+      }
+    }
     const g = { ...body };
     if (!g.id) g.id = 'srv-' + groupPosts; // server assigns only when client sends none
     const ix = server.groups.findIndex(x => x.id === g.id);
     ix >= 0 ? server.groups[ix] = g : server.groups.push(g);
-    return { ok: true, group: g };
+    return { ok: true, group: g, requeued: 0, moves: [], ambiguous: [] };
   }
   if (path === '/api/collector/groups/delete') {
     const deleted = server.groups.filter(g => body.ids.includes(g.id)).map(g => g.id);
@@ -707,7 +728,205 @@ code += `
     rows: [['sw2', '10.0.0.2', 'hostname · medium']], sources: [] });
   assert.match(resolvedHtml, /data-devview="10.0.0.2"/, 'resolved device link');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology');
+
+  // ---- No Device Group after Discovery + overlapping groups ----
+  perms = ['collector.run', 'collector.write'];
+  server.groups = [];
+  server.parsers.push({ id: 'builtin-eos-show_interfaces', builtin: true,
+    name: 'builtin_eos_show_interfaces', vendor: 'Arista',
+    command: 'show interfaces', group_ids: [], records: [],
+    template: 'Value INTERFACE (\\S+)\\nValue IP_ADDRESS (\\S+)\\n\\nStart\\n  ^\${INTERFACE} \${IP_ADDRESS} -> Record' });
+  server.suggested_commands = { eos: [
+    { command: 'show interfaces', device_tab: 'Interfaces',
+      parser_id: 'builtin-eos-show_interfaces' }] };
+  const noGroupDev = { ip: '10.0.0.20', hostname: 'eos-nogroup',
+    collection_status: 'stuck', identity_status: 'identified',
+    identify_missing: ['device_group'],
+    identity: { vendor: 'Drones', os: 'EOS', version: '0.1.0',
+      os_tag: 'eos', hardware: 'DRN-7050X' },
+    group_id: '', group_name: '',
+    group_rejections: [{ group_id: '', group_name: '', reasons: [
+      'no Device Group has been created yet — create a Device Group for this OS (or restore the default groups), then this identified device will move into it and collect'] }],
+    snapshots: [], device_tabs: {} };
+  const regexDev = { ip: '10.0.0.21', hostname: 'regex-stuck',
+    collection_status: 'stuck', identity_status: 'unidentified',
+    identify_missing: ['version'],
+    identity: { vendor: 'Arista', os: 'EOS', version: '', os_tag: 'eos',
+      hardware: 'DCS' }, identify_outputs: [{ command: 'show version',
+      raw: 'Arista EOS DCS' }], snapshots: [], device_tabs: {} };
+  deviceServer = [noGroupDev, regexDev];
+  server.unidentified = [noGroupDev, regexDev];
+  openDevice = null; lastDevicesJson = '';
+  await loadCollector(); await loadDevices();
+  // Devices list: explicit reason, create+restore buttons, no fix-regex
+  // for the no-group device (regex device still says fix regex).
+  assert.match($('devList').innerHTML, /no Device Group has been created yet/,
+    'empty-groups reason in devices list');
+  assert.match($('devList').innerHTML, /Create Device Group for EOS/,
+    'create-group button for writer');
+  assert.match($('devList').innerHTML, /data-restore-defaults="1"/,
+    'restore-defaults button on empty-groups device');
+  assert.match($('devList').innerHTML, /stuck — no group/, 'no-group pill');
+  assert.match($('devList').innerHTML, /stuck — fix regex/,
+    'regex device still fix-regex');
+  // Device Groups empty state + Discovery warning
+  assert.match($('groupEmpty').innerHTML, /No Device Groups yet/,
+    'groups empty banner');
+  assert.match($('groupList').innerHTML, /No Device Groups yet/,
+    'groups empty table row');
+  assert.ok(!$('restoreDefaults').classList.contains('hidden'),
+    'restore button visible for writer');
+  assert.match($('noGroupWarn').innerHTML, /No Device Groups yet/,
+    'discovery warning when groups empty');
+  // Unidentified: no-group card separate from regex form
+  renderUnidentified();
+  assert.match($('unList').innerHTML, /identified — no group/,
+    'unidentified no-group card');
+  assert.match($('unList').innerHTML, /not<\\/b> a regex problem/,
+    'unidentified says not regex');
+  assert.match($('unList').innerHTML, /Create Device Group for EOS/,
+    'unidentified create button');
+  assert.match($('unList').innerHTML, /Save regex/,
+    'regex device keeps regex form');
+  // Detail banner
+  await $('devList').onclick(evt({
+    '[data-devview]': { dataset: { devview: '10.0.0.20' } } }));
+  assert.match($('devDetail').innerHTML, /Identified — but no Device Group/,
+    'detail no-group banner');
+  assert.match($('devDetail').innerHTML, /No group commands have run/,
+    'detail says no group commands ran');
+  assert.ok(!$('devDetail').innerHTML.includes('Fix regex'),
+    'detail never says fix regex for no-group');
+  // Viewer/L1: no create/restore buttons anywhere
+  perms = [];
+  lastDevicesJson = ''; renderDevices(); renderGroups(); renderUnidentified();
+  assert.ok(!$('devDetail').innerHTML.includes('Create Device Group'),
+    'viewer detail no create button');
+  assert.ok(!$('unList').innerHTML.includes('Create Device Group'),
+    'viewer unidentified no create button');
+  assert.ok($('restoreDefaults').classList.contains('hidden'),
+    'viewer restore button hidden');
+  assert.ok($('newGroup').classList.contains('hidden'),
+    'viewer new-group button hidden');
+  perms = ['collector.run', 'collector.write'];
+  await $('devDetail').onclick(evt({ '[data-devback]': { dataset: { devback: '1' } } }));
+  // Create Device Group: prefilled form + suggested builtin commands
+  await createGroupForDevice(importedDevices.find(x => x.ip === '10.0.0.20'));
+  assert.equal(editingGroup.name, 'All EOS', 'prefill name All EOS');
+  assert.equal(editingGroup.vendor, 'Drones', 'prefill vendor from identity');
+  assert.equal(editingGroup.os_tag, 'eos', 'prefill os_tag');
+  assert.equal(editingGroup.model, '*', 'prefill model *');
+  assert.equal(editingGroup.enabled, true, 'prefill enabled');
+  assert.equal(editingGroup.priority, 100, 'prefill priority 100');
+  assert.equal(editingGroup.commands.length, 1, 'suggested command pre-added');
+  assert.equal(editingGroup.commands[0].parser_id,
+    'builtin-eos-show_interfaces', 'suggested builtin parser pre-mapped');
+  assert.equal(editingGroup.commands[0].device_tab, 'Interfaces',
+    'suggested tab pre-linked');
+  assert.ok(Object.values(editingGroup.commands[0].field_map)
+    .some(v => v.startsWith('Interfaces.')), 'field linking pre-filled');
+  assert.match($('groupEdit').innerHTML,
+    /value="builtin-eos-show_interfaces" selected/,
+    'builtin parser selected in new-group dropdown (not lost)');
+  // Save: preview shows the stuck device moving in; confirm required.
+  previewNext = { ok: true, stays: [], ambiguous: [], leaving: [],
+    moves: [{ ip: '10.0.0.20', hostname: 'eos-nogroup',
+      from_group_id: '', from_group_name: '',
+      to_group_id: editingGroup.id, to_group_name: 'All EOS',
+      reason: 'only matching group' }], requeued: 1 };
+  $('gName').value = editingGroup.name; $('gTag').value = 'eos';
+  $('gModel').value = '*'; $('gMin').value = ''; $('gMax').value = '';
+  $('gPriority').value = '100'; $('gSensitiveAck').checked = false;
+  const postsBefore = groupPosts;
+  const pendingSave = $('gf').onsubmit({ preventDefault() {} });
+  await flush();
+  assert.match($('confirmBody').textContent, /1 device\\(s\\) will move/,
+    'preview confirm counts moves');
+  assert.match($('confirmList').innerHTML, /MOVE 10\.0\.0\.20/,
+    'preview lists moving device');
+  assert.match($('confirmBody').textContent, /old latest snapshots are replaced/,
+    'preview states data consequence');
+  assert.equal(groupPosts, postsBefore, 'no save before confirm');
+  $('confirmOk').onclick(); await pendingSave;
+  assert.equal(groupPosts, postsBefore + 1, 'save after confirm');
+  const savedGroup = server.groups.find(g => g.name === 'All EOS');
+  assert.ok(savedGroup, 'new group saved');
+  assert.equal(savedGroup.vendor, 'Drones', 'identity vendor kept in payload');
+  assert.equal(savedGroup.commands[0].parser_id,
+    'builtin-eos-show_interfaces', 'builtin parser retained in save payload');
+  assert.equal(savedGroup.commands[0].device_tab, 'Interfaces',
+    'tab retained in save payload');
+  assert.ok(server.parsers.find(p => p.id === 'builtin-eos-show_interfaces')
+    .group_ids.includes(savedGroup.id),
+    'builtin parser assigned to new group server-side');
+  previewNext = null;
+  // Restore defaults from empty state
+  server.groups = []; editingGroup = null;
+  await loadCollector();
+  assert.match($('groupEmpty').innerHTML, /No Device Groups yet/,
+    'empty again before restore');
+  await restoreDefaultGroups();
+  assert.equal(restoreCalls, 1, 'restore endpoint called');
+  assert.ok(server.groups.some(g => g.id === 'all-eos'),
+    'default group restored');
+  // Overlap preview: narrow move + ambiguity + cancel saves nothing
+  previewNext = { ok: true,
+    moves: [{ ip: '10.0.0.30', hostname: 'sw14', from_group_id: 'broad',
+      from_group_name: 'IOS 13-15', to_group_id: 'narrow',
+      to_group_name: 'IOS 14-14.5',
+      reason: 'narrower version range 14–14.5 inside 13–15' }],
+    stays: [{ ip: '10.0.0.31', hostname: 'sw13', from_group_id: 'broad',
+      from_group_name: 'IOS 13-15', to_group_id: 'broad',
+      to_group_name: 'IOS 13-15', reason: 'stays' }],
+    ambiguous: [{ ip: '10.0.0.32', hostname: 'swamb',
+      from_group_id: 'a', from_group_name: 'A', to_group_id: 'a',
+      to_group_name: 'A', reason: 'partial overlap',
+      warning: 'overlap ambiguity: partially overlapping version ranges — set an explicit priority' }],
+    leaving: [], requeued: 1 };
+  editGroup({ id: 'narrow', name: 'IOS 14-14.5', vendor: 'Cisco',
+    os_tag: 'ios-xe', model: '2960', min_version: '14',
+    max_version: '14.5', priority: 100, enabled: true,
+    commands: [{ command: 'show version', parser_id: '',
+      device_tab: '', field_map: {} }] });
+  $('gName').value = 'IOS 14-14.5'; $('gTag').value = 'ios-xe';
+  $('gModel').value = '2960'; $('gMin').value = '14';
+  $('gMax').value = '14.5'; $('gPriority').value = '100';
+  $('gSensitiveAck').checked = false;
+  const postsBefore2 = groupPosts;
+  const pending2 = $('gf').onsubmit({ preventDefault() {} });
+  await flush();
+  assert.match($('confirmList').innerHTML, /MOVE 10\.0\.0\.30.*narrower version range/,
+    'overlap preview move with narrower reason');
+  assert.match($('confirmList').innerHTML, /STAY 10\.0\.0\.31/,
+    'overlap preview stay listed');
+  assert.match($('confirmList').innerHTML, /AMBIGUOUS 10\.0\.0\.32.*priority/,
+    'overlap preview ambiguity with priority guidance');
+  $('confirmCancel').onclick(); await pending2;
+  assert.equal(groupPosts, postsBefore2, 'cancelled preview saves nothing');
+  previewNext = null;
+  // Why-in-group + overlap warning + pending move in devices list
+  deviceServer = [{ ip: '10.0.0.30', hostname: 'sw14',
+    collection_status: 'partial', identity_status: 'identified',
+    group_id: 'broad', group_name: 'IOS 13-15',
+    group_match_reason: 'narrower version range 14–14.5 inside 13–15',
+    group_overlap_warning: 'overlap ambiguity: exact tie — set priority',
+    group_move_pending: { from_group_id: 'broad',
+      from_group_name: 'IOS 13-15', to_group_id: 'narrow',
+      to_group_name: 'IOS 14-14.5', reason: 'narrower',
+      error: 'collection under new group was partial' },
+    identity: { vendor: 'Cisco', os: 'IOS-XE', version: '14.2',
+      os_tag: 'ios-xe', hardware: '2960' },
+    snapshots: [], device_tabs: {}, data_stale: true }];
+  openDevice = null; lastDevicesJson = '';
+  await loadDevices();
+  assert.match($('devList').innerHTML, /why: narrower version range/,
+    'why-in-group shown');
+  assert.match($('devList').innerHTML, /overlap ambiguity/,
+    'overlap warning shown');
+  assert.match($('devList').innerHTML, /move to IOS 14-14\.5 pending/,
+    'pending move shown with old group kept');
+
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

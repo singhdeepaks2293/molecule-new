@@ -373,6 +373,7 @@ pre.cfg{background:var(--bg);border:1px solid var(--border);border-radius:3px;pa
    <section id="viewDiscovery">
     <h1>Discovery</h1>
     <p class="sub">Find devices on a subnet. Ping is often disabled, so every device is checked on ICMP, SSH and SNMP separately — no reply to ping does not mean the device is down.</p>
+    <p class="banner hidden" id="noGroupWarn"></p>
 
     <!-- 1 · how -->
     <section class="frame" aria-labelledby="h-how">
@@ -595,18 +596,22 @@ pre.cfg{background:var(--bg);border:1px solid var(--border);border-radius:3px;pa
     </div>
     <div id="groupsPane">
       <div id="groupMsgBox"></div>
+      <div id="groupEmpty"></div>
       <div class="frame"><h2>Device groups</h2><p class="muted">A device joins a group only after Identify regex has filled vendor, OS, version and hardware — if any one is missing it stays stuck and never reaches these groups. <b>Click Edit on a group:</b> the group rule <b>and</b> its command → parser → device tab mapping open together in one form below the list — commands are typed once there, and the list stays compact with no separate mapping panel taking space.</p>
       <div class="bulkbar"><label><input type="checkbox" id="groupSelectAll"> Select all groups</label>
       <button type="button" class="btn danger" id="groupDeleteSelected" disabled>Delete selected groups (0)</button>
       <span class="status" id="groupBulkMsg" role="status"></span></div>
       <div class="scroll"><table><thead><tr><th style="width:38px">Select</th><th style="width:38px">On</th><th>Group</th><th class="hideS">Rule</th><th class="hideS">Commands → parser → device tab</th><th class="hideS">Matches now</th><th style="width:76px"></th></tr></thead><tbody id="groupList"></tbody></table></div>
-      <p><button class="btn p" id="newGroup">New group</button> <span class="status" id="groupMsg"></span></p></div>
+      <p><button class="btn p" id="newGroup">New group</button>
+      <button class="btn" id="restoreDefaults">Restore default groups</button>
+      <span class="status" id="groupMsg"></span></p>
+      <p class="muted">Restore default groups adds only the missing built-in default groups — it never overwrites or deletes your existing groups or parsers, and it only runs when you click it (deleted groups are not resurrected automatically).</p></div>
       <div id="groupEdit"></div>
     </div>
    </section>
    <section id="viewUnidentified" class="hidden">
     <h1 class="page">Unidentified Devices</h1>
-    <p class="sub">Devices stuck here did <b>not</b> move into any Device Group because regex did not fill vendor, OS, version or hardware. Each stuck device shows the <b>raw output of every Identify command separately</b> — select text from the raw output to create the regex, or type the regex yourself. Save, and the device re-runs by itself and moves into its group.</p>
+    <p class="sub">Two kinds of stuck device land here. <b>Identify stuck:</b> regex did not fill vendor, OS, version or hardware — fix the regex from the raw output below. <b>Identified — no group:</b> identity filled but no Device Group matches (or none has been created yet) — create/match a group instead; there is no regex to fix. Either save re-runs the device by itself.</p>
     <div id="unList"></div>
    </section>
    <section id="viewParsers" class="hidden">
@@ -805,10 +810,10 @@ function show(v){checkUiVersion();for(const[n,id]of VIEWS){$('view'+id).classLis
  if(v==='devices')loadDevices();else if(v==='vault')loadVault();
  else if(v==='users')loadUsers();else if(v==='roles')loadRoles();
  else if(v==='groups'||v==='unidentified'||v==='parsers')loadCollector(v==='groups');else if(v==='topology')loadTopology();else if(v==='sessions')loadSessions();else if(v==='mfa')loadMfa();else if(v==='logs')loadLogs();
- else{loadEvents();loadProfiles()}}
+ else{loadEvents();loadProfiles();loadCollector()}}
 for(const[n,id]of VIEWS)$('nav'+id).onclick=e=>{e.preventDefault();show(n)};
 for(const g of['Network','Identity'])$('grp'+g).onclick=()=>{const k=$('kids'+g),open=k.classList.toggle('hidden')===false;$('grp'+g).setAttribute('aria-expanded',open)};
-function statusPill(st){const map={done:['ok','done'],running:['warn','running'],queued:['warn','queued'],stuck:['bad','stuck — fix regex'],error:['bad','error'],partial:['warn','partial'],skipped:['warn','skipped'],'no group':['warn','no group']};
+function statusPill(st){const map={done:['ok','done'],running:['warn','running'],queued:['warn','queued'],stuck:['bad','stuck'],error:['bad','error'],partial:['warn','partial'],skipped:['warn','skipped'],'no group':['warn','no group']};
  const[cls,label]=map[st]||['',st||'not collected'];return `<span class="pill ${cls}">${esc(label)}</span>`}
 // Devices auto-refresh: while any collection is running/queued, poll
 // /api/devices until it finishes, so the row/detail move running -> done
@@ -894,16 +899,39 @@ let openDeviceTab='Overview';
 const hasPerm=p=>typeof perms!=='undefined'&&perms.includes(p);
 const isIdentified=x=>x.identity_status==='identified'&&x.collection_status!=='stuck';
 const isNoGroup=x=>x.collection_status==='stuck'&&(x.identify_missing||[]).includes('device_group');
+// Identified-but-no-group is NOT a regex problem: identity filled, but
+// no group matched (or none exists yet). Never say "fix regex" for it.
+const osShort=t=>({'ios-xe':'IOS-XE','nx-os':'NX-OS',junos:'Junos',eos:'EOS',vrp:'Huawei VRP',fortios:'FortiOS','pan-os':'PAN-OS','sr-os':'Nokia SR OS','sr-linux':'Nokia SR Linux',exos:'Extreme EXOS',voss:'Extreme VOSS',linux:'Linux'}[t]||t||'');
+const noGroupReason=x=>{const r=(x.group_rejections||[])[0];
+ const reason=((r?.reasons||[])[0])||'no matching Device Group';
+ return r?.group_name?r.group_name+': '+reason:reason};
+const noGroupCreated=x=>noGroupReason(x).includes('no Device Group has been created yet');
+const createGroupBtn=x=>hasPerm('collector.write')
+ ?'<button type="button" class="btn p" data-create-group="'+esc(x.ip)+'">Create Device Group for '
+   +esc(osShort(x.identity?.os_tag)||x.identity?.os||'this OS')+'</button>':'';
+const restoreDefaultsBtn=x=>hasPerm('collector.write')&&noGroupCreated(x)
+ ?' <button type="button" class="btn" data-restore-defaults="1">Restore default groups</button>':'';
 const missingChips=x=>(x.identify_missing||[]).filter(f=>f!=='device_group')
  .map(f=>'<span class="misschip">'+esc(f)+' ✕</span>').join('');
 function devError(msg){const el=$('devMsg');if(el){el.className='status bad';el.textContent=msg||''}}
 function devOk(msg){const el=$('devMsg');if(el){el.className='status ok';el.textContent=msg||''}}
 function fmtCollected(x){const t=x.last_collected_at||Math.max(0,...(x.snapshots||[]).map(s=>s.collected_at||0));
  return t?new Date(t*1000).toLocaleString():'—'}
+function groupWhy(x){const p=x.group_move_pending;
+ let out='';
+ if(x.group_match_reason)out+='<br><span class="muted">why: '
+   +esc(x.group_match_reason)+'</span>';
+ if(x.group_overlap_warning)out+='<br><span class="missing">⚠ '
+   +esc(x.group_overlap_warning)+'</span>';
+ if(p&&p.to_group_id&&p.to_group_id!==p.from_group_id)
+  out+='<br><span class="missing">move to '+esc(p.to_group_name||p.to_group_id)
+   +' pending'+(p.error?' — '+esc(p.error):'')
+   +' (old group/data kept, stale)</span>';
+ return out}
 function collectionPill(x){const st=x.collection_status||'';
  if(st==='done')return'<span class="pill sotp ok">done</span>';
  if(st==='running'||st==='queued')return'<span class="pill sotp wait">'+esc(st)+'</span>';
- if(st==='stuck')return'<span class="pill sotp bad">stuck — fix regex</span>';
+ if(st==='stuck')return isNoGroup(x)?'<span class="pill sotp bad">stuck — no group</span>':'<span class="pill sotp bad">stuck — fix regex</span>';
  if(st==='error')return'<span class="pill sotp bad">error</span>';
  if(st==='partial')return'<span class="pill sotp wait">partial</span>';
  if(st==='skipped')return'<span class="pill sotp skip">skipped</span>';
@@ -932,25 +960,30 @@ function renderDevices(){const open=importedDevices.find(d=>d.ip===openDevice);
  const stuck=importedDevices.filter(x=>x.collection_status==='stuck').length;
  const done=importedDevices.filter(x=>x.collection_status==='done').length;
  const tabsFilled=importedDevices.reduce((n,x)=>n+filledTabCount(x),0);
+ const noGroupDevs=importedDevices.filter(isNoGroup);
  $('devList').innerHTML=`<h1 class="soth1">Devices</h1>
  <p class="sub">What the collector <b>observed</b> on each device. Click a device to open Overview / Interfaces / Neighbours / ARP / MAC / Routes / Config / Firewall / Identifiers — each tab is filled by a Device Group command → TextFSM parser → field linking. No tab is filled by hand.</p>
  <div class="summary">
   <div><b>${importedDevices.length}</b><span>devices</span></div>
   <div><b>${identified}</b><span>identified</span></div>
-  <div><b>${stuck}</b><span>stuck — fix regex</span></div>
+  <div><b>${stuck}</b><span>stuck${noGroupDevs.length?' ('+noGroupDevs.length+' no group)':''}</span></div>
   <div><b>${done}</b><span>collected done</span></div>
   <div><b>${tabsFilled}</b><span>device tabs filled</span></div></div>
+ ${noGroupDevs.length?'<p class="banner"><b>'+noGroupDevs.length+' identified device(s) have no Device Group</b> — '
+   +(noGroupDevs.some(noGroupCreated)
+     ?'no Device Group has been created yet. Create one for the device OS (button in its row) or restore the default groups; saving recollects it by itself, no Re-run needed.'
+     :'no existing Device Group matches. Create a group for the device OS (button in its row) or edit a group rule; saving recollects it by itself, no Re-run needed.')
+   +'</p>':''}
  ${importedDevices.length?`<div class="tablewrap"><table class="sottable"><thead><tr>
   <th>Device</th><th>Vendor / OS / version</th><th>Hardware</th><th>Device Group</th><th>Collection</th><th>Last collected</th><th></th></tr></thead><tbody>
  ${importedDevices.map(x=>{const id=x.identity||{};const isStuck=x.collection_status==='stuck';
   const captured=[id.vendor,id.os,id.version].filter(Boolean).join(' · ');
-  const firstRejection=(x.group_rejections||[])[0];
   const err=x.identify_error||'';
   return `<tr class="devrow" data-devview="${esc(x.ip)}">
   <td data-l="Device"><button type="button" class="linkbtn" data-devview="${esc(x.ip)}">${esc(x.hostname||x.ip)}</button><br><span class="muted mono">${esc(x.ip)}</span></td>
   <td data-l="Vendor / OS">${captured?esc(captured)+(id.os_tag?'<br><span class="muted mono">os tag: '+esc(id.os_tag)+'</span>':''):'—'}${isStuck&&missingChips(x)?'<br>'+missingChips(x):''}</td>
   <td data-l="Hardware">${id.hardware?esc(id.hardware):isStuck?'<span class="misschip">hardware ✕</span>':'—'}</td>
-  <td data-l="Group">${isNoGroup(x)?'<span class="missing">no matching Device Group</span>'+(firstRejection?'<br><span class="muted">'+esc(firstRejection.group_name||'')+': '+esc((firstRejection.reasons||[])[0]||'')+'</span>':''):esc(x.group_name||'—')}</td>
+  <td data-l="Group">${isNoGroup(x)?'<span class="missing">'+esc(noGroupCreated(x)?'no Device Group has been created yet':'no matching Device Group')+'</span><br><span class="muted">'+esc(noGroupReason(x))+'</span>'+(createGroupBtn(x)?'<br>'+createGroupBtn(x):'')+restoreDefaultsBtn(x):esc(x.group_name||'—')+groupWhy(x)}</td>
   <td data-l="Collection">${collectionPill(x)}${err?'<div class="errtext" title="'+esc(err)+'">'+esc(err.length>90?err.slice(0,90)+'…':err)+'</div>':''}${x.data_stale?'<div class="errtext">stale data</div>':''}</td>
   <td data-l="Collected">${esc(fmtCollected(x))}</td>
   <td>${hasPerm('collector.run')?'<button type="button" class="btn" data-collect="'+esc(x.ip)+'">Re-run</button>':''}</td></tr>`}).join('')}
@@ -1001,7 +1034,7 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
  let body='';
  if(openDeviceTab==='Overview'){
   const outs=(x.snapshots||[]).map((sn,i)=>`<details data-cmd="${esc(sn.command)}" ${(openDetails.has(sn.command)||(!openDetails.size&&i===0))?'open':''}><summary><code>${esc(sn.command)}</code> ${sn.error?'<span class="pill bad">blocked</span>':sn.parser_name?'<span class="pill ok">parser: '+esc(sn.parser_name)+'</span>':'<span class="pill warn">raw only — no parser mapped</span>'}${sn.device_tab?' <span class="pill">→ '+esc(sn.device_tab)+' tab</span>':''}</summary><pre>${esc(sn.raw||(sn.raw_hidden?'raw hidden for your role':sn.error||''))}</pre>${sn.parsed?.length?`<pre>${esc(JSON.stringify(sn.parsed,null,2))}</pre>`:''}</details>`).join('');
-  body=`${stuck?`<p class="banner"><b>Stuck — not in any Device Group.</b> Missing: <b>${esc((x.identify_missing||[]).join(', '))}</b>. No group commands run until vendor, OS, version and hardware are all filled. Fix the regex in <b>Unidentified Devices</b> and save — this device re-runs and moves into its group by itself.</p>
+  body=`${stuck&&!isNoGroup(x)?`<p class="banner"><b>Stuck — not in any Device Group.</b> Missing: <b>${esc((x.identify_missing||[]).join(', '))}</b>. No group commands run until vendor, OS, version and hardware are all filled. Fix the regex in <b>Unidentified Devices</b> and save — this device re-runs and moves into its group by itself.</p>
   <div class="frame sotframe"><h2>Raw output — one block per command</h2>${(x.identify_outputs||[]).map((o,i)=>`<div class="rawhead"><b>Command ${i+1}: ${esc(o.command)}</b></div><pre class="rawout">${esc(o.raw||o.error||'')}</pre>`).join('')||'<p class="muted">No raw output.</p>'}
   <p><button type="button" class="btn p" id="devFixRx">Fix regex in Unidentified Devices</button></p></div>`:''}
   <div class="frame sotframe"><h2>Overview <small class="hint">(observed)</small></h2>
@@ -1012,7 +1045,7 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
    <div><dt>OS</dt><dd>${esc(id.os||'—')}${id.os_tag?' <span class="muted mono">('+esc(id.os_tag)+')</span>':''}</dd></div>
    <div><dt>Version</dt><dd>${esc(id.version||'—')}</dd></div>
    <div><dt>Hardware</dt><dd>${esc(id.hardware||'—')}</dd></div>
-   <div><dt>Device Group</dt><dd>${esc(x.group_name||'—')}</dd></div>
+   <div><dt>Device Group</dt><dd>${esc(x.group_name||'—')}${groupWhy(x)}</dd></div>
    <div><dt>Collection</dt><dd>${collectionPill(x)}</dd></div>
    <div><dt>Credential profile</dt><dd>${esc(x.credential_profile_name||'—')}</dd></div>
    <div><dt>Last collected</dt><dd>${esc(fmtCollected(x))}</dd></div>
@@ -1020,7 +1053,7 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
   ${overviewKv(x,tabData)}
   </div>
   <div class="frame sotframe"><h2>Steps</h2><ol><li>Imported ${esc(x.ip)}${x.found_in?' from '+esc(x.found_in):''}${x.via?' via '+esc(x.via):''}</li>
-  <li>${stuck?(isNoGroup(x)?'Identified, but no matching Device Group':'Identify stuck, missing: '+esc((x.identify_missing||[]).join(', '))):isIdentified(x)?'Identified '+esc(id.vendor||'')+' · '+esc(id.os||'')+' '+esc(id.version||'')+' · '+esc(id.hardware||''):'Not identified yet'}</li>
+  <li>${stuck?(isNoGroup(x)?'Identified '+esc(id.vendor||'')+' · '+esc(id.os||'')+' '+esc(id.version||'')+' · '+esc(id.hardware||'')+', but '+(noGroupCreated(x)?'no Device Group has been created yet':'no matching Device Group'):'Identify stuck, missing: '+esc((x.identify_missing||[]).join(', '))):isIdentified(x)?'Identified '+esc(id.vendor||'')+' · '+esc(id.os||'')+' '+esc(id.version||'')+' · '+esc(id.hardware||''):'Not identified yet'}</li>
   <li>${x.group_name?'Device Group: '+esc(x.group_name):'No Device Group'}</li><li>Collection: ${esc(x.collection_status||'not collected')}</li></ol>
   <h3>Outputs</h3>${outs||'<p class="muted">No output.</p>'}</div>`;
  }else if(openDeviceTab==='Config'){
@@ -1041,11 +1074,20 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
    +'</b> — the latest collection did not complete, so the tables below may be out of date.</p>':'';
  const errorBanner=x.identify_error?'<p class="banner"><b>Collection error:</b> '+esc(x.identify_error)
    +(hasPerm('collector.run')?' <button type="button" class="btn" data-collect="'+esc(x.ip)+'">Re-run</button>':'')+'</p>':'';
+ const noGroupBanner=isNoGroup(x)?'<p class="banner"><b>Identified — but no Device Group.</b> '
+   +'Identity is filled ('+esc(id.vendor||'')+' · '+esc(id.os||'')+' '+esc(id.version||'')
+   +' · '+esc(id.hardware||'')+'), so this is <b>not</b> a regex problem. '
+   +esc(noGroupReason(x))+'. No group commands have run. '
+   +(hasPerm('collector.write')
+     ?'Create a group for this OS (prefilled with the built-in identity commands) or match an existing group — saving recollects this device by itself. '
+       +createGroupBtn(x)+restoreDefaultsBtn(x)
+     :'Ask a user with collector write permission to create or match a Device Group; saving it recollects this device by itself.')
+   +'</p>':'';
  $('devDetail').innerHTML=`<button type="button" class="linkbtn" data-devback="1">← Devices</button>
  <h1 class="soth1">${esc(x.hostname||x.ip)}</h1>
  <p class="sub">${esc(id.vendor||'Unknown vendor')} · ${esc(id.os||'unknown OS')} ${esc(id.version||'')} · ${esc(id.hardware||'hardware unknown')} · <span class="mono">${esc(x.ip)}</span> · group ${esc(x.group_name||'—')} · ${collectionPill(x)}</p>
  <div class="tabs" role="tablist">${[...DEVICE_TABS.map(([t])=>t),'Identifiers'].map(t=>`<button type="button" role="tab" data-devtab="${t}" aria-selected="${t===openDeviceTab}">${t}${(x.device_tabs?.[t]?.rows||[]).length?' ('+x.device_tabs[t].rows.length+')':''}</button>`).join('')}</div>
- ${staleBanner}${errorBanner}
+ ${noGroupBanner}${staleBanner}${errorBanner}
  <div class="${x.data_stale?'stale-data':''}">${body}</div>
  <div class="row">${hasPerm('collector.run')?'<button type="button" class="btn" data-collect="'+esc(x.ip)+'">Re-run collection</button>':''}${hasPerm('device.remove')?'<button type="button" class="btn" data-del="'+esc(x.ip)+'">Remove</button>':''}</div>`;
  if(typeof window!=='undefined'&&window.scrollTo&&scrollY)window.scrollTo(0,scrollY);
@@ -1093,11 +1135,17 @@ function renderTopology(){const d=topoData;if(!d)return;
 async function collectDevice(ip){try{devError('');await api('/api/devices/'+ip+'/collect',{});
  scheduleDevicePoll(true);await loadDevices()}
  catch(err){devError('Re-run failed: '+err.message)}}
-$('devList').onclick=async e=>{const c=e.target.closest('[data-collect]'),v=e.target.closest('[data-devview]');
+$('devList').onclick=async e=>{const c=e.target.closest('[data-collect]'),v=e.target.closest('[data-devview]'),
+ cg=e.target.closest('[data-create-group]'),rd=e.target.closest('[data-restore-defaults]');
+ if(cg){await createGroupForDevice(importedDevices.find(x=>x.ip===cg.dataset.createGroup));return}
+ if(rd){await restoreDefaultGroups();return}
  if(c){await collectDevice(c.dataset.collect);return}
  if(v){openDevice=v.dataset.devview;openDeviceTab='Overview';lastDevicesJson='';renderDevices()}};
 $('devDetail').onclick=async e=>{const back=e.target.closest('[data-devback]'),tab=e.target.closest('[data-devtab]'),
- c=e.target.closest('[data-collect]'),b=e.target.closest('[data-del]'),v=e.target.closest('[data-devview]');
+ c=e.target.closest('[data-collect]'),b=e.target.closest('[data-del]'),v=e.target.closest('[data-devview]'),
+ cg=e.target.closest('[data-create-group]'),rd=e.target.closest('[data-restore-defaults]');
+ if(cg){await createGroupForDevice(importedDevices.find(x=>x.ip===cg.dataset.createGroup));return}
+ if(rd){await restoreDefaultGroups();return}
  if(v){openDevice=v.dataset.devview;openDeviceTab='Overview';lastDevicesJson='';renderDevices();return}
  if(back){openDevice=null;lastDevicesJson='';renderDevices();return}
  if(tab){openDeviceTab=tab.dataset.devtab;renderDeviceDetail();return}
@@ -1257,7 +1305,11 @@ function normalizeCollector(d){d=asObj(d);const out={identify:[],groups:[],parse
  out.groups=asArr(d.groups).map((g,i)=>{g=asObj(g);return{id:asStr(g.id)||'grp-legacy-'+(i+1),name:asStr(g.name)||'Unnamed group',vendor:asStr(g.vendor),os_tag:asStr(g.os_tag),enabled:g.enabled!==false,priority:Number.isFinite(+g.priority)?+g.priority:100,model:asStr(g.model)||'*',min_version:asStr(g.min_version),max_version:asStr(g.max_version),version_regex:asStr(g.version_regex),hardware_regex:asStr(g.hardware_regex),sensitive_commands_acknowledged:!!g.sensitive_commands_acknowledged,commands:asArr(g.commands).map(m=>{m=asObj(m);const fm={};for(const[k,v]of Object.entries(asObj(m.field_map)))fm[k]=asStr(v);return{command:asStr(m.command),parser_id:asStr(m.parser_id),device_tab:asStr(m.device_tab),field_map:fm,linking_saved:!!m.linking_saved}}).filter(m=>m.command)}});
  out.parsers=asArr(d.parsers).map((x,i)=>{x=asObj(x);return{...x,id:asStr(x.id)||'parser-legacy-'+(i+1),name:asStr(x.name)||'Unnamed parser',vendor:asStr(x.vendor),command:asStr(x.command),custom_tag:asStr(x.custom_tag),username:asStr(x.username),version:+x.version||1,template:asStr(x.template),raw:asStr(x.raw),group_ids:asArr(x.group_ids).map(asStr).filter(Boolean),records:asArr(x.records)}});
  out.unidentified=asArr(d.unidentified).map(asObj);return out}
-function groupEditParserSig(id){const avail=parsersForGroup(id);
+function groupEditParserSig(id){const mapped=new Set(
+   (editingGroup&&editingGroup.id===id?editingGroup.commands:[])
+    .map(m=>m.parser_id).filter(Boolean));
+ const avail=collector.parsers.filter(p=>
+   p.group_ids.map(String).includes(String(id))||mapped.has(p.id));
  return JSON.stringify([collector.groups.some(g=>g.id===id),collector.parsers.length-avail.length,
   avail.map(p=>[p.id,p.name,p.command])])}
 function renderCollector(forceEditRefresh=false){$('identifyPane').classList.toggle('hidden',groupTab!=='identify');$('groupsPane').classList.toggle('hidden',groupTab!=='groups');
@@ -1362,6 +1414,20 @@ function renderBulkControls(){
   pBtn.textContent='Delete selected parsers ('+selectedDeleteParsers.size+')'}}
 function renderGroups(){
  $('groupMsgBox').innerHTML=groupMsgText&&!editingGroup?`<p class="note" ${groupMsgText.startsWith('✓')?'style="background:var(--okbg);color:var(--ok)"':''}>${esc(groupMsgText)}</p>`:'';
+ const noGroups=!collector.groups.length;
+ $('groupEmpty').innerHTML=noGroups
+  ?'<p class="banner"><b>No Device Groups yet.</b> Discovery can still find and Identify devices, but an identified device cannot collect — it stays stuck with “no Device Group has been created yet” and no group commands run. '
+   +(hasPerm('collector.write')
+     ?'Click <b>New group</b> below, use <b>Create Device Group for …</b> on the stuck device, or <b>Restore default groups</b> to add the built-in defaults. Saving recollects stuck devices by itself.'
+     :'Ask a user with collector write permission to create a group or restore the default groups.')
+   +'</p>':'';
+ const warn=$('noGroupWarn');
+ if(warn){warn.classList.toggle('hidden',!noGroups);
+  warn.innerHTML=noGroups?'<b>No Device Groups yet.</b> Imported devices will be Identified but cannot collect until a Device Group exists — create one in <b>Device Groups</b> or restore the default groups there.':''}
+ const rb=$('restoreDefaults');
+ if(rb)rb.classList.toggle('hidden',!hasPerm('collector.write'));
+ const nb=$('newGroup');
+ if(nb)nb.classList.toggle('hidden',!hasPerm('collector.write'));
  $('groupList').innerHTML=collector.groups.map(g=>{const matches=importedDevices.filter(d=>d.group_id===g.id||d.group_name===g.name);
   return `<tr${editingGroup&&editingGroup.id===g.id?' style="background:var(--soft)"':''}>
   <td><input class="bulkcheck" type="checkbox" data-gselect="${g.id}" ${selectedDeleteGroups.has(g.id)?'checked':''} aria-label="Select group ${esc(g.name)} for deletion"></td>
@@ -1370,7 +1436,7 @@ function renderGroups(){
   <td class="mono hideS">${esc(osName(g.os_tag))} <span class="pill">${esc(g.os_tag)}</span><br>model ${esc(g.model||'*')}${g.min_version||g.max_version?`<br>${esc(g.min_version||'any')} to ${esc(g.max_version||'any')}`:''}</td>
   <td class="mono hideS">${g.commands.map(m=>esc(m.command)+' → '+(m.parser_id?esc(parserById(m.parser_id)?.name||m.parser_id)+' → <b>'+esc(m.device_tab||'no tab linked')+' tab</b>':'<span class="pill warn">no parser (raw only)</span>')).join('<br>')||'—'}</td>
   <td class="hideS">${matches.map(d=>esc(d.hostname||d.ip)).join('<br>')||'—'}</td>
-  <td><button class="btn p editbtn" data-gedit="${g.id}">Edit</button></td></tr>`}).join('')||'<tr><td colspan="7"><div class="empty">No groups.</div></td></tr>';renderBulkControls()}
+  <td><button class="btn p editbtn" data-gedit="${g.id}">Edit</button></td></tr>`}).join('')||'<tr><td colspan="7"><div class="empty"><b>No Device Groups yet</b>Create a group or restore the default groups — identified devices stay stuck until one exists.</div></td></tr>';renderBulkControls()}
 $('groupList').onclick=e=>{const ed=e.target.closest('[data-gedit]');if(ed)editGroup(collector.groups.find(g=>g.id===ed.dataset.gedit))};
 $('groupList').onchange=async e=>{const sel=e.target.closest('[data-gselect]');
  if(sel){sel.checked?selectedDeleteGroups.add(sel.dataset.gselect):selectedDeleteGroups.delete(sel.dataset.gselect);
@@ -1394,6 +1460,45 @@ $('groupDeleteSelected').onclick=async()=>{const groups=collector.groups.filter(
  catch(err){$('groupBulkMsg').textContent=err.message;renderBulkControls()}};
 const newClientId=p=>p+'-'+(globalThis.crypto?.randomUUID?crypto.randomUUID():Date.now()+'-'+Math.random().toString(16).slice(2));
 $('newGroup').onclick=()=>editGroup({id:newClientId('grp'),name:'',vendor:'',os_tag:'junos',enabled:true,priority:100,model:'*',min_version:'',max_version:'',version_regex:'',hardware_regex:'',commands:[{command:'',parser_id:'',device_tab:'',field_map:{}}],sensitive_commands_acknowledged:false});
+// Direct path out of identified-but-no-group: open the new-group form
+// prefilled from the device identity, with the built-in identity
+// commands for its OS already mapped (parser/tab/field linking).
+// Saving assigns those builtin parsers to the new group server-side
+// and auto-recollects the stuck device — no manual Re-run.
+async function createGroupForDevice(x){if(!x)return;
+ groupTab='groups';show('groups');await loadCollector();
+ const id=x.identity||{},tag=id.os_tag||'';
+ const gid=newClientId('grp');
+ const sug=(collector.suggested_commands||{})[tag]||[];
+ const commands=sug.length?sug.map(s=>{const parser=parserById(s.parser_id);
+   if(parser&&!parser.group_ids.includes(gid))parser.group_ids.push(gid);
+   return{command:s.command,parser_id:s.parser_id,device_tab:s.device_tab,
+     field_map:parser?suggestFieldMap(parser,s.device_tab):{},
+     linking_saved:true}})
+  :[{command:'',parser_id:'',device_tab:'',field_map:{}}];
+ editGroup({id:gid,
+  name:tag==='linux'?'Linux servers':'All '+(osShort(tag)||id.os||'devices'),
+  vendor:id.vendor||vendorForTag(tag),os_tag:tag||'junos',enabled:true,
+  priority:100,model:'*',min_version:'',max_version:'',
+  version_regex:'',hardware_regex:'',commands,
+  sensitive_commands_acknowledged:false});
+ const msg=$('gMsg');
+ if(msg){msg.style.color='';msg.textContent='Prefilled for '+(x.hostname||x.ip)
+  +' ('+(id.vendor||'')+' '+(id.os||'')+' '+(id.version||'')+' '+(id.hardware||'')
+  +'). Check the commands, then Save group + mapping — the device recollects by itself.'}}
+async function restoreDefaultGroups(){
+ try{const d=await api('/api/collector/groups/restore-defaults',{});
+  groupMsgText='✓ restored '+(d.added_count??(d.added||[]).length)
+   +' default group(s)'+((d.added||[]).length?' ('+d.added.join(', ')+')':'')
+   +((d.moves||[]).length?' · '+d.moves.length+' device(s) moving in':'')
+   +((d.ambiguous||[]).length?' · ⚠ '+d.ambiguous.length+' overlap-ambiguous':'')
+   +(d.requeued?' · recollecting '+d.requeued+' device(s)':'');
+  await loadCollector();scheduleDevicePoll(true);loadDevices();
+  const gm=$('groupMsg');if(gm)gm.textContent=groupMsgText}
+ catch(err){groupMsgText=err.message;
+  const gm=$('groupMsg');if(gm)gm.textContent=err.message;
+  devError('Restore default groups failed: '+err.message)}}
+$('restoreDefaults').onclick=()=>restoreDefaultGroups();
 function ensureLink(m){const parser=m.parser_id?parserById(m.parser_id):null;
  if(!parser){m.device_tab='';m.field_map={};delete m.tab_manual;return m}
  const suggestedTab=defaultDeviceTab(parser.command||m.command);
@@ -1480,7 +1585,14 @@ function suggestedCommands(g){
   +' (built-in parsers, existing groups are never changed automatically): '
   +missing.map(x=>'<button type="button" class="btn" data-suggest="'+esc(x.command)+'" data-suggest-parser="'+esc(x.parser_id)+'" data-suggest-tab="'+esc(x.device_tab)+'">+ '+esc(x.command)+' → '+esc(x.device_tab)+'</button>').join(' ')
   +'</p>'}
-function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidden=collector.parsers.length-avail.length;
+function mappingSection(g,isNew){
+ // A brand-new group prefilled from a stuck device already maps
+ // built-in parsers: they must stay in the dropdown (and selected),
+ // or syncGroupEdit reads the empty select and drops the mapping.
+ const mappedIds=new Set(editingGroup.commands.map(m=>m.parser_id).filter(Boolean));
+ const avail=collector.parsers.filter(p=>
+   p.group_ids.map(String).includes(String(g.id))||mappedIds.has(p.id));
+ const hidden=collector.parsers.length-avail.length;
  const usedBy={};editingGroup.commands.forEach((m,i)=>{if(m.parser_id)usedBy[m.parser_id]=i});
  const rows=editingGroup.commands.map((m,i)=>{ensureLink(m);const sel=m.parser_id?parserById(m.parser_id):null;
   const mismatch=sel&&slugUi(m.command.split('|')[0])!==slugUi(sel.command);
@@ -1496,7 +1608,7 @@ function mappingSection(g,isNew){const avail=isNew?[]:parsersForGroup(g.id),hidd
    <div><button type="button" class="btn" data-cmdel="${i}" aria-label="Remove command ${i+1}">Remove</button></div></div>
    ${linkBox(m,i,sel)}</div>`}).join('');
  return `<h3>Command → Parser → Device tab (one-to-one)</h3>
- <p class="muted">Type each command <b>once, here</b> — there is no separate commands box and no separate mapping panel, so nothing is typed twice and no space is wasted. Example: <code>show lldp neighbors</code> → pick its saved parser → it <b>fills the Neighbours tab</b> on the device page, each parser field linked to a tab column below. <b>Only parsers saved to ${isNew?'this group':('“'+esc(g.name)+'”')} are visible in the dropdown</b> (${avail.length} parser(s)); ${hidden} parser(s) saved to other group(s) do not appear here. A parser already mapped to one command is disabled in the other dropdowns. <b>SoT record cannot be picked</b> — a parser never fills intended state. No parser = raw output saved, not parsed, no tab filled.</p>
+ <p class="muted">Type each command <b>once, here</b> — there is no separate commands box and no separate mapping panel, so nothing is typed twice and no space is wasted. Example: <code>show lldp neighbors</code> → pick its saved parser → it <b>fills the Neighbours tab</b> on the device page, each parser field linked to a tab column below. <b>Only parsers saved to ${isNew?'this group (including built-in parsers pre-mapped above — saving assigns them to this new group)':('“'+esc(g.name)+'”')} are visible in the dropdown</b> (${avail.length} parser(s)); ${hidden} parser(s) saved to other group(s) do not appear here. A parser already mapped to one command is disabled in the other dropdowns. <b>SoT record cannot be picked</b> — a parser never fills intended state. No parser = raw output saved, not parsed, no tab filled.</p>
  ${avail.length?'':`<p class="note">${isNew?'Save this group first, then create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving. After that, come back here and the parser appears in this dropdown automatically.':'No parser is saved to “'+esc(g.name)+'” yet, so the dropdown has nothing to pick. First create a parser in <b>TextFSM Parsers</b> and assign it to this group while saving — then come back here and it appears in this dropdown automatically.'} <button type="button" class="btn" id="goTextfsm">Go to TextFSM Parsers</button></p>`}
  ${overviewCoverage()}${interfacesCoverage()}${suggestedCommands(g)}
  ${rows||'<p class="muted">No command yet — add one below.</p>'}
@@ -1574,10 +1686,45 @@ function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m
  $('gf').onsubmit=async e=>{e.preventDefault();syncGroupEdit();const linkErr=validateLinking();
   if(linkErr){$('gMsg').textContent=linkErr;return}
   const btn=$('gSave');if(btn.disabled)return;btn.disabled=true;
+  // Overlap impact preview (exact backend match logic): confirm
+  // before any device moves group. Identity does not change; on a
+  // successful recollection snapshots/tabs/identifiers switch to
+  // this group's commands (old latest snapshots replaced, no
+  // history); on failure/partial the old group+data stay, stale.
+  try{const pv=await api('/api/collector/groups/preview',editingGroup);
+   const moves=pv.moves||[],stays=pv.stays||[],
+     amb=pv.ambiguous||[],leaving=pv.leaving||[];
+   if(moves.length||amb.length||leaving.length){
+    const line=(tag,m)=>tag+' '+m.ip+(m.hostname?' '+m.hostname:'')
+      +': '+(m.from_group_name||'no group')+' → '
+      +(m.to_group_name||'no group')+' ('+(m.reason||'')+')';
+    const items=[...moves.map(m=>line('MOVE',m)),
+      ...leaving.map(m=>line('LEAVE',m)),
+      ...amb.map(m=>'⚠ AMBIGUOUS '+m.ip+': '+(m.warning||m.reason||'')),
+      ...stays.slice(0,10).map(m=>line('STAY',m)),
+      ...(stays.length>10?['…and '+(stays.length-10)+' more stay']:[])];
+    if(!await askConfirm({title:'Save group — device impact',
+      body:moves.length+' device(s) will move into this group, '
+       +stays.length+' stay, '+amb.length+' overlap-ambiguous, '
+       +leaving.length+' leave. Identity is unchanged. On success '
+       +'snapshots, device tabs and identifiers switch to this '
+       +'group\'s commands/parsers and the old latest snapshots are '
+       +'replaced (no history kept). If the move collection fails, '
+       +'is partial, auth fails or no group matches, the old group '
+       +'and last-good data are kept, flagged stale, move pending. '
+       +'Ambiguous overlaps keep the current group — set an '
+       +'explicit priority (lowest wins) to resolve.',
+      items,confirmLabel:'Save group'})){
+     btn.disabled=false;$('gMsg').textContent='Save cancelled — nothing changed.';return}}}
+  catch(err){$('gMsg').textContent='Impact preview failed: '+err.message;
+   btn.disabled=false;return}
   editingGroup.commands.forEach(m=>delete m.tab_manual);
   try{const d=await api('/api/collector/groups',editingGroup);const saved=normalizeCollector({groups:[d.group||editingGroup]}).groups[0];
    const ix=collector.groups.findIndex(x=>x.id===saved.id);ix>=0?collector.groups[ix]=saved:collector.groups.push(saved);
    groupMsgText='✓ Saved '+saved.name+' (group + mapping together)'
+    +((d.moves||[]).length?' · '+d.moves.length+' device(s) moving in':'')
+    +((d.ambiguous||[]).length?' · ⚠ '+d.ambiguous.length
+      +' overlap-ambiguous (kept current group; set priority)':'')
     +(d.requeued?' · recollecting '+d.requeued+' device(s)':'')
     +((d.warnings||[]).length?' · ⚠ '+d.warnings.join(' '):'');
    await loadCollector();
@@ -1585,8 +1732,13 @@ function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m
    scheduleDevicePoll(true);loadDevices()}
   catch(err){$('gMsg').textContent=err.message;btn.disabled=false}}}
 function globRegex(p){if(!p||p==='*')return'';return '^'+p.split('*').map(x=>x.replace(/[.+?^${}()|[\]\\]/g,'\\$&')).join('.*')+'$'}
-function syncGroupEdit(keepBlank=false){if(!editingGroup||!$('gName'))return;editingGroup.name=$('gName').value.trim();editingGroup.os_tag=$('gTag').value;
- editingGroup.vendor=vendorForTag(editingGroup.os_tag);editingGroup.model=$('gModel').value.trim()||'*';
+function syncGroupEdit(keepBlank=false){if(!editingGroup||!$('gName'))return;editingGroup.name=$('gName').value.trim();
+ const prevTag=editingGroup.os_tag;editingGroup.os_tag=$('gTag').value;
+ // Keep identity vendor prefilled from a stuck device (e.g. Drones EOS);
+ // only re-derive when the OS tag itself changes.
+ editingGroup.vendor=(editingGroup.vendor&&editingGroup.os_tag===prevTag)
+  ?editingGroup.vendor:vendorForTag(editingGroup.os_tag);
+ editingGroup.model=$('gModel').value.trim()||'*';
  editingGroup.min_version=$('gMin').value.trim();editingGroup.max_version=$('gMax').value.trim();
  editingGroup.priority=+$('gPriority').value||100;
  editingGroup.hardware_regex=globRegex(editingGroup.model);editingGroup.version_regex='';
@@ -1607,7 +1759,15 @@ function syncGroupEdit(keepBlank=false){if(!editingGroup||!$('gName'))return;edi
 function rawBlocks(outputs){return (outputs||[]).map((o,i)=>`<div class="rawhead"><b>Command ${i+1}: ${esc(o.command)}</b><button type="button" class="btn" data-copyraw="${i}">Copy raw</button></div><pre class="rawout" data-rawblock="${i}">${esc(o.raw||o.error||'')}</pre>`).join('')||'<p class="muted">No raw output.</p>'}
 function renderUnidentified(){$('unCount').textContent=collector.unidentified.length?'('+collector.unidentified.length+')':'';
  if(!collector.unidentified.length){$('unList').innerHTML='<div class="frame"><div class="empty"><b>Nothing stuck</b>Every imported device filled vendor, OS, version and hardware and moved into its Device Group.</div></div>';return}
- $('unList').innerHTML=collector.unidentified.map((d,di)=>{const rule=collector.identify.find(r=>r.id===d.identity?.rule_id)||collector.identify[0]||{regex:{},commands:[],os_tag:''};
+ $('unList').innerHTML=collector.unidentified.map((d,di)=>{
+  if(isNoGroup(d)){const id=d.identity||{};
+   return `<div class="frame nif"><h2>${esc(d.hostname||d.ip)} <span class="mono muted">${esc(d.ip)}</span> <span class="pill bad">identified — no group</span></h2>
+   <p class="banner"><b>Identified — but no Device Group.</b> Identity is filled (${esc(id.vendor||'')} · ${esc(id.os||'')} ${esc(id.version||'')} · ${esc(id.hardware||'')}), so this is <b>not</b> a regex problem and there is no regex to fix here. ${esc(noGroupReason(d))}. No group commands have run.</p>
+   <p>${hasPerm('collector.write')
+     ?createGroupBtn(d)+restoreDefaultsBtn(d)
+       +' <span class="muted">Saving the group recollects this device by itself.</span>'
+     :'<span class="muted">Ask a user with collector write permission to create or match a Device Group.</span>'}</p></div>`}
+  const rule=collector.identify.find(r=>r.id===d.identity?.rule_id)||collector.identify[0]||{regex:{},commands:[],os_tag:''};
   const raw=(d.identify_outputs||[]).map(o=>o.raw||'').join('\n');
   const missing=(d.identify_missing||[]).map(f=>({vendor:'Vendor',os:'OS',version:'Version',hardware:'Hardware'}[f]||f));
   return `<form class="frame nif" data-unform="${di}"><h2>${esc(d.hostname||d.ip)} <span class="mono muted">${esc(d.ip)}</span> <span class="pill bad">stuck — fix regex</span></h2>
@@ -1627,7 +1787,11 @@ function renderUnidentified(){$('unCount').textContent=collector.unidentified.le
 $('unList').oninput=e=>{const form=e.target.closest('[data-unform]');if(!form)return;const di=+form.dataset.unform;
  const d=collector.unidentified[di],raw=(d.identify_outputs||[]).map(o=>o.raw||'').join('\n'),rx={};
  for(const[k]of RXF)rx[k]=$('unrx-'+di+'-'+k).value;$('unprev-'+di).innerHTML=rxPreview(rx,raw)};
-$('unList').onclick=async e=>{const copy=e.target.closest('[data-copyraw]'),use=e.target.closest('[data-use]');
+$('unList').onclick=async e=>{const copy=e.target.closest('[data-copyraw]'),use=e.target.closest('[data-use]'),
+ cg=e.target.closest('[data-create-group]'),rd=e.target.closest('[data-restore-defaults]');
+ if(cg){await createGroupForDevice(collector.unidentified.find(x=>x.ip===cg.dataset.createGroup)
+   ||importedDevices.find(x=>x.ip===cg.dataset.createGroup));return}
+ if(rd){await restoreDefaultGroups();return}
  if(copy){const pre=copy.closest('form').querySelector(`[data-rawblock="${copy.dataset.copyraw}"]`);
   try{await navigator.clipboard.writeText(pre.textContent);copy.textContent='Copied'}catch(_){const r=document.createRange();r.selectNodeContents(pre);const sel=window.getSelection();sel.removeAllRanges();sel.addRange(r)}return}
  if(use){const[di,f]=use.dataset.use.split(':');const sel=window.getSelection().toString().trim();

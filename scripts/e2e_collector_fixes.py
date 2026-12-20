@@ -67,8 +67,13 @@ def out(cmd, ip):
     if ip.endswith(".30") and cmd.split()[0] in ("show","display","get","info"):
         return "% Invalid input detected\n"
     if "show version" in cmd:
+        if ip.endswith((".50",".52")):
+            return "Cisco IOS XE Software, Version 14.2\n"
+        if ip.endswith(".51"):
+            return "Cisco IOS XE Software, Version 13.5\n"
         return CAT if ip.endswith(".10") else EOS
     if "show inventory" in cmd:
+        if ip.endswith((".50",".51",".52")): return "PID: 2960\n"
         return "PID: C9300-48P\n" if ip.endswith(".10") else "Model: DCS-7050\n"
     if "show running-config" in cmd:
         return ("hostname sw1\nsnmp-server community public RO\nenable secret 5 $1$xyz\n"
@@ -79,6 +84,9 @@ def out(cmd, ip):
     if "show vlan" in cmd:
         return "vlan 1, 15\n"
     if "show ip interface brief" in cmd:
+        if ip.endswith((".50",".51",".52")):
+            return ("GigabitEthernet1/0/1 10.0.0.50 YES manual up up\n"
+                    "Loopback0 1.1.1.1 YES manual up up\n")
         return "Ethernet1 10.0.0.9/24 up up\nLoopback0 1.1.1.1/32 up up\nmgmt 10.0.0.9/24\n"
     if "show interfaces status" in cmd:
         return "mgmt 10.9.9.9/24\n"
@@ -94,6 +102,8 @@ def out(cmd, ip):
         if cmd=="hostname": return "web-prod-01\n"
     return "ok "+cmd+"\n"
 ip=target.split("@")[-1]
+if ip.endswith(".52") and remote.strip()=="show vlan":
+    sys.stderr.write("% Invalid input detected\n"); sys.exit(1)
 if target.startswith("jumpuser@"):
     script=sys.stdin.read()
     note("NESTED "+("nested_ok" if "SSHPASS='goodpass'" in script and "admin@10.0.0.20" in script else "nested_BAD"))
@@ -328,7 +338,8 @@ try:
     end=time.time()+30; dev=None
     while time.time()<end:
         dev=devices()["10.0.0.9"]
-        if dev.get("collection_status")=="done" and dev.get("device_tabs"): break
+        rows=(dev.get("device_tabs",{}).get("Neighbours",{}).get("rows") or [])
+        if dev.get("collection_status")=="done" and rows and rows[0][:2]==["LLDP","switch2"]: break
         time.sleep(0.3)
     tabs=dev.get("device_tabs",{})
     check("collection fills Neighbours tab",
@@ -562,6 +573,169 @@ try:
     c,v=req("DELETE",FE+"/api/devices/10.0.0.42"); assert c==200,v
     c,v=req("GET",FE+"/api/identifiers?device=10.0.0.42"); assert c==200,v
     check("device removal removes identifiers", v["identifiers"]==[], v)
+
+    # ---- overlapping groups: broad 13-15 vs narrow 14-14.5 ----
+    broad={"id":"grp-ios-broad","name":"IOS 13-15 2960","vendor":"Cisco",
+      "os_tag":"ios-xe","model":"2960","min_version":"13","max_version":"15",
+      "priority":5,"enabled":True,"version_regex":"","hardware_regex":"",
+      "commands":[{"command":"show vlan brief","parser_id":""}]}
+    c,v=req("POST",FE+"/api/collector/groups",broad); assert c==200,v
+    c,v=req("POST",FE+"/api/import",{"devices":[
+      {"ip":"10.0.0.50","hostname":"sw14","credential_profile_id":"prof-good","via":"direct"},
+      {"ip":"10.0.0.51","hostname":"sw13","credential_profile_id":"prof-good","via":"direct"},
+      {"ip":"10.0.0.52","hostname":"sw14fail","credential_profile_id":"prof-good","via":"direct"}]})
+    assert c==200,v
+    d=wait_status(["10.0.0.50","10.0.0.51","10.0.0.52"],{"done"})
+    check("overlap devices start in broad group",
+          all(d[ip].get("group_id")=="grp-ios-broad"
+              for ip in ("10.0.0.50","10.0.0.51","10.0.0.52")), d["10.0.0.50"])
+    stay_snap_at=d["10.0.0.51"]["snapshots"][0]["collected_at"]
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    ios_parser=[x for x in st["suggested_commands"]["ios-xe"]
+                if x["command"]=="show ip interface brief"][0]
+    narrow={"id":"grp-ios-narrow","name":"IOS 14-14.5 2960","vendor":"Cisco",
+      "os_tag":"ios-xe","model":"2960","min_version":"14","max_version":"14.5",
+      "priority":5,"enabled":True,"version_regex":"","hardware_regex":"",
+      "commands":[
+        {"command":"show ip interface brief",
+         "parser_id":ios_parser["parser_id"],"device_tab":"Interfaces",
+         "field_map":{"INTERFACE":"Interfaces.interface",
+                      "IP_ADDRESS":"Interfaces.ip",
+                      "STATUS":"Interfaces.status"}},
+        {"command":"show vlan","parser_id":""}]}
+    c,v=req("POST",FE+"/api/collector/groups/preview",narrow,
+            token="viewer-token")
+    check("group preview viewer forbidden", c==403, c)
+    c,pv=req("POST",FE+"/api/collector/groups/preview",narrow); assert c==200,pv
+    check("overlap preview 14.2 moves narrower, 13.5 stays",
+          {m["ip"] for m in pv["moves"]}=={"10.0.0.50","10.0.0.52"}
+          and all("narrower version range" in m["reason"] for m in pv["moves"])
+          and any(m["ip"]=="10.0.0.51" for m in pv["stays"]), pv)
+    c,v=req("POST",FE+"/api/collector/groups",narrow); assert c==200,v
+    check("group save response targeted moves",
+          {m["ip"] for m in v.get("moves",[])}=={"10.0.0.50","10.0.0.52"}, v)
+    for _ in range(100):
+        dev=devices()["10.0.0.50"]
+        if dev.get("group_id")=="grp-ios-narrow" \
+                and dev.get("collection_status")=="done": break
+        time.sleep(0.3)
+    d=devices()
+    check("narrow group auto-recollects 14.2 without manual rerun",
+          dev.get("group_id")=="grp-ios-narrow"
+          and "narrower version range" in dev.get("group_match_reason","")
+          and [s["command"] for s in dev["snapshots"]]
+              ==["show ip interface brief","show vlan"]
+          and bool(dev.get("device_tabs",{}).get("Interfaces",{}).get("rows")),
+          dev)
+    for _ in range(100):
+        dev=devices()["10.0.0.52"]
+        if dev.get("collection_status")=="partial" \
+                and (dev.get("group_move_pending") or {}).get("error"): break
+        time.sleep(0.3)
+    d=devices()
+    check("partial move keeps old group/data stale pending",
+          dev.get("group_id")=="grp-ios-broad"
+          and dev.get("data_stale") is True
+          and [s["command"] for s in dev["snapshots"]]==["show vlan brief"]
+          and (dev.get("group_move_pending") or {}).get("to_group_id")
+              =="grp-ios-narrow"
+          and "partial" in (dev.get("group_move_pending") or {}).get("error",""),
+          dev)
+    dev=devices()["10.0.0.51"]
+    check("13.5 stays broad and was not recollected",
+          dev.get("group_id")=="grp-ios-broad"
+          and dev["snapshots"][0]["collected_at"]==stay_snap_at, dev)
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    check("builtin parser assigned to brand-new narrow group",
+          "grp-ios-narrow" in [p for p in st["parsers"]
+            if p["id"]==ios_parser["parser_id"]][0].get("group_ids",[]),
+          ios_parser)
+    c,v=req("GET",FE+"/api/events?limit=500"); assert c==200
+    check("device.group_changed + group_move_failed events",
+          any(e["type"]=="device.group_changed"
+              and e["data"].get("ip")=="10.0.0.50"
+              and e["data"].get("from_group_id")=="grp-ios-broad"
+              and e["data"].get("to_group_id")=="grp-ios-narrow"
+              and "narrower" in e["data"].get("reason","")
+              for e in v["events"])
+          and any(e["type"]=="device.group_move_failed"
+              and e["data"].get("ip")=="10.0.0.52" for e in v["events"]),
+          v["events"][-10:])
+    # partial overlap preview: ambiguous, no silent steal
+    cand=dict(narrow); cand.update(id="grp-ios-partial",
+      name="IOS 13.8-14.4 2960",min_version="13.8",max_version="14.4")
+    c,pv=req("POST",FE+"/api/collector/groups/preview",cand); assert c==200,pv
+    check("partial overlap preview ambiguous, current kept",
+          any(m["ip"]=="10.0.0.50" for m in pv["ambiguous"])
+          and not any(m["ip"]=="10.0.0.50" for m in pv["moves"]), pv)
+    # ---- no Device Group at all, then restore defaults ----
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    all_ids=[g["id"] for g in st["groups"]]
+    c,v=req("POST",FE+"/api/collector/groups/delete",{"ids":all_ids})
+    assert c==200,v
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    check("all groups deleted, none auto-restored on load",
+          st["groups"]==[], st["groups"])
+    c,v=req("POST",FE+"/api/collector/groups/restore-defaults",{},
+            token="viewer-token")
+    check("restore defaults viewer forbidden", c==403, c)
+    c,v=req("POST",FE+"/api/import",{"devices":[
+      {"ip":"10.0.0.60","hostname":"eos-nogroup",
+       "credential_profile_id":"prof-good","via":"direct"}]})
+    assert c==200,v
+    d=wait_status(["10.0.0.60"],{"stuck"})
+    dev=d["10.0.0.60"]
+    check("identified stuck no_group explicit empty-groups reason",
+          dev.get("identity_status")=="identified"
+          and dev.get("identify_missing")==["device_group"]
+          and not dev.get("group_id")
+          and any("no Device Group has been created yet" in r
+                  for rej in dev.get("group_rejections",[])
+                  for r in rej.get("reasons",[])), dev)
+    c,v=req("GET",FE+"/api/events?limit=500"); assert c==200
+    check("device.no_group event explicit reason + groups_total 0",
+          any(e["type"]=="device.no_group"
+              and e["data"].get("ip")=="10.0.0.60"
+              and e["data"].get("groups_total")==0
+              and "no Device Group has been created yet"
+                  in e["data"].get("reason","") for e in v["events"]),
+          v["events"][-10:])
+    # custom group/parser must survive restore untouched
+    c,v=req("POST",FE+"/api/collector/groups",
+      {"id":"grp-custom-keep","name":"Custom Keep","vendor":"Arista",
+       "os_tag":"eos","model":"NOPE-*","priority":1,"enabled":True,
+       "version_regex":"","hardware_regex":"",
+       "commands":[{"command":"show vlan","parser_id":""}]})
+    assert c==200,v
+    c,v=req("POST",FE+"/api/collector/parsers",
+      {"vendor":"Arista","command":"show vlan","custom_tag":"keep",
+       "template":"Value VLAN (\\S+)\n\nStart\n  ^vlan ${VLAN}$$ -> Record",
+       "raw":"vlan 1","group_ids":["grp-custom-keep"]})
+    assert c==200,v
+    custom_pid=v["parser"]["id"]
+    wait_status(["10.0.0.60"],{"stuck"})
+    c,v=req("POST",FE+"/api/collector/groups/restore-defaults",{})
+    assert c==200,v
+    check("restore defaults adds missing, moves stuck device",
+          "all-eos" in v.get("added",[])
+          and any(m["ip"]=="10.0.0.60" for m in v.get("moves",[])), v)
+    d=wait_status(["10.0.0.60"],{"done","partial"})
+    dev=d["10.0.0.60"]
+    check("restore auto-recollects stuck device into default group",
+          dev.get("group_id")=="all-eos", dev)
+    c,st=req("GET",FE+"/api/collector/state"); assert c==200
+    custom=[g for g in st["groups"] if g["id"]=="grp-custom-keep"]
+    check("restore never overwrites custom group/parser",
+          len(custom)==1 and custom[0]["name"]=="Custom Keep"
+          and [p for p in st["parsers"] if p["id"]==custom_pid][0]
+              ["group_ids"]==["grp-custom-keep"], st["groups"])
+    c,v=req("POST",FE+"/api/collector/groups/restore-defaults",{})
+    check("restore defaults idempotent", c==200 and v.get("added_count")==0, v)
+    c,v=req("GET",FE+"/api/events?limit=500"); assert c==200
+    check("defaults_restored event emitted",
+          any(e["type"]=="device_groups.defaults_restored"
+              and e["data"].get("added_count",0)>0 for e in v["events"]),
+          v["events"][-10:])
     # fail closed: discovery with no token (and placeholder) denies all
     for label,extra in [("no token",{}),("placeholder token",{"VAULT_INTERNAL_TOKEN":"change-me-in-prod"})]:
         port=free_port(); e=dict(env,PORT=str(port)); e.pop("VAULT_INTERNAL_TOKEN",None)
