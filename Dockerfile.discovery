@@ -5,9 +5,9 @@ COPY src ./src
 COPY static ./static
 RUN cargo build --release --bin discovery
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping openssh-client sshpass snmp && rm -rf /var/lib/apt/lists/* && useradd -r -u 10001 app
+RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping openssh-client sshpass snmp && rm -rf /var/lib/apt/lists/* && useradd -r -u 10001 -m -d /home/app app && mkdir -p /home/app/.ssh && chmod 700 /home/app/.ssh && chown -R app:app /home/app
 COPY --from=build /src/target/release/discovery /usr/local/bin/discovery
 USER app
-ENV PORT=8081
+ENV PORT=8081 HOME=/home/app
 EXPOSE 8081
 CMD ["discovery"]
