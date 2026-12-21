@@ -230,6 +230,9 @@ CREATE INDEX IF NOT EXISTS device_identifiers_device_idx
 CREATE TABLE IF NOT EXISTS itsm_tickets (
   idempotency_key TEXT PRIMARY KEY, ticket_id TEXT NOT NULL UNIQUE,
   data JSONB NOT NULL, created_at BIGINT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS populator_actions (
+  idempotency_key TEXT PRIMARY KEY, action TEXT NOT NULL,
+  data JSONB NOT NULL, created_at BIGINT NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');

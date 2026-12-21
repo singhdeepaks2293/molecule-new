@@ -807,7 +807,7 @@ function parsedTargets(){const t=$('targets').value.split(/[,;\s]+/).filter(Bool
 $('targets').oninput=parsedTargets;parsedTargets();
 $('tryExample').onclick=()=>{$('targets').value='10.0.0.0/24, 10.10.10.0/24,192.168.1.4,20.0.0.1';parsedTargets();$('targets').focus()};
 function payload(){return{mode,targets:$('targets').value.trim(),timeout_ms:+$('timeout').value,probes:{icmp:$('pIcmp').checked,ssh:$('pSsh').checked,snmp:$('pSnmp').checked},snmp_profile_id:$('snmpProfile').value,ssh_profile_id:$('sshProfile').value,jump_profile_id:mode==='jump'?$('jumpProfile').value:'',jump:{ip:$('jumpIp').value.trim(),port:+$('jumpPort').value||22}}}
-async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d}
+async function api(path,body){const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Molecule-CSRF':'1'},body:JSON.stringify(body)});const d=await r.json();if(!r.ok)throw new Error(d.error||r.status);return d}
 function log(t){const e=$('log');e.classList.add('show');e.textContent+=t+'\n';e.scrollTop=e.scrollHeight}
 $('testJump').onclick=async()=>{const st=$('jumpStatus');st.className='status';st.textContent='Connecting…';try{const d=await api('/api/jump/test',payload());st.className='status ok';st.textContent='✓ '+d.message}catch(e){st.className='status bad';st.textContent=e.message}loadEvents()};
 function pill(v,on){if(!on)return'<span class="pill skip">Not checked</span>';if(v===null||v===undefined)return'<span class="pill wait">Checking…</span>';return v?'<span class="pill ok">Reachable</span>':'<span class="pill no">No reply</span>'}
@@ -833,7 +833,7 @@ const UI_VERSION='__UI_VERSION__';
 async function checkUiVersion(){try{const h=await(await fetch('/health',{cache:'no-store'})).json();
  if(h.ui_version&&UI_VERSION!=='__UI_VERSION__'&&h.ui_version!==UI_VERSION)$('uiStale').classList.remove('hidden')}catch(e){}}
 const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],['groups','Groups'],['unidentified','Unidentified'],['parsers','Parsers'],['topology','Topology'],['sot','Sot'],['users','Users'],['roles','Roles'],['sessions','Sessions'],['mfa','Mfa'],['logs','Logs']];
-let sotSec='Overview',sotSub='',dummyKey='',sotEntity='',sotSearch='',sotOffset=0,sotLimit=25,sotDetail=null,sotReg=null,harvSearch='',harvOffset=0,harvLimit=25,harvDetail=null,harvRows=[],popSearch='',popOffset=0,popLimit=25,popDetail=null,popRows=[],sotGen=0;
+let sotSec='Overview',sotSub='',dummyKey='',sotEntity='',sotSearch='',sotOffset=0,sotLimit=25,sotDetail=null,sotReg=null,harvSearch='',harvOffset=0,harvLimit=25,harvDetail=null,harvRows=[],popSearch='',popOffset=0,popLimit=25,popDetail=null,popRows=[],sotGen=0,popActionMsg='',popActionKeys={};
 const SOT_CATS=['Overview','All entities · 113','DCIM','IPAM','Circuits','Virtualization','Cloud','VPN','Wireless','Organization','Extensibility','System & audit','Sync & drift'];
 const HARVEST_TABS=['Dashboard','Targets','Collectors','Schedules','Runs','Raw outputs','Parsed records','Consumers pull/ack','Health','Retention','API','Settings'];
 const POP_TABS=['Dashboard','Sources','Runs','Diff preview','Conflicts','Baseline','Approve & Raise Ticket','Drift','Direct write rules','Audit','API','Settings'];
@@ -841,6 +841,7 @@ function svcState(d,id){const s=(d.services||[]).find(x=>x.id===id);return s?s.s
 function unavailable(title,state,milestone){return `<section class="frame"><h2>${esc(title)}</h2><p><span class="pill">${esc(state)}</span></p><p class="note">No data shown — backend arrives in ${esc(milestone)}. This is an honest unavailable state, not sample data. Configure the service URL env and complete that milestone to populate this screen.</p></section>`}
 function subNav(tabs){return '<div class="subnav">'+tabs.map(t=>`<button type="button" data-sub="${esc(t)}" class="${(sotSub||tabs[0])===t?'active':''}">${esc(t)}</button>`).join('')+'</div>'}
 function sotStatePill(s){const pill={ok:'ok',degraded:'warn',not_configured:'',unavailable:'bad',timeout:'bad',auth_error:'bad'}[s]||'';return `<span class="pill ${pill}">${esc(String(s||'unknown').replace('_',' '))}</span>`}
+function canSotApprove(){const preview=$('viewAsRole')?.value||'';return (typeof perms!=='undefined'&&perms.includes('sot.approve'))&&(!preview||['admin','l3'].includes(preview))}
 function canSotRead(){const preview=$('viewAsRole')?.value||'';return (typeof perms!=='undefined'&&perms.includes('sot.read'))&&preview!=='viewer'}
 async function forgesotHtml(d){
  if(!sotReg){try{sotReg=await(await fetch('/api/integrations/forgesot/entities')).json()}catch(e){sotReg={state:'unavailable',categories:[],entities:[]}}}
@@ -945,9 +946,9 @@ const POP_RES={'Dashboard':'dashboard','Sources':'sources','Runs':'runs','Diff p
 async function populatorHtml(d){
  const tab=sotSub||'Dashboard',res=POP_RES[tab]||'dashboard';
  const state=svcState(d,'populator');
- let h=`<section class="frame"><h2>Populator · ${esc(tab)}</h2><p>${sotStatePill(state)} <span class="note">Read-only M4 — no Run/approve/write/ticket actions here. Rules: Run manual only, scheduled diff plan-only never auto-apply, ticket only on Approve &amp; Raise Ticket (M5), baseline cap 20, sync locked on undocumented change, direct write Admin+L3 / delete second-person, adaptor neither. ${state==='not_configured'?'Not configured — set FORGE_SOT_POPULATOR_URL (or POPULATOR_URL) to enable. No fake rows shown.':state==='ok'?'Live from Populator.':'Populator '+esc(state)+' — no rows shown.'}</span></p>`;
+ let h=`<section class="frame"><h2>Populator · ${esc(tab)}</h2><p>${sotStatePill(state)} <span class="note">M5 manual actions — Run/approve/baseline-plan only, Admin/L3. Rules: Run manual only, scheduled diff plan-only never auto-apply, ticket only on Approve &amp; Raise Ticket click, baseline cap 20, sync locked on undocumented change, direct write Admin+L3 / delete second-person, adaptor neither. ${state==='not_configured'?'Not configured — set FORGE_SOT_POPULATOR_URL (or POPULATOR_URL) to enable. No fake rows shown.':state==='ok'?'Live from Populator.':'Populator '+esc(state)+' — no rows shown.'}</span></p>`;
  if(res==='api'){
-  h+='<ul><li><code>GET /api/integrations/populator</code> — sot.view, resource index</li><li><code>GET /api/integrations/populator/{resource}?limit&amp;offset&amp;search</code> — sot.read, read-only allowlist: dashboard/sources/runs/items/diff/conflicts/queues/approve/cables/tickets(fixture)/baseline/governance/audit/drift/settings</li></ul></section>';
+  h+='<ul><li><code>GET /api/integrations/populator</code> — sot.view, resource index</li><li><code>GET /api/integrations/populator/{resource}?limit&amp;offset&amp;search</code> — sot.read, read-only allowlist: dashboard/sources/runs/items/diff/conflicts/queues/approve/cables/tickets(fixture)/baseline/governance/audit/drift/settings</li><li><code>POST /api/integrations/populator/actions/{approve-raise-ticket|run|baseline-plan}</code> — sot.approve Admin/L3, confirm + idempotency_key + CSRF header, separate write token env</li></ul></section>';
   return h;
  }
  if(!canSotRead())return h+'<p class="note">Populator rows need <b>sot.read</b>. Viewer sees status only — no data leak.</p></section>';
@@ -965,13 +966,14 @@ async function populatorHtml(d){
  const cell=v=>v==null?'—':typeof v==='object'?esc(JSON.stringify(v).slice(0,80)):esc(String(v).slice(0,80));
  if(rows.length===1&&['dashboard','baseline','governance','settings'].includes(res)){
   h+=`<div class="tablewrap"><table class="sottable"><tbody>`+
-   Object.entries(rows[0]).map(([k,v])=>`<tr><td data-l="Field"><b>${esc(k)}</b></td><td>${cell(v)}</td></tr>`).join('')+'</tbody></table></div></section>';
-  return h;
+   Object.entries(rows[0]).map(([k,v])=>`<tr><td data-l="Field"><b>${esc(k)}</b></td><td>${cell(v)}</td></tr>`).join('')+'</tbody></table></div>';
+  if(tab==='Baseline')h+=popBaselineHtml();
+  return h+'</section>';
  }
  const keys=rows.length?Object.keys(rows[0]):[];
  const pref=['dedup_key','queue','class','state','direction','name','ticket_id','kind','serial','device','age_cycles','created_at'];
  const cols=[...pref.filter(k=>keys.includes(k)),...keys.filter(k=>!pref.includes(k))].slice(0,6);
- h+=`<p class="note">${page.count} record(s) · showing ${rows.length} · offset ${page.offset}${tab==='Approve & Raise Ticket'?' · read queue only — approving/raising is M5, dummy ticket below':''}</p>`;
+ h+=`<p class="note">${page.count} record(s) · showing ${rows.length} · offset ${page.offset}${tab==='Approve & Raise Ticket'?' · select one item, then Approve & Raise Ticket — never auto-raised':''}</p>`;
  h+=rows.length?`<div class="tablewrap"><table class="sottable"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>`+
   rows.map((r,i)=>`<tr class="devrow" data-prow="${i}">${cols.map(c=>`<td data-l="${esc(c)}">${cell(r[c])}</td>`).join('')}</tr>`).join('')+'</tbody></table></div>'
   :'<p class="note">No records in Populator for this resource/search.</p>';
@@ -981,7 +983,48 @@ async function populatorHtml(d){
   h+=`<h3>Detail — ${esc(popDetail.dedup_key||popDetail.name||popDetail.ticket_id||tab)}</h3><div class="tablewrap"><table class="sottable"><tbody>`+
    Object.entries(popDetail).map(([k,v])=>`<tr><td data-l="Field"><b>${esc(k)}</b></td><td>${cell(v)}</td></tr>`).join('')+'</tbody></table></div>';
  }
+ if(tab==='Approve & Raise Ticket')h+=popApproveHtml(rows);
+ if(tab==='Runs')h+=popRunHtml();
+ if(tab==='Baseline')h+=popBaselineHtml();
  return h+'</section>';
+}
+function popActionNote(){return popActionMsg?`<div class="status ${popActionMsg.startsWith('✓')?'ok':'bad'}" role="alert">${esc(popActionMsg)}</div>`:''}
+function popApproveHtml(rows){
+ const can=canSotApprove();
+ const opts=rows.filter(r=>r.dedup_key).map(r=>`<option value="${esc(r.dedup_key)}">${esc(r.dedup_key)} · ${esc(r.class||'')} · ${esc(r.state||'')}</option>`).join('');
+ return `<h3>Approve &amp; Raise Ticket</h3>
+ <p class="note">Manual only. This raises a Populator fixture ticket + a local <b>DUMMY</b> ITSM ticket. Sync stays locked until ITSM approval. Nothing is applied, written to ForgeSoT, or pushed to a device. No self-approval.</p>
+ <div class="grid"><label>Queue item<select id="popApproveKey">${opts||'<option value="">No queue items</option>'}</select></label>
+ <label>Justification<input type="text" id="popJustification" placeholder="Why is this approved?"></label></div>
+ <p><button type="button" class="btn p" id="popApproveBtn" ${can&&opts?'':'disabled'}>Approve &amp; Raise Ticket</button>
+ ${can?'':'<span class="note">Needs sot.approve (Admin/L3) — viewer/operator cannot approve.</span>'}</p>${popActionNote()}`;
+}
+function popRunHtml(){
+ const can=canSotApprove();
+ return `<h3>Manual Run</h3><p class="note">Manual only, never scheduled. Run is plan-only: nothing applied, no ticket raised. Scheduled diff/conflict cycles stay read/plan-only.</p>
+ <p><button type="button" class="btn p" id="popRunBtn" ${can?'':'disabled'}>Run plan now</button>
+ ${can?'':'<span class="note">Needs sot.approve (Admin/L3).</span>'}</p>${popActionNote()}`;
+}
+function popBaselineHtml(){
+ const can=canSotApprove();
+ return `<h3>Baseline plan</h3><p class="note"><b>Cap 20 devices.</b> Enumerate serials only — no selectors, no whole-network. Baseline plan only: no write, manual trigger + ticket approval still required after.</p>
+ <label>Serials (comma separated, max 20)<input type="text" id="popSerials" placeholder="SERIAL1, SERIAL2"></label>
+ <p><button type="button" class="btn p" id="popBaselineBtn" ${can?'':'disabled'}>Baseline plan</button>
+ ${can?'':'<span class="note">Needs sot.approve (Admin/L3).</span>'}</p>${popActionNote()}`;
+}
+function popIdem(action){if(!popActionKeys[action])popActionKeys[action]=action+'-'+Date.now()+'-'+Math.random().toString(36).slice(2,10);return popActionKeys[action]}
+async function popAction(action,body,confirmOpts){
+ if(!await askConfirm(confirmOpts))return;
+ try{
+  const d=await api('/api/integrations/populator/actions/'+action,
+   {...body,confirm:true,idempotency_key:popIdem(action)});
+  popActionKeys[action]='';
+  popActionMsg='✓ '+action+' done'+(d.duplicate?' (already done, no duplicate)':'')+
+   (d.dummy_ticket?.ticket_id?' — DUMMY ticket '+d.dummy_ticket.ticket_id:'')+
+   (d.downstream?.ticket_id?' · Populator ref '+d.downstream.ticket_id:'')+
+   ' — no real ITSM ticket, nothing applied.';
+ }catch(e){popActionMsg=e.message+' (retry keeps the same idempotency key)'}
+ await loadSot();
 }
 
 function wireSotTables(){
@@ -1008,6 +1051,20 @@ function wireSotTables(){
  const pp=globalThis._popPage||{};
  const ppv=$('popPrev');if(ppv)ppv.onclick=()=>{popOffset=pp.previous_offset??0;popDetail=null;loadSot()};
  const pnx=$('popNext');if(pnx)pnx.onclick=()=>{popOffset=pp.next_offset??popOffset;popDetail=null;loadSot()};
+ const pab=$('popApproveBtn');if(pab)pab.onclick=()=>{const key=$('popApproveKey').value;
+  popAction('approve-raise-ticket',{key,justification:$('popJustification').value},
+   {title:'Approve & Raise Ticket?',confirmLabel:'Approve & Raise Ticket',
+    body:'Exact consequence: raises a Populator fixture ticket for this item and creates a local DUMMY ITSM ticket. Sync stays locked until ITSM approval. Nothing is applied, written to ForgeSoT, or pushed to a device. Tickets are never auto-raised — this click is the raise.',
+    items:[key]})};
+ const prb=$('popRunBtn');if(prb)prb.onclick=()=>popAction('run',{},
+  {title:'Manual Run?',confirmLabel:'Run plan now',
+   body:'Exact consequence: Populator builds a plan only. Nothing applied, no ticket raised, no device touched. Scheduled cycles remain diff/conflict read/plan-only.'});
+ const pbb=$('popBaselineBtn');if(pbb)pbb.onclick=()=>{const serials=$('popSerials').value.split(',').map(x=>x.trim()).filter(Boolean);
+  if(serials.length>20){popActionMsg='Baseline refused: '+serials.length+' devices > cap 20';loadSot();return}
+  popAction('baseline-plan',{serials},
+   {title:'Baseline plan?',confirmLabel:'Baseline plan',
+    body:'Exact consequence: baseline plan only for the enumerated serials (cap 20). No write happens; manual trigger + ticket approval are still required after.',
+    items:serials})};
 }
 async function loadSot(sec){const gen=++sotGen;
  if(sec&&sec!==sotSec){sotSec=sec;sotSub='';
@@ -1027,7 +1084,7 @@ async function loadSot(sec){const gen=++sotGen;
   }else if(sotSec==='populator'){h=subNav(POP_TABS)+await populatorHtml(d);
    if((sotSub||'')==='Approve & Raise Ticket')h+=await dummyTicketHtml(d);
   }else if(sotSec==='netsot'){h=unavailable('External SoT · netsot',svcState(d,'netsot'),'M6 (adapters/health/external match)')+'<p class="note">netsot syncs ForgeSoT ⇄ NetBox/Nautobot/Infoblox, normalize/denormalize, YAML mapping, read-only default; push opt-in per adapter in M8.</p>';
-  }else if(sotSec==='api'){h=`<section class="frame"><h2>API explorer</h2><p class="note">Real Molecule endpoints available now:</p><ul><li><code>GET /api/integrations/status</code> — sot.view</li><li><code>GET /api/integrations/forgesot/entities</code> — sot.view, 113 registry/categories</li><li><code>GET /api/integrations/forgesot/entities/{entity}?limit&amp;offset&amp;search</code> — sot.read, read-only, limit capped 100</li><li><code>GET /api/integrations/forgeharvest/{resource}</code> — sot.read, M3 Harvest read allowlist, raw metadata only</li><li><code>GET /api/integrations/populator/{resource}</code> — sot.read, M4 Populator read allowlist, no actions</li><li><code>GET /api/integrations/itsm/tickets</code> — sot.view, DUMMY list</li><li><code>POST /api/integrations/itsm/tickets</code> — sot.approve, DUMMY create</li><li><code>GET /api/events</code> — logs</li></ul><p class="note">netsot data APIs arrive with M6; Populator approve/run actions M5.</p></section>`;
+  }else if(sotSec==='api'){h=`<section class="frame"><h2>API explorer</h2><p class="note">Real Molecule endpoints available now:</p><ul><li><code>GET /api/integrations/status</code> — sot.view</li><li><code>GET /api/integrations/forgesot/entities</code> — sot.view, 113 registry/categories</li><li><code>GET /api/integrations/forgesot/entities/{entity}?limit&amp;offset&amp;search</code> — sot.read, read-only, limit capped 100</li><li><code>GET /api/integrations/forgeharvest/{resource}</code> — sot.read, M3 Harvest read allowlist, raw metadata only</li><li><code>GET /api/integrations/populator/{resource}</code> — sot.read, M4 Populator read allowlist</li><li><code>POST /api/integrations/populator/actions/{approve-raise-ticket|run|baseline-plan}</code> — sot.approve Admin/L3, M5 manual actions, confirm + idempotency + CSRF</li><li><code>GET /api/integrations/itsm/tickets</code> — sot.view, DUMMY list</li><li><code>POST /api/integrations/itsm/tickets</code> — sot.approve, DUMMY create</li><li><code>GET /api/events</code> — logs</li></ul><p class="note">netsot data APIs arrive with M6.</p></section>`;
   }
   if(gen!==sotGen)return; // stale load must not overwrite newer view
   $('sotBody').innerHTML=h;$('sotMsg').textContent='';

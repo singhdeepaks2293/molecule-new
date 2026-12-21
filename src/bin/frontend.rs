@@ -30,6 +30,7 @@ static COLLECTOR_LOCK: Mutex<()> = Mutex::new(());
 static EVENT_LOCK: Mutex<()> = Mutex::new(());
 static IDENT_LOCK: Mutex<()> = Mutex::new(());
 static ITSM_LOCK: Mutex<()> = Mutex::new(());
+static POP_ACTION_LOCK: Mutex<()> = Mutex::new(());
 /// B1: at most 4 collections run at once, however many devices a group
 /// save/delete requeues. Queue holds (ip, actor); in_system is every ip
 /// queued or running (one in-flight collection per device); rerun maps
@@ -348,6 +349,10 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/api/integrations/forgeharvest") => Some("sot.view"),
         ("GET", p) if p.starts_with("/api/integrations/forgeharvest/") =>
             Some("sot.read"),
+        // M5: Populator actions = sot.approve (Admin/L3 only; operator
+        // and viewer forbidden even though Populator itself allows more).
+        ("POST", p) if p.starts_with("/api/integrations/populator/actions/") =>
+            Some("sot.approve"),
         // M4: Populator index = sot.view; resource rows = sot.read.
         ("GET", "/api/integrations/populator") => Some("sot.view"),
         ("GET", p) if p.starts_with("/api/integrations/populator/") =>
@@ -961,6 +966,12 @@ fn probe_integration(hostport: &str, path: &str, token: Option<&str>)
 fn probe_integration_host(hostport: &str, path: &str, token: Option<&str>,
                           host_header: Option<String>)
     -> Result<(u16, Value), &'static str> {
+    request_integration("GET", hostport, path, token, host_header, None)
+}
+fn request_integration(method: &str, hostport: &str, path: &str,
+                       token: Option<&str>, host_header: Option<String>,
+                       body: Option<&Value>)
+    -> Result<(u16, Value), &'static str> {
     let addr: std::net::SocketAddr = hostport.parse()
         .or_else(|_| std::net::ToSocketAddrs::to_socket_addrs(&hostport)
             .ok().and_then(|mut i| i.next()).ok_or("unavailable"))?;
@@ -971,7 +982,11 @@ fn probe_integration_host(hostport: &str, path: &str, token: Option<&str>,
     let _ = s.set_write_timeout(Some(timeout));
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
     let host_hdr = host_header.unwrap_or_else(|| hostport.to_string());
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth}Connection: close\r\n\r\n");
+    let payload = body.map(|b| b.to_string()).unwrap_or_default();
+    let ctype = if body.is_some() {
+        format!("Content-Type: application/json\r\nContent-Length: {}\r\n", payload.len())
+    } else { String::new() };
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth}{ctype}Connection: close\r\n\r\n{payload}");
     s.write_all(req.as_bytes()).map_err(|_| "unavailable")?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
@@ -1036,6 +1051,9 @@ fn save_itsm_ticket(t: &Value) -> Result<(), String> {
 /// Returns (http_code, body). Dummy adapter only; itsm-bridge later
 /// replaces the create call behind this same boundary/idempotency rule.
 fn create_itsm_ticket(body: &Value) -> (u16, Value) {
+    create_itsm_ticket_extra(body, &json!({}))
+}
+fn create_itsm_ticket_extra(body: &Value, extra: &Value) -> (u16, Value) {
     use molecule_new::integrations as ig;
     if let Err(e) = ig::itsm_mode() {
         return (502, json!({"error": e, "mode": "unsupported", "real": false}));
@@ -1059,7 +1077,10 @@ fn create_itsm_ticket(body: &Value) -> (u16, Value) {
     let seq = existing.iter()
         .filter_map(|t| t["ticket_id"].as_str().and_then(ig::dummy_seq))
         .max().unwrap_or(0) + 1;
-    let ticket = ig::dummy_ticket_json(seq, &req, &actor(), molecule_new::now_secs());
+    let mut ticket = ig::dummy_ticket_json(seq, &req, &actor(), molecule_new::now_secs());
+    if let (Some(t), Some(e)) = (ticket.as_object_mut(), extra.as_object()) {
+        for (k, v) in e { t.insert(k.clone(), v.clone()); }
+    }
     if let Err(e) = save_itsm_ticket(&ticket) {
         return (502, json!({"error": format!("ticket store unavailable: {e}")}));
     }
@@ -1303,6 +1324,228 @@ fn populator_rows(resource: &str, query: &str) -> (u16, Value) {
     }
 }
 
+
+// ---- M5 Populator actions -------------------------------------------------
+// Manual human actions only. Scheduled diff stays plan-only downstream;
+// nothing here runs on a timer, and reads never raise tickets.
+fn pop_actions_file() -> std::path::PathBuf { data_dir().join("populator_actions.json") }
+fn load_pop_actions() -> Result<Vec<Value>, String> {
+    if molecule_new::database_url().is_some() {
+        let mut c = molecule_new::db()?;
+        let rows = c.query("SELECT data FROM populator_actions ORDER BY created_at", &[])
+            .map_err(|e| e.to_string())?;
+        return Ok(rows.iter().map(|r| r.get::<_, Value>(0)).collect());
+    }
+    Ok(std::fs::read_to_string(pop_actions_file()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+}
+fn save_pop_action(rec: &Value) -> Result<(), String> {
+    if molecule_new::database_url().is_some() {
+        let mut c = molecule_new::db()?;
+        c.execute("INSERT INTO populator_actions(idempotency_key,action,data,created_at) \
+                   VALUES($1,$2,$3,$4)",
+            &[&rec["idempotency_key"].as_str().unwrap_or(""),
+              &rec["action"].as_str().unwrap_or(""), rec,
+              &(rec["created_at"].as_u64().unwrap_or(0) as i64)])
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let mut all = load_pop_actions()?;
+    all.push(rec.clone());
+    let f = pop_actions_file();
+    let tmp = f.with_extension(format!("json.tmp-{}", new_id("w")));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&all).unwrap())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &f).map_err(|e| e.to_string())
+}
+fn pop_action_error(http: u16, state: &str, err: &str) -> (u16, Value) {
+    (http, json!({"state": state, "error": err, "real": false}))
+}
+/// CSRF: session cookie is SameSite=Lax; M5 additionally requires the
+/// custom header a cross-site form cannot set, and a same-host Origin
+/// when the browser sends one.
+fn csrf_ok(head: &str) -> bool {
+    let mut header = false;
+    let mut host = String::new();
+    let mut origin_host: Option<String> = None;
+    for line in head.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        match k.trim().to_ascii_lowercase().as_str() {
+            "x-molecule-csrf" => header = v.trim() == "1",
+            "host" => host = v.trim().to_string(),
+            "origin" => origin_host = v.trim()
+                .split("://").nth(1).map(|r| r.split('/').next().unwrap_or("").to_string()),
+            _ => {}
+        }
+    }
+    header && origin_host.map(|o| o == host).unwrap_or(true)
+}
+fn populator_action(action: &str, body: &Value, csrf: bool) -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    let Some((name, path)) = ig::populator_action(action) else {
+        return pop_action_error(404, "not_found",
+            &format!("unknown Populator action '{action}'"));
+    };
+    if !csrf {
+        return pop_action_error(403, "csrf",
+            "CSRF check failed — reload Molecule and retry");
+    }
+    let act = match ig::validate_populator_action(name, body) {
+        Ok(a) => a, Err(e) => return pop_action_error(400, "bad_request", &e),
+    };
+    let _g = POP_ACTION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Idempotent retry: same key + same payload returns stored result,
+    // downstream is not called again. Same key + different = 409.
+    let ledger = match load_pop_actions() {
+        Ok(v) => v,
+        Err(_) => return pop_action_error(502, "unavailable",
+            "action ledger unavailable; nothing was sent downstream"),
+    };
+    if let Some(rec) = ledger.iter()
+        .find(|r| r["idempotency_key"].as_str() == Some(&act.idempotency_key)) {
+        if rec["payload"] == act.canonical() {
+            let mut out = rec["result"].clone();
+            if let Some(o) = out.as_object_mut() {
+                o.insert("duplicate".into(), json!(true));
+            }
+            return (200, out);
+        }
+        return pop_action_error(409, "conflict",
+            "idempotency_key already used with a different payload");
+    }
+    let svc = &ig::SERVICES[2];
+    let (hostport, _read_token) = match ig::service_config(svc) {
+        Err(_) => return pop_action_error(502, "degraded",
+            "Populator URL env is invalid"),
+        Ok(None) => return pop_action_error(503, "not_configured",
+            "Populator not configured — set FORGE_SOT_POPULATOR_URL (or POPULATOR_URL)"),
+        Ok(Some(v)) => v,
+    };
+    // Separate write-role token; never fall back to the viewer/read token.
+    let Some(write_token) = ig::populator_write_token() else {
+        return pop_action_error(503, "write_not_configured",
+            "Populator write token not configured — set FORGE_SOT_POPULATOR_WRITE_TOKEN (write role); read token is never used for actions");
+    };
+    let mut downstream: Option<Value> = None;
+    if name == "approve-raise-ticket" {
+        // Pre-check the item: no self-approval, no duplicate ticket.
+        match request_integration("GET", &hostport, "/api/items",
+                                  Some(&write_token), None, None) {
+            Ok((200, items_body)) => {
+                let items = items_body["items"].as_array().cloned().unwrap_or_default();
+                let Some(item) = items.iter()
+                    .find(|i| i["dedup_key"].as_str() == Some(&act.key)) else {
+                    return pop_action_error(404, "not_found",
+                        "Populator item not found for that dedup_key; no ticket raised");
+                };
+                for f in ["raiser", "created_by", "requested_by", "raised_by"] {
+                    if item[f].as_str() == Some(&actor()) && !actor().is_empty() {
+                        return pop_action_error(403, "self_approval",
+                            "self-approval blocked: item raiser cannot approve it");
+                    }
+                }
+                let existing = item["ticket_id"].as_str().unwrap_or("");
+                if existing == act.external_ref() {
+                    // Earlier attempt reached Populator but the response
+                    // was lost: reconcile, do not re-raise.
+                    downstream = Some(json!({"ticket_id": existing,
+                        "state": "pending", "reconciled": true}));
+                } else if !existing.is_empty() {
+                    return pop_action_error(409, "conflict",
+                        "item already has a ticket; no duplicate raised");
+                }
+            }
+            Ok((401, _)) | Ok((403, _)) => return pop_action_error(502,
+                "auth_error", "Populator rejected the write token"),
+            Ok(_) => return pop_action_error(502, "degraded",
+                "Populator returned an unexpected response; no ticket raised"),
+            Err("timeout") => return pop_action_error(504, "timeout",
+                "Populator timed out before the action; retry with the same idempotency_key"),
+            Err(_) => return pop_action_error(502, "unavailable",
+                "Populator unavailable; no ticket raised"),
+        }
+    }
+    if downstream.is_none() {
+        match request_integration("POST", &hostport, path,
+                                  Some(&write_token), None,
+                                  Some(&act.downstream_body())) {
+            Ok((200, b)) | Ok((201, b)) => downstream = Some(b),
+            Ok((401, _)) | Ok((403, _)) => return pop_action_error(502,
+                "auth_error", "Populator rejected the write token"),
+            Ok((409, _)) if name == "approve-raise-ticket" => {
+                // Reconcile by external reference before declaring conflict.
+                let found = request_integration("GET", &hostport, "/api/tickets",
+                    Some(&write_token), None, None).ok()
+                    .and_then(|(c, b)| if c == 200 {
+                        b["tickets"].as_array().cloned().unwrap_or_default().into_iter()
+                            .find(|t| t["ticket_id"].as_str() == Some(&act.external_ref()))
+                    } else { None });
+                match found {
+                    Some(t) => downstream = Some(json!({
+                        "ticket_id": t["ticket_id"], "state": t["state"],
+                        "reconciled": true})),
+                    None => return pop_action_error(409, "conflict",
+                        "Populator refused the action (conflict); no duplicate ticket raised"),
+                }
+            }
+            Ok((409, _)) => return pop_action_error(409, "conflict",
+                "Populator refused the action (conflict)"),
+            Ok((400, _)) => return pop_action_error(400, "bad_request",
+                "Populator refused the action payload"),
+            Ok(_) => return pop_action_error(502, "degraded",
+                "Populator returned an unexpected response"),
+            Err("timeout") => return pop_action_error(504, "timeout",
+                "Populator timed out; outcome unknown — retry with the same idempotency_key to reconcile, never a new key"),
+            Err(_) => return pop_action_error(502, "unavailable",
+                "Populator unavailable"),
+        }
+    }
+    let downstream = ig::sanitize_populator_value(&downstream.unwrap());
+    // Approve also creates the DUMMY ITSM ticket (itsm-bridge later),
+    // carrying the Populator item reference. Its idempotency key is
+    // namespaced from the action key, so retries cannot duplicate it.
+    let mut dummy: Option<Value> = None;
+    if name == "approve-raise-ticket" {
+        let title: String = format!("Populator approve: {}", act.key)
+            .chars().take(200).collect();
+        let desc = format!("Approve & Raise Ticket for Populator item {} \
+            (external ref {}). Sync stays locked until ITSM approval; \
+            no apply/write was performed.", act.key, act.external_ref());
+        let (code, v) = create_itsm_ticket_extra(&json!({
+            "title": title, "description": desc, "priority": "normal",
+            "idempotency_key": format!("populator-approve:{}", act.idempotency_key)}),
+            &json!({"populator_key": act.key,
+                    "populator_ticket_id": act.external_ref(),
+                    "source": "populator-approve"}));
+        if code != 200 && code != 201 {
+            return pop_action_error(502, "degraded",
+                "Populator ticket raised but dummy ITSM ticket failed; retry with the same idempotency_key to reconcile");
+        }
+        dummy = Some(v["ticket"].clone());
+    }
+    let result = json!({"state": "ok", "action": name, "duplicate": false,
+        "actor": actor(), "downstream": downstream,
+        "dummy_ticket": dummy, "real": false,
+        "label": "DUMMY ITSM — itsm-bridge later; Populator ticket is fixture/lab, sync stays locked until ITSM approval, nothing applied"});
+    let rec = json!({"idempotency_key": act.idempotency_key, "action": name,
+        "payload": act.canonical(), "result": result, "actor": actor(),
+        "created_at": molecule_new::now_secs()});
+    if let Err(_) = save_pop_action(&rec) {
+        return pop_action_error(502, "degraded",
+            "action completed downstream but ledger save failed; retry with the same idempotency_key to reconcile");
+    }
+    emit(&format!("populator.action.{}", name.replace('-', "_")),
+        &new_id("pop"),
+        json!({"action": name, "actor": actor(),
+            "populator_key": if act.key.is_empty() { Value::Null } else { json!(act.key) },
+            "serial_count": act.serials.len(),
+            "external_ref": if name == "approve-raise-ticket" {
+                json!(act.external_ref()) } else { Value::Null },
+            "dummy_ticket_id": result["dummy_ticket"]["ticket_id"],
+            "real": false}));
+    (201, result)
+}
+
 fn integrations_status() -> Value {
     let handles: Vec<_> = molecule_new::integrations::SERVICES.iter().map(|svc| {
         std::thread::spawn(move || {
@@ -1327,7 +1570,7 @@ fn integrations_status() -> Value {
     json!({"services": services,
         "itsm": molecule_new::integrations::itsm_status_json(),
         "forgesot_categories": molecule_new::integrations::FORGESOT_CATEGORIES,
-        "milestone": "M4 Populator read; ITSM is DUMMY until itsm-bridge"})
+        "milestone": "M5 Populator approve/ticket; ITSM is DUMMY until itsm-bridge"})
 }
 
 fn handle(mut stream: TcpStream, store: Store) {
@@ -1461,6 +1704,12 @@ fn handle(mut stream: TcpStream, store: Store) {
         let resource = path.trim_start_matches("/api/integrations/populator/")
             .trim_end_matches('/');
         let (code, v) = populator_rows(resource, &query);
+        return respond_json(&mut stream, code, &v);
+    }
+    if method == "POST" && path.starts_with("/api/integrations/populator/actions/") {
+        let action = path.trim_start_matches("/api/integrations/populator/actions/")
+            .trim_end_matches('/');
+        let (code, v) = populator_action(action, &body, csrf_ok(&head));
         return respond_json(&mut stream, code, &v);
     }
     if path == "/api/integrations/itsm/tickets" {
@@ -1972,6 +2221,7 @@ fn main() {
 }
 #[cfg(test)]
 mod tests {
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
     use super::*;
     #[test]
     fn import_persists_and_dedupes() {
@@ -2162,6 +2412,7 @@ mod tests {
     }
     #[test]
     fn forgesot_m2_fake_server() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // viewer: registry allowed, rows forbidden
         assert_eq!(required_perm("GET", "/api/integrations/forgesot/entities"),
             Some("sot.view"));
@@ -2231,6 +2482,7 @@ mod tests {
 
     #[test]
     fn forgeharvest_m3_fake_server() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(required_perm("GET", "/api/integrations/forgeharvest"),
             Some("sot.view"));
         assert_eq!(required_perm("GET", "/api/integrations/forgeharvest/targets"),
@@ -2288,6 +2540,7 @@ mod tests {
     }
     #[test]
     fn populator_m4_fake_server() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(required_perm("GET", "/api/integrations/populator"),
             Some("sot.view"));
         assert_eq!(required_perm("GET", "/api/integrations/populator/diff"),
@@ -2336,5 +2589,128 @@ mod tests {
         let (code, v) = populator_index();
         assert_eq!(code, 200); assert_eq!(v["state"], "not_configured");
         assert!(v["resources"].as_array().unwrap().len() >= 14);
+    }
+
+    #[test]
+    fn populator_m5_fake_server() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // sot.approve = Admin/L3 only; viewer/operator forbidden
+        assert_eq!(required_perm("POST",
+            "/api/integrations/populator/actions/approve-raise-ticket"),
+            Some("sot.approve"));
+        assert!(molecule_new::can("admin", "sot.approve"));
+        assert!(molecule_new::can("l3", "sot.approve"));
+        assert!(!molecule_new::can("operator", "sot.approve"));
+        assert!(!molecule_new::can("viewer", "sot.approve"));
+        ACTOR.with(|a| *a.borrow_mut() = "admin".to_string());
+        let dir = std::env::temp_dir().join(format!("mol-m5-{}", new_id("t")));
+        std::env::set_var("DATA_DIR", &dir);
+        std::env::remove_var("DATABASE_URL");
+        // CSRF + unknown action never reach downstream
+        assert_eq!(populator_action("approve-raise-ticket",
+            &json!({"key": "k1", "confirm": true,
+                "idempotency_key": "approve-1234"}), false).0, 403);
+        assert_eq!(populator_action("direct-write",
+            &json!({"confirm": true, "idempotency_key": "approve-1234"}), true).0, 404);
+        // write token missing: honest unavailable, read token never used
+        std::env::set_var("FORGE_SOT_POPULATOR_URL", "http://127.0.0.1:1");
+        std::env::set_var("FORGE_SOT_POPULATOR_TOKEN", "read-token-9");
+        std::env::remove_var("FORGE_SOT_POPULATOR_WRITE_TOKEN");
+        std::env::remove_var("POPULATOR_WRITE_TOKEN");
+        let (code, v) = populator_action("run",
+            &json!({"confirm": true, "idempotency_key": "run-123456"}), true);
+        assert_eq!(code, 503); assert_eq!(v["state"], "write_not_configured");
+        // fake Populator: items pre-check, raise, run, baseline
+        let calls = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls2 = calls.clone();
+        let addr = fake_forgesot(move |req| {
+            let line = req.lines().next().unwrap_or("").to_string();
+            calls2.lock().unwrap().push(line.clone());
+            if line.starts_with("POST") {
+                assert!(req.contains("Authorization: Bearer write-token-9"),
+                    "write token only: {req}");
+                assert!(!req.contains("read-token-9"), "read token never sent on POST");
+            }
+            if line.starts_with("GET /api/queues") {
+                (200, json!({"adaptor_sync": [], "forgectm_push": [],
+                    "human_review": [{"dedup_key": "sw1|conflict"}]}).to_string())
+            } else if line.starts_with("GET /api/items") {
+                (200, json!({"items": [
+                    {"dedup_key": "sw1|conflict", "class": "conflict",
+                     "state": "pending", "ticket_id": ""},
+                    {"dedup_key": "own|conflict", "class": "conflict",
+                     "state": "pending", "ticket_id": "", "raiser": "admin"}]}).to_string())
+            } else if line.starts_with("POST /api/items/raise-ticket") {
+                assert!(req.contains("\"confirm\":true"), "{req}");
+                assert!(req.contains("MOLPOP-approve-1234"), "{req}");
+                (201, json!({"ticket_id": "MOLPOP-approve-1234",
+                    "state": "pending", "sync_locked": true,
+                    "token_sha256": "hashsecret"}).to_string())
+            } else if line.starts_with("POST /api/run") {
+                (200, json!({"trigger": "manual", "scheduled": false,
+                    "zero_write": true}).to_string())
+            } else if line.starts_with("POST /api/baseline/plan") {
+                (200, json!({"serials": ["S1"], "cap": 20,
+                    "lines": []}).to_string())
+            } else { (404, json!({"error": "nope secret"}).to_string()) }
+        });
+        std::env::set_var("FORGE_SOT_POPULATOR_URL", format!("http://{addr}"));
+        std::env::set_var("FORGE_SOT_POPULATOR_WRITE_TOKEN", "write-token-9");
+        // no auto ticket on read
+        let (code, _) = populator_rows("approve", "");
+        assert_eq!(code, 200);
+        assert!(!calls.lock().unwrap().iter()
+            .any(|l| l.contains("raise-ticket")), "read never raises");
+        // self-approval blocked before downstream POST
+        let (code, v) = populator_action("approve-raise-ticket",
+            &json!({"key": "own|conflict", "confirm": true,
+                "idempotency_key": "approve-own1"}), true);
+        assert_eq!(code, 403); assert_eq!(v["state"], "self_approval");
+        // approve success + dummy ticket with item ref
+        let body = json!({"key": "sw1|conflict", "confirm": true,
+            "justification": "reviewed", "idempotency_key": "approve-1234"});
+        let (code, v) = populator_action("approve-raise-ticket", &body, true);
+        assert_eq!(code, 201, "{v}");
+        assert_eq!(v["dummy_ticket"]["ticket_id"], "DUMMY-0001");
+        assert_eq!(v["dummy_ticket"]["populator_key"], "sw1|conflict");
+        assert_eq!(v["real"], false);
+        assert!(!v.to_string().contains("hashsecret")
+            && !v.to_string().contains("write-token-9"), "no leak: {v}");
+        let raises = calls.lock().unwrap().iter()
+            .filter(|l| l.contains("raise-ticket")).count();
+        assert_eq!(raises, 1);
+        // duplicate retry: stored result, no downstream, no new dummy
+        let (code, v) = populator_action("approve-raise-ticket", &body, true);
+        assert_eq!(code, 200); assert_eq!(v["duplicate"], true);
+        assert_eq!(v["dummy_ticket"]["ticket_id"], "DUMMY-0001");
+        assert_eq!(calls.lock().unwrap().iter()
+            .filter(|l| l.contains("raise-ticket")).count(), 1);
+        // same key, different payload = 409
+        let (code, _) = populator_action("approve-raise-ticket",
+            &json!({"key": "other|conflict", "confirm": true,
+                "idempotency_key": "approve-1234"}), true);
+        assert_eq!(code, 409);
+        // manual run + baseline plan
+        let (code, v) = populator_action("run",
+            &json!({"confirm": true, "idempotency_key": "run-123456"}), true);
+        assert_eq!(code, 201, "{v}");
+        assert_eq!(v["downstream"]["scheduled"], false);
+        let (code, v) = populator_action("baseline-plan",
+            &json!({"confirm": true, "idempotency_key": "base-12345",
+                "serials": ["S1"]}), true);
+        assert_eq!(code, 201, "{v}"); assert_eq!(v["downstream"]["cap"], 20);
+        // auth error: safe state, downstream body/token never proxied
+        let addr = fake_forgesot(|_| (401,
+            json!({"error": "token=write-token-9 secret"}).to_string()));
+        std::env::set_var("FORGE_SOT_POPULATOR_URL", format!("http://{addr}"));
+        let (code, v) = populator_action("run",
+            &json!({"confirm": true, "idempotency_key": "run-654321"}), true);
+        assert_eq!(code, 502); assert_eq!(v["state"], "auth_error");
+        assert!(!v.to_string().contains("write-token-9"));
+        std::env::remove_var("FORGE_SOT_POPULATOR_URL");
+        std::env::remove_var("FORGE_SOT_POPULATOR_TOKEN");
+        std::env::remove_var("FORGE_SOT_POPULATOR_WRITE_TOKEN");
+        std::env::remove_var("DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

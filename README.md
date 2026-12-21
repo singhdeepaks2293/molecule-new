@@ -653,3 +653,20 @@ calls, leaving only the lab group; parser
 real Arista/Cisco switch — real-device direct + jump-host
 collection, packet capture, switch3 SSH reachability, verbatim
 ntc-templates, and production rollout of the collector slice.
+M5 Populator approve/ticket (manual actions only):
+`POST /api/integrations/populator/actions/{approve-raise-ticket|run|baseline-plan}`
+(login + `sot.approve` Admin/L3; viewer/operator forbidden) with
+`confirm:true`, `idempotency_key`, and `X-Molecule-CSRF: 1` header.
+Actions use a separate write-role token
+`FORGE_SOT_POPULATOR_WRITE_TOKEN` (alias `POPULATOR_WRITE_TOKEN`); the
+M4 viewer/read token is never used for actions, and a missing write
+token is an honest `write_not_configured` 503. Approve raises the
+Populator fixture ticket (deterministic external ref from the
+idempotency key, reconciled on retry/timeout) and creates the local
+DUMMY ITSM ticket carrying the Populator item ref; duplicate retry
+returns the stored result, same key + different payload is 409, and
+self-approval is blocked. Run is manual plan-only, baseline-plan is
+enumerated serials cap 20 plan-only. Scheduled diff stays plan-only,
+tickets are never auto-raised, reads never raise tickets, and direct
+write/delete/schedule/decide are not proxied. Audit event
+`populator.action.*` carries actor/action/item ref only.

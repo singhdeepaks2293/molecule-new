@@ -512,7 +512,110 @@ pub fn populator_index_json(state: &str, configured: bool) -> Value {
     resources.push("settings");
     json!({"service": "populator", "state": state, "configured": configured,
         "read_only": true, "resources": resources,
-        "note": "M4 read only: no run/approve/write/ticket actions; dummy ITSM stays"})
+        "actions": POPULATOR_ACTIONS.iter().map(|a| a.0).collect::<Vec<_>>(),
+        "write_configured": populator_write_token().is_some(),
+        "note": "M5 actions are manual + sot.approve only; scheduled diff is plan-only, tickets never auto-raised, dummy ITSM stays"})
+}
+
+/// M5 write token is separate from the M4 viewer/read token. Never fall
+/// back to the read token: a viewer token must not silently gain writes,
+/// and a missing write token is an honest unavailable state.
+pub fn populator_write_token() -> Option<String> {
+    ["FORGE_SOT_POPULATOR_WRITE_TOKEN", "POPULATOR_WRITE_TOKEN"].iter()
+        .find_map(|k| std::env::var(k).ok())
+        .map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+/// M5 action allowlist: (action, downstream path). Direct write/delete,
+/// schedule, decide, snooze, handoff, cycle are deliberately absent.
+pub const POPULATOR_ACTIONS: [(&str, &str); 3] = [
+    ("approve-raise-ticket", "/api/items/raise-ticket"),
+    ("run", "/api/run"),
+    ("baseline-plan", "/api/baseline/plan"),
+];
+pub fn populator_action(name: &str) -> Option<(&'static str, &'static str)> {
+    POPULATOR_ACTIONS.iter().copied().find(|(n, _)| *n == name)
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct PopulatorAction {
+    pub action: String, pub idempotency_key: String,
+    pub key: String, pub justification: String, pub serials: Vec<String>,
+}
+impl PopulatorAction {
+    /// Canonical payload for idempotency comparison (no secrets).
+    pub fn canonical(&self) -> Value {
+        json!({"action": self.action, "key": self.key,
+            "justification": self.justification, "serials": self.serials})
+    }
+    /// Deterministic external reference handed to Populator as its
+    /// ticket_id, so a retry after a timeout can reconcile by lookup
+    /// instead of blindly re-raising.
+    pub fn external_ref(&self) -> String {
+        format!("MOLPOP-{}", self.idempotency_key)
+    }
+    pub fn downstream_body(&self) -> Value {
+        match self.action.as_str() {
+            "approve-raise-ticket" => json!({"key": self.key,
+                "ticket_id": self.external_ref(), "confirm": true,
+                "justification": self.justification}),
+            "baseline-plan" => json!({"serials": self.serials}),
+            _ => json!({}),
+        }
+    }
+}
+pub fn validate_populator_action(action: &str, body: &Value)
+    -> Result<PopulatorAction, String> {
+    if populator_action(action).is_none() {
+        return Err(format!("unknown Populator action '{action}'"));
+    }
+    if body["confirm"].as_bool() != Some(true) {
+        return Err("explicit confirm:true required — Populator actions are a human click, never automatic".into());
+    }
+    let idem = body["idempotency_key"].as_str().unwrap_or("").trim().to_string();
+    if idem.len() < 8 || idem.len() > 100
+        || !idem.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')) {
+        return Err("idempotency_key required, 8-100 chars [A-Za-z0-9._:-]".into());
+    }
+    let mut out = PopulatorAction { action: action.into(),
+        idempotency_key: idem, key: String::new(),
+        justification: String::new(), serials: vec![] };
+    match action {
+        "approve-raise-ticket" => {
+            out.key = body["key"].as_str().unwrap_or("").trim().to_string();
+            if out.key.is_empty() || out.key.chars().count() > 512
+                || out.key.chars().any(|c| c.is_control()) {
+                return Err("key (Populator dedup_key) required, max 512 chars".into());
+            }
+            out.justification = body["justification"].as_str()
+                .unwrap_or("").trim().to_string();
+            if out.justification.chars().count() > 1000 {
+                return Err("justification max 1000 chars".into());
+            }
+        }
+        "baseline-plan" => {
+            let arr = body["serials"].as_array()
+                .ok_or("serials enumerated list required (cap 20)")?;
+            for v in arr {
+                let serial = v.as_str().unwrap_or("").trim().to_string();
+                if serial.is_empty() || serial.chars().count() > 128
+                    || serial.contains('*') || serial.eq_ignore_ascii_case("all") {
+                    return Err("baseline refused: enumerate serials, selectors/whole-network banned".into());
+                }
+                if out.serials.contains(&serial) {
+                    return Err("baseline refused: duplicate serial".into());
+                }
+                out.serials.push(serial);
+            }
+            if out.serials.is_empty() {
+                return Err("baseline refused: empty enumerated list".into());
+            }
+            if out.serials.len() > 20 {
+                return Err(format!("baseline refused: {} devices > cap 20",
+                    out.serials.len()));
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
 }
 pub fn sanitize_populator_value(v: &Value) -> Value {
     match sanitize_harvest_value(v) {

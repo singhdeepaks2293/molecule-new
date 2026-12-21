@@ -87,6 +87,12 @@ const api = async (path, body) => {
     if (deviceServer[0]) deviceServer[0].collection_status = collectNextStatus;
     return { ok: true };
   }
+  if (path.startsWith('/api/integrations/populator/actions/')) {
+    globalThis.__popAction = { path, body };
+    return { ok: true, state: 'ok', duplicate: false,
+      downstream: { ticket_id: 'MOLPOP-test', state: 'pending' },
+      dummy_ticket: { ticket_id: 'DUMMY-0009' } };
+  }
   if (path === '/api/collector/parsers/test') return { records: [{ NEIGHBOR: 'switch2' }], errors: [] };
   if (path === '/api/collector/identify') { server.identify = body.identify; return { ok: true }; }
   if (path === '/api/collector/groups/preview') {
@@ -1071,9 +1077,58 @@ code += `
     'populator viewer gate');
   assert.ok(!$('sotBody').innerHTML.includes('sw1-diff'),
     'populator viewer row hidden');
+
+  // M5 Populator approve UI: select queue item, confirm modal exact
+  // consequence, Approve & Raise Ticket, dummy result; viewer/operator gate
+  perms = ['sot.view', 'sot.read', 'sot.approve'];
+  popSearch = ''; popOffset = 0; popActionMsg = '';
+  await loadSot('populator');
+  sotSub = 'Approve & Raise Ticket';
+  await loadSot();
+  assert.match($('sotBody').innerHTML, /Approve &amp; Raise Ticket/,
+    'approve tab renders');
+  assert.ok($('sotBody').innerHTML.includes('popApproveKey'),
+    'queue select renders');
+  assert.equal(typeof $('popApproveBtn').onclick, 'function',
+    'approve button wired synchronously');
+  $('popApproveKey').value = 'sw1-diff';
+  $('popJustification').value = 'reviewed';
+  const pendingApprove = $('popApproveBtn').onclick();
+  await flush();
+  assert.match($('confirmBody').textContent, /Sync stays locked until ITSM approval/,
+    'confirm states sync lock consequence');
+  assert.match($('confirmBody').textContent, /Nothing is applied/,
+    'confirm states no apply');
+  assert.ok(!globalThis.__popAction, 'no action before confirm');
+  $('confirmOk').onclick(); await pendingApprove;
+  await flush();
+  assert.equal(globalThis.__popAction.path,
+    '/api/integrations/populator/actions/approve-raise-ticket');
+  assert.equal(globalThis.__popAction.body.key, 'sw1-diff');
+  assert.equal(globalThis.__popAction.body.confirm, true);
+  assert.ok(globalThis.__popAction.body.idempotency_key.length >= 8,
+    'idempotency key sent');
+  assert.match(popActionMsg, /DUMMY ticket DUMMY-0009/,
+    'dummy ticket result shown');
+  // baseline cap warning blocks >20 before any action
+  sotSub = 'Baseline'; await loadSot();
+  assert.match($('sotBody').innerHTML, /Cap 20 devices/,
+    'baseline cap warning shown');
+  globalThis.__popAction = null;
+  $('popSerials').value = Array.from({length: 21}, (_, i) => 'S' + i).join(',');
+  await $('popBaselineBtn').onclick(); await flush();
+  assert.match(popActionMsg, /cap 20/, 'baseline over cap refused in UI');
+  assert.ok(!globalThis.__popAction, 'over-cap baseline never sent');
+  // viewer/operator: approve button disabled in preview/perms
+  perms = ['sot.view', 'sot.read'];
+  sotSub = 'Approve & Raise Ticket'; await loadSot();
+  assert.match($('sotBody').innerHTML, /cannot approve/,
+    'operator/viewer approve gate shown');
+  assert.ok($('sotBody').innerHTML.includes('id="popApproveBtn" disabled'),
+    'approve button disabled without sot.approve');
   perms = ['collector.run', 'collector.write'];
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview/forgesot-m2-read-viewer-gate/search-lowercase-sync-wire/forgeharvest-m3-read-viewer-gate/harvest-dashboard-stale-reset/populator-m4-read-viewer-gate');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview/forgesot-m2-read-viewer-gate/search-lowercase-sync-wire/forgeharvest-m3-read-viewer-gate/harvest-dashboard-stale-reset/populator-m4-read-viewer-gate/populator-m5-approve-confirm-gate');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);
