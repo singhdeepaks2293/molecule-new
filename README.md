@@ -154,6 +154,24 @@ curl 'http://127.0.0.1:8080/api/events?after_seq=42'   # resume stream
 curl 'http://127.0.0.1:8080/api/events?type=device.found'
 ```
 
+## Source of Truth integration (M1 status only)
+
+Separate services, Molecule UI shell + gateway; unset URL = not configured.
+`GET /api/integrations/status` (login + `sot.view`) probes health in
+parallel with `INTEGRATION_TIMEOUT_MS` (250–10000, default 2000), returns
+state/version/latency only — never URLs, tokens, or downstream error bodies.
+Env: `FORGESOT_URL`/`FORGESOT_TOKEN`, `FORGEHARVEST_URL`/`FORGEHARVEST_TOKEN`,
+`POPULATOR_URL`/`POPULATOR_TOKEN`, `NETSOT_URL`/`NETSOT_TOKEN`
+(`http://host:port` base only). Entity data/write/approve are later
+milestones; read-only default, manual approve, no auto-apply.
+ITSM is **DUMMY** for now (`ITSM_MODE=dummy` default): Source of Truth →
+Overview → Test dummy ticket, or `POST /api/integrations/itsm/tickets`
+(login + `sot.approve`, title/description/priority/idempotency_key) creates
+a local `DUMMY-####` ticket with status `dummy_created`; same key+payload
+returns the same ticket, same key+different payload is 409.
+`GET /api/integrations/itsm/tickets` (`sot.view`) lists them. No real
+ticket is raised; itsm-bridge replaces the dummy adapter later.
+
 ## Docker (local / prod VM)
 
 ```bash

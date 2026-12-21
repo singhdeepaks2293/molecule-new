@@ -29,6 +29,7 @@ static DEVICE_LOCK: Mutex<()> = Mutex::new(());
 static COLLECTOR_LOCK: Mutex<()> = Mutex::new(());
 static EVENT_LOCK: Mutex<()> = Mutex::new(());
 static IDENT_LOCK: Mutex<()> = Mutex::new(());
+static ITSM_LOCK: Mutex<()> = Mutex::new(());
 /// B1: at most 4 collections run at once, however many devices a group
 /// save/delete requeues. Queue holds (ip, actor); in_system is every ip
 /// queued or running (one in-flight collection per device); rerun maps
@@ -290,7 +291,7 @@ fn proxy_hdr(url: &str, name: &str, method: &str, path: &str, body: &[u8], extra
     Ok((code, raw[split + 4..].to_vec()))
 }
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
-    let reason = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", 502 => "Bad Gateway", _ => "Error" };
+    let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", 502 => "Bad Gateway", _ => "Error" };
     // no-store on everything: the UI is one embedded page and the APIs are
     // live state. Without it browsers heuristically cache index.html and a
     // deploy silently does not reach already-open/cached tabs.
@@ -337,6 +338,8 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
         ("POST", "/api/vault/init") | ("POST", "/api/vault/seal") | ("POST", "/api/vault/unseal") => Some("vault.seal"),
         ("POST", "/api/vault/profiles") => Some("vault.profile.write"),
         ("DELETE", p) if p.starts_with("/api/vault/profiles/") => Some("vault.profile.write"),
+        ("POST", "/api/integrations/itsm/tickets") => Some("sot.approve"),
+        ("GET", p) if p.starts_with("/api/integrations/") => Some("sot.view"),
         _ => None,
     }
 }
@@ -933,6 +936,150 @@ fn requeue_devices(ips:Vec<String>,reason:&str,group_id:&str){
    json!({"reason":reason,"group_id":group_id,"count":ips.len()}));
  spawn_collect_many(ips)}
 
+/// M1: probe one integration health endpoint. One attempt only (no auth
+/// retry/lockout), short timeout, response capped, redirects not followed.
+fn probe_integration(hostport: &str, path: &str, token: Option<&str>)
+    -> Result<(u16, Value), &'static str> {
+    let addr: std::net::SocketAddr = hostport.parse()
+        .or_else(|_| std::net::ToSocketAddrs::to_socket_addrs(&hostport)
+            .ok().and_then(|mut i| i.next()).ok_or("unavailable"))?;
+    let timeout = Duration::from_millis(molecule_new::integrations::timeout_ms());
+    let mut s = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { "timeout" } else { "unavailable" })?;
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
+    let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {hostport}\r\n{auth}Connection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).map_err(|_| "unavailable")?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => { raw.extend_from_slice(&buf[..n]);
+                if raw.len() > 65_536 { return Err("unavailable"); } }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut => return Err("timeout"),
+            Err(_) => return Err("unavailable"),
+        }
+    }
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("unavailable")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let code: u16 = head.split_whitespace().nth(1)
+        .and_then(|v| v.parse().ok()).ok_or("unavailable")?;
+    if (300..400).contains(&code) { return Err("unavailable"); }
+    let body: Value = serde_json::from_slice(&raw[split + 4..])
+        .unwrap_or_else(|_| json!({}));
+    Ok((code, body))
+}
+/// Dummy ITSM tickets, durable in Postgres (itsm_tickets) or the JSON
+/// file fallback beside devices/events. Serialized by ITSM_LOCK so the
+/// DUMMY-#### sequence and idempotency check cannot race.
+fn itsm_file() -> std::path::PathBuf { data_dir().join("itsm_tickets.json") }
+fn load_itsm_tickets() -> Result<Vec<Value>, String> {
+    if molecule_new::database_url().is_some() {
+        let mut c = molecule_new::db()?;
+        let rows = c.query("SELECT data FROM itsm_tickets ORDER BY created_at, ticket_id", &[])
+            .map_err(|e| e.to_string())?;
+        return Ok(rows.iter().map(|r| r.get::<_, Value>(0)).collect());
+    }
+    Ok(std::fs::read_to_string(itsm_file()).ok()
+        .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+}
+fn save_itsm_ticket(t: &Value) -> Result<(), String> {
+    if molecule_new::database_url().is_some() {
+        let mut c = molecule_new::db()?;
+        c.execute("INSERT INTO itsm_tickets(idempotency_key,ticket_id,data,created_at) \
+                   VALUES($1,$2,$3,$4)",
+            &[&t["idempotency_key"].as_str().unwrap_or(""),
+              &t["ticket_id"].as_str().unwrap_or(""), t,
+              &(t["created_at"].as_u64().unwrap_or(0) as i64)])
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let mut all = load_itsm_tickets()?;
+    all.push(t.clone());
+    let f = itsm_file();
+    let tmp = f.with_extension(format!("json.tmp-{}", new_id("w")));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&all).unwrap())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &f).map_err(|e| e.to_string())
+}
+/// Returns (http_code, body). Dummy adapter only; itsm-bridge later
+/// replaces the create call behind this same boundary/idempotency rule.
+fn create_itsm_ticket(body: &Value) -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    if let Err(e) = ig::itsm_mode() {
+        return (502, json!({"error": e, "mode": "unsupported", "real": false}));
+    }
+    let req = match ig::validate_ticket(body) {
+        Ok(r) => r, Err(e) => return (400, json!({"error": e})),
+    };
+    let _g = ITSM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = match load_itsm_tickets() {
+        Ok(v) => v, Err(e) => return (502, json!({"error": format!("ticket store unavailable: {e}")})),
+    };
+    if let Some(t) = existing.iter()
+        .find(|t| t["idempotency_key"].as_str() == Some(&req.idempotency_key)) {
+        if ig::same_ticket_payload(t, &req) {
+            return (200, json!({"ticket": t, "duplicate": true,
+                "mode": "dummy", "real": false}));
+        }
+        return (409, json!({"error": "idempotency_key already used with a different payload",
+            "ticket_id": t["ticket_id"], "mode": "dummy", "real": false}));
+    }
+    let seq = existing.iter()
+        .filter_map(|t| t["ticket_id"].as_str().and_then(ig::dummy_seq))
+        .max().unwrap_or(0) + 1;
+    let ticket = ig::dummy_ticket_json(seq, &req, &actor(), molecule_new::now_secs());
+    if let Err(e) = save_itsm_ticket(&ticket) {
+        return (502, json!({"error": format!("ticket store unavailable: {e}")}));
+    }
+    // Event carries no title/description (could contain secrets).
+    emit("itsm.ticket.dummy_created", &new_id("itsm"),
+        json!({"ticket_id": ticket["ticket_id"], "target": ticket["ticket_id"],
+               "status": "dummy_created", "priority": req.priority,
+               "mode": "dummy", "real": false}));
+    (201, json!({"ticket": ticket, "duplicate": false,
+        "mode": "dummy", "real": false,
+        "label": "DUMMY — itsm-bridge later, no real ticket was raised"}))
+}
+fn list_itsm_tickets() -> (u16, Value) {
+    match load_itsm_tickets() {
+        Ok(mut v) => {
+            v.reverse();
+            v.truncate(100);
+            (200, json!({"mode": "dummy", "real": false,
+                "label": "DUMMY — itsm-bridge later, no real ticket was raised",
+                "tickets": v}))
+        }
+        Err(e) => (502, json!({"error": format!("ticket store unavailable: {e}")})),
+    }
+}
+fn integrations_status() -> Value {
+    let handles: Vec<_> = molecule_new::integrations::SERVICES.iter().map(|svc| {
+        std::thread::spawn(move || {
+            match molecule_new::integrations::service_config(svc) {
+                Err(_) => molecule_new::integrations::status_json(svc, true,
+                    Some(Err("unavailable")), None),
+                Ok(None) => molecule_new::integrations::status_json(svc, false, None, None),
+                Ok(Some((hostport, token))) => {
+                    let t0 = std::time::Instant::now();
+                    let probe = probe_integration(&hostport, svc.health_path, token.as_deref());
+                    molecule_new::integrations::status_json(svc, true, Some(probe),
+                        Some(t0.elapsed().as_millis() as u64))
+                }
+            }
+        })
+    }).collect();
+    let services: Vec<Value> = handles.into_iter()
+        .map(|h| h.join().unwrap_or_else(|_| json!({"state": "unavailable"}))).collect();
+    json!({"services": services,
+        "itsm": molecule_new::integrations::itsm_status_json(),
+        "forgesot_categories": molecule_new::integrations::FORGESOT_CATEGORIES,
+        "milestone": "M1 status only — entity data arrives in M2; ITSM is DUMMY until itsm-bridge"})
+}
+
 fn handle(mut stream: TcpStream, store: Store) {
     let mut buf = Vec::new(); let mut tmp = [0u8; 8192]; let mut header_end = None;
     while header_end.is_none() {
@@ -1032,6 +1179,15 @@ fn handle(mut stream: TcpStream, store: Store) {
         let raw_ok = molecule_new::can(&role(), "collector.raw.view");
         let devs: Vec<Value> = load().into_iter().map(|d| sanitize_device(d, raw_ok)).collect();
         return respond_json(&mut stream, 200, &json!({"devices": devs}));
+    }
+    if method == "GET" && path == "/api/integrations/status" {
+        return respond_json(&mut stream, 200, &integrations_status());
+    }
+    if path == "/api/integrations/itsm/tickets" {
+        let (code, v) = if method == "POST" { create_itsm_ticket(&body) }
+            else if method == "GET" { list_itsm_tickets() }
+            else { (404, json!({"error": "not found"})) };
+        return respond_json(&mut stream, code, &v);
     }
     if method == "GET" && path == "/api/events" {
         let _g = store.lock().unwrap_or_else(|e|e.into_inner());

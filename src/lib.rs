@@ -9,6 +9,7 @@ use std::sync::Once;
 pub mod builtin;
 pub mod collector;
 pub mod identifiers;
+pub mod integrations;
 
 pub const ROLES: [&str; 8] = ["admin", "operator", "viewer", "provisioning",
     "operations", "l1", "l2", "l3"];
@@ -35,12 +36,19 @@ pub fn can(role: &str, perm: &str) -> bool {
         "vault.seal" => net_full || matches!(role, "provisioning" | "l2"),
         "vault.profile.write" => net_full || role == "provisioning",
         "identity.admin" => role == "admin",
+        // SoT integration (M1): view=status/categories for every role;
+        // read=entity data (non-viewer); write/approve later milestones.
+        "sot.view" => ROLES.contains(&role),
+        "sot.read" => role != "viewer" && ROLES.contains(&role),
+        "sot.write" => net_full || role == "provisioning",
+        "sot.approve" => matches!(role, "admin" | "l3"),
         _ => false,
     }
 }
 pub fn roles_json() -> Value {
     let perms = ["view", "discovery.run", "device.import", "device.remove",
-        "vault.list", "vault.seal", "collector.run", "collector.raw.view", "collector.write", "vault.profile.write", "identity.admin", "logs.view"];
+        "vault.list", "vault.seal", "collector.run", "collector.raw.view", "collector.write", "vault.profile.write", "identity.admin", "logs.view",
+        "sot.view", "sot.read", "sot.write", "sot.approve"];
     json!({"roles": ROLES.iter().map(|r| json!({
         "id": r, "label": role_label(r), "mfa_required": *r != "viewer",
         "permissions": perms.iter().filter(|p| can(r, p)).collect::<Vec<_>>(),
@@ -219,6 +227,9 @@ CREATE INDEX IF NOT EXISTS device_identifiers_kind_value_idx
   ON device_identifiers(kind, value);
 CREATE INDEX IF NOT EXISTS device_identifiers_device_idx
   ON device_identifiers(device_ip);
+CREATE TABLE IF NOT EXISTS itsm_tickets (
+  idempotency_key TEXT PRIMARY KEY, ticket_id TEXT NOT NULL UNIQUE,
+  data JSONB NOT NULL, created_at BIGINT NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');
