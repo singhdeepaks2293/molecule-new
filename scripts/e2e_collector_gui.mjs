@@ -186,7 +186,8 @@ const fetch = async (path, opts) => {
   if (path === '/api/integrations/status') {
     return { ok: true, status: 200, json: async () => ({ services: [
       { id: 'forgesot', label: 'ForgeSoT', state: 'ok', configured: true },
-      { id: 'forgeharvest', label: 'ForgeHarvest', state: 'ok', configured: true }],
+      { id: 'forgeharvest', label: 'ForgeHarvest', state: 'ok', configured: true },
+      { id: 'populator', label: 'ForgeSoT Populator', state: 'ok', configured: true }],
       itsm: { mode: 'dummy', real: false }, forgesot_categories: [] }) };
   }
   if (path === '/api/integrations/forgesot/entities') {
@@ -202,6 +203,13 @@ const fetch = async (path, opts) => {
       resource: 'targets', count: 1, limit: 25, offset: 0,
       next_offset: null, previous_offset: null,
       results: [{ id: 't1', host: '10.0.0.9', status: 'confirmed' }] }) };
+  }
+  if (path.startsWith('/api/integrations/populator/')) {
+    globalThis.__popPath = path;
+    return { ok: true, status: 200, json: async () => ({ state: 'ok',
+      resource: 'diff', count: 1, limit: 25, offset: 0,
+      next_offset: null, previous_offset: null,
+      results: [{ dedup_key: 'sw1-diff', class: 'conflict', state: 'pending' }] }) };
   }
   if (path.startsWith('/api/integrations/forgesot/entities/devices')) {
     globalThis.__sotPath = path;
@@ -838,6 +846,29 @@ code += `
     'viewer restore button hidden');
   assert.ok($('newGroup').classList.contains('hidden'),
     'viewer new-group button hidden');
+  // Harvest dashboard regression: stale search/offset from another tab
+  // must not zero the dashboard on re-entry
+  perms = ['sot.view', 'sot.read'];
+  harvSearch = 'zzz-no-match'; harvOffset = 50;
+  await loadSot('Overview');
+  await loadSot('harvest');
+  assert.equal(harvSearch, '', 'stale harvest search reset on entry');
+  assert.equal(harvOffset, 0, 'stale harvest offset reset on entry');
+  assert.ok(!globalThis.__harvPath.includes('zzz'), 'dashboard fetch unfiltered');
+  // M4 Populator UI: diff table + viewer gate + approve dummy stays
+  popSearch = ''; popOffset = 0;
+  await loadSot('populator');
+  sotSub = 'Diff preview';
+  await loadSot();
+  assert.match($('sotBody').innerHTML, /Populator · Diff preview/, 'populator tab');
+  assert.ok($('sotBody').innerHTML.includes('sw1-diff'), 'populator diff row');
+  assert.ok(globalThis.__popPath.includes('diff'), 'populator resource fetched');
+  perms = ['sot.view'];
+  await loadSot('populator');
+  assert.match($('sotBody').innerHTML, /Viewer sees status only/,
+    'populator viewer gate');
+  assert.ok(!$('sotBody').innerHTML.includes('sw1-diff'),
+    'populator viewer row hidden');
   perms = ['collector.run', 'collector.write'];
   await $('devDetail').onclick(evt({ '[data-devback]': { dataset: { devback: '1' } } }));
   // Create Device Group: prefilled form + suggested builtin commands
@@ -981,8 +1012,10 @@ code += `
   assert.match(globalThis.__sotPath, /search=active/,
     'lowercase search forwarded');
   // M3 Harvest UI: targets table + viewer gate
-  sotSub = 'Targets'; harvSearch = ''; harvOffset = 0;
+  harvSearch = ''; harvOffset = 0;
   await loadSot('harvest');
+  sotSub = 'Targets';
+  await loadSot();
   assert.match($('sotBody').innerHTML, /ForgeHarvest · Targets/, 'harvest tab');
   assert.ok($('sotBody').innerHTML.includes('10.0.0.9'), 'harvest target row');
   assert.ok(globalThis.__harvPath.includes('targets'), 'harvest resource fetched');
@@ -992,9 +1025,55 @@ code += `
     'harvest viewer gate');
   assert.ok(!$('sotBody').innerHTML.includes('10.0.0.9'),
     'harvest viewer row hidden');
+  // Harvest dashboard regression: stale search/offset from another tab
+  // must not zero the dashboard on re-entry
+  perms = ['sot.view', 'sot.read'];
+  harvSearch = 'zzz-no-match'; harvOffset = 50;
+  await loadSot('Overview');
+  await loadSot('harvest');
+  assert.equal(harvSearch, '', 'stale harvest search reset on entry');
+  assert.equal(harvOffset, 0, 'stale harvest offset reset on entry');
+  assert.ok(!globalThis.__harvPath.includes('zzz'), 'dashboard fetch unfiltered');
+  // M4 Populator UI: diff table + viewer gate + approve dummy stays
+  popSearch = ''; popOffset = 0;
+  await loadSot('populator');
+  sotSub = 'Diff preview';
+  await loadSot();
+  assert.match($('sotBody').innerHTML, /Populator · Diff preview/, 'populator tab');
+  assert.ok($('sotBody').innerHTML.includes('sw1-diff'), 'populator diff row');
+  assert.ok(globalThis.__popPath.includes('diff'), 'populator resource fetched');
+  perms = ['sot.view'];
+  await loadSot('populator');
+  assert.match($('sotBody').innerHTML, /Viewer sees status only/,
+    'populator viewer gate');
+  assert.ok(!$('sotBody').innerHTML.includes('sw1-diff'),
+    'populator viewer row hidden');
+  // Harvest dashboard regression: stale search/offset from another tab
+  // must not zero the dashboard on re-entry
+  perms = ['sot.view', 'sot.read'];
+  harvSearch = 'zzz-no-match'; harvOffset = 50;
+  await loadSot('Overview');
+  await loadSot('harvest');
+  assert.equal(harvSearch, '', 'stale harvest search reset on entry');
+  assert.equal(harvOffset, 0, 'stale harvest offset reset on entry');
+  assert.ok(!globalThis.__harvPath.includes('zzz'), 'dashboard fetch unfiltered');
+  // M4 Populator UI: diff table + viewer gate + approve dummy stays
+  popSearch = ''; popOffset = 0;
+  await loadSot('populator');
+  sotSub = 'Diff preview';
+  await loadSot();
+  assert.match($('sotBody').innerHTML, /Populator · Diff preview/, 'populator tab');
+  assert.ok($('sotBody').innerHTML.includes('sw1-diff'), 'populator diff row');
+  assert.ok(globalThis.__popPath.includes('diff'), 'populator resource fetched');
+  perms = ['sot.view'];
+  await loadSot('populator');
+  assert.match($('sotBody').innerHTML, /Viewer sees status only/,
+    'populator viewer gate');
+  assert.ok(!$('sotBody').innerHTML.includes('sw1-diff'),
+    'populator viewer row hidden');
   perms = ['collector.run', 'collector.write'];
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview/forgesot-m2-read-viewer-gate/search-lowercase-sync-wire/forgeharvest-m3-read-viewer-gate');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview/forgesot-m2-read-viewer-gate/search-lowercase-sync-wire/forgeharvest-m3-read-viewer-gate/harvest-dashboard-stale-reset/populator-m4-read-viewer-gate');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

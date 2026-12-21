@@ -17,8 +17,8 @@ pub const SERVICES: [Service; 4] = [
         env_token: "FORGESOT_TOKEN", health_path: "/healthz" },
     Service { id: "forgeharvest", label: "ForgeHarvest", env_url: "FORGEHARVEST_URL",
         env_token: "FORGEHARVEST_TOKEN", health_path: "/api/v1/health" },
-    Service { id: "populator", label: "ForgeSoT Populator", env_url: "POPULATOR_URL",
-        env_token: "POPULATOR_TOKEN", health_path: "/api/health" },
+    Service { id: "populator", label: "ForgeSoT Populator", env_url: "FORGE_SOT_POPULATOR_URL",
+        env_token: "FORGE_SOT_POPULATOR_TOKEN", health_path: "/api/health" },
     Service { id: "netsot", label: "netsot (external SoT)", env_url: "NETSOT_URL",
         env_token: "NETSOT_TOKEN", health_path: "/health" },
 ];
@@ -61,6 +61,7 @@ pub fn service_config(svc: &Service) -> Result<Option<(String, Option<String>)>,
     let (alias_url, alias_token) = match svc.id {
         "forgesot" => ("FORGE_SOT_URL", "FORGE_SOT_TOKEN"),
         "forgeharvest" => ("FORGE_HARVEST_URL", "FORGE_HARVEST_TOKEN"),
+        "populator" => ("POPULATOR_URL", "POPULATOR_TOKEN"),
         _ => ("", ""),
     };
     let url_var = if !alias_url.is_empty()
@@ -481,6 +482,90 @@ pub fn shape_harvest_page(resource: &str, list_key: &str, limit: u64,
         "results": rows}))
 }
 
+/// M4 Populator read resources: (resource, downstream path, list key).
+/// Allowlist GET only — run/approve/write/ticket POSTs are never proxied
+/// in M4. Populator auth is Bearer (viewer role = read-only); it has no
+/// Host/rebinding check, so no localhost Host header is needed.
+pub const POPULATOR_RESOURCES: [(&str, &str, &str); 14] = [
+    ("dashboard", "/api/status", ""),
+    ("sources", "/api/status", "adapters"),
+    ("runs", "/api/journal", "entries"),
+    ("items", "/api/items", "items"),
+    ("diff", "/api/diff", "items"),
+    ("conflicts", "/api/conflicts", "items"),
+    ("queues", "/api/queues", "queues"),
+    ("approve", "/api/queues", "queues"),
+    ("cables", "/api/cables", "proposals"),
+    ("tickets", "/api/tickets", "tickets"),
+    ("baseline", "/api/governance", ""),
+    ("governance", "/api/governance", ""),
+    ("audit", "/api/journal", "entries"),
+    ("drift", "/api/diff", "items"),
+];
+pub const POPULATOR_SETTINGS: (&str, &str, &str) = ("settings", "/api/schedule", "");
+pub fn populator_resource(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    if name == "settings" || name == "schedule" { return Some(POPULATOR_SETTINGS); }
+    POPULATOR_RESOURCES.iter().copied().find(|(n, _, _)| *n == name)
+}
+pub fn populator_index_json(state: &str, configured: bool) -> Value {
+    let mut resources: Vec<&str> = POPULATOR_RESOURCES.iter().map(|r| r.0).collect();
+    resources.push("settings");
+    json!({"service": "populator", "state": state, "configured": configured,
+        "read_only": true, "resources": resources,
+        "note": "M4 read only: no run/approve/write/ticket actions; dummy ITSM stays"})
+}
+pub fn sanitize_populator_value(v: &Value) -> Value {
+    match sanitize_harvest_value(v) {
+        Value::Object(m) => Value::Object(m.into_iter().filter(|(k, _)| {
+            let lk = k.to_ascii_lowercase();
+            !(lk == "token_sha256" || lk.contains("before_image_secret"))
+        }).map(|(k, val)| (k, sanitize_populator_value(&val))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(sanitize_populator_value).collect()),
+        other => other,
+    }
+}
+/// Shape a Populator page. Object resources wrap as one row; adapters
+/// object becomes one row per source; queues flatten with queue name;
+/// drift keeps documented-not-observed only. Search/paginate/sanitize.
+pub fn shape_populator_page(resource: &str, list_key: &str, limit: u64,
+                            offset: u64, search: &str, body: &Value)
+    -> Result<Value, &'static str> {
+    let rows_all: Vec<Value> = if list_key.is_empty() {
+        if body.is_object() { vec![body.clone()] } else { return Err("degraded"); }
+    } else if list_key == "queues" {
+        let mut out = vec![];
+        for q in ["adaptor_sync", "forgectm_push", "human_review"] {
+            for item in body[q].as_array().ok_or("degraded")? {
+                let mut v = item.clone();
+                if let Some(o) = v.as_object_mut() { o.insert("queue".into(), json!(q)); }
+                out.push(v);
+            }
+        } out
+    } else if let Some(arr) = body[list_key].as_array() {
+        arr.clone()
+    } else if let Some(obj) = body[list_key].as_object() {
+        obj.iter().map(|(k, v)| {
+            let mut row = if v.is_object() { v.clone() } else { json!({"value": v}) };
+            if let Some(o) = row.as_object_mut() { o.insert("name".into(), json!(k)); }
+            row }).collect()
+    } else { return Err("degraded"); };
+    let needle = search.trim().to_ascii_lowercase();
+    let filtered: Vec<Value> = rows_all.into_iter()
+        .filter(|r| resource != "drift"
+            || r["class"].as_str() == Some("documented-not-observed"))
+        .filter(|r| needle.is_empty()
+            || r.to_string().to_ascii_lowercase().contains(&needle))
+        .map(|r| sanitize_populator_value(&r)).collect();
+    let count = filtered.len() as u64;
+    let rows: Vec<Value> = filtered.into_iter()
+        .skip(offset as usize).take(limit as usize).collect();
+    Ok(json!({"service": "populator", "state": "ok", "read_only": true,
+        "resource": resource, "count": count, "limit": limit, "offset": offset,
+        "next_offset": if offset + limit < count { json!(offset + limit) } else { Value::Null },
+        "previous_offset": if offset > 0 { json!(offset.saturating_sub(limit)) } else { Value::Null },
+        "results": rows}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +691,30 @@ mod tests {
             &json!({"error": "token=x"})).is_err());
         assert_eq!(downstream_state_svc("ForgeHarvest", Some(403), None).2,
             "ForgeHarvest rejected the service token");
+    }
+    #[test] fn populator_resources_and_shape() {
+        assert_eq!(populator_resource("diff").unwrap().1, "/api/diff");
+        assert_eq!(populator_resource("settings").unwrap().1, "/api/schedule");
+        for bad in ["run", "items/raise-ticket", "direct-write", "../status", "baseline/plan"] {
+            assert!(populator_resource(bad).is_none(), "{bad}");
+        }
+        let body = json!({"items": [
+            {"dedup_key": "SW1", "class": "documented-not-observed",
+             "token_sha256": "hashsecret", "password": "pwsecret"},
+            {"dedup_key": "sw2", "class": "conflict"}]});
+        let page = shape_populator_page("drift", "items", 25, 0, "sw1", &body).unwrap();
+        assert_eq!(page["count"], 1);
+        let txt = page.to_string();
+        assert!(!txt.contains("hashsecret") && !txt.contains("pwsecret"));
+        let page = shape_populator_page("sources", "adapters", 25, 0, "",
+            &json!({"adapters": {"forgesot": {"state": "ok", "connected": true}}})).unwrap();
+        assert_eq!(page["results"][0]["name"], "forgesot");
+        let page = shape_populator_page("queues", "queues", 25, 0, "",
+            &json!({"adaptor_sync": [{"dedup_key": "a"}], "forgectm_push": [],
+                    "human_review": [{"dedup_key": "b"}]})).unwrap();
+        assert_eq!(page["count"], 2);
+        assert_eq!(page["results"][1]["queue"], "human_review");
+        assert!(shape_populator_page("diff", "items", 25, 0, "",
+            &json!({"error": "token=x"})).is_err());
     }
 }

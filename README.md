@@ -154,14 +154,14 @@ curl 'http://127.0.0.1:8080/api/events?after_seq=42'   # resume stream
 curl 'http://127.0.0.1:8080/api/events?type=device.found'
 ```
 
-## Source of Truth integration (M3 ForgeHarvest read)
+## Source of Truth integration (M4 Populator read)
 
 Separate services, Molecule UI shell + gateway; unset URL = not configured.
 `GET /api/integrations/status` (login + `sot.view`) probes health in
 parallel with `INTEGRATION_TIMEOUT_MS` (250–10000, default 2000), returns
 state/version/latency only — never URLs, tokens, or downstream error bodies.
 Env: `FORGE_SOT_URL`/`FORGE_SOT_TOKEN` (aliases `FORGESOT_URL`/`FORGESOT_TOKEN`),
-`FORGE_HARVEST_URL`/`FORGE_HARVEST_TOKEN` (aliases `FORGEHARVEST_*`), `POPULATOR_URL`/`POPULATOR_TOKEN`,
+`FORGE_HARVEST_URL`/`FORGE_HARVEST_TOKEN` (aliases `FORGEHARVEST_*`), `FORGE_SOT_POPULATOR_URL`/`FORGE_SOT_POPULATOR_TOKEN` (aliases `POPULATOR_*`),
 `NETSOT_URL`/`NETSOT_TOKEN` (`http://host:port` base only).
 M2 ForgeSoT read (read-only, no writes): `GET /api/integrations/forgesot/entities`
 (login + `sot.view`) returns the 113-entity registry/categories + live state;

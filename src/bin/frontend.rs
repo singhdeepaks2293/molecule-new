@@ -348,6 +348,10 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/api/integrations/forgeharvest") => Some("sot.view"),
         ("GET", p) if p.starts_with("/api/integrations/forgeharvest/") =>
             Some("sot.read"),
+        // M4: Populator index = sot.view; resource rows = sot.read.
+        ("GET", "/api/integrations/populator") => Some("sot.view"),
+        ("GET", p) if p.starts_with("/api/integrations/populator/") =>
+            Some("sot.read"),
         ("GET", p) if p.starts_with("/api/integrations/") => Some("sot.view"),
         _ => None,
     }
@@ -1238,6 +1242,67 @@ fn harvest_rows(resource: &str, query: &str) -> (u16, Value) {
     }
 }
 
+fn populator_index() -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    let svc = &ig::SERVICES[2];
+    let (state, configured) = match ig::service_config(svc) {
+        Err(_) => ("degraded", true),
+        Ok(None) => ("not_configured", false),
+        Ok(Some((hostport, token))) => {
+            // Populator has no Host/rebinding check; normal Host is fine.
+            match probe_integration(&hostport, svc.health_path, token.as_deref()) {
+                Ok((200, b)) => (if b["status"].as_str() == Some("degraded")
+                    { "degraded" } else { "ok" }, true),
+                Ok((401, _)) | Ok((403, _)) => ("auth_error", true),
+                Ok(_) => ("degraded", true),
+                Err("timeout") => ("timeout", true),
+                Err(_) => ("unavailable", true),
+            }
+        }
+    };
+    (200, ig::populator_index_json(state, configured))
+}
+/// M4: Populator resource rows (sot.read, read-only allowlist; no
+/// run/approve/write/ticket actions are proxied).
+fn populator_rows(resource: &str, query: &str) -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    let Some((name, path, list_key)) = ig::populator_resource(resource) else {
+        return (404, json!({"state": "not_found",
+            "error": format!("unknown Populator resource '{resource}'")}));
+    };
+    let (limit, offset) = match ig::parse_pagination(
+        query_param(query, "limit"), query_param(query, "offset")) {
+        Ok(v) => v, Err(e) => return (400, json!({"state": "bad_request", "error": e})),
+    };
+    let search = query_param_decoded(query, "search").unwrap_or_default();
+    if search.chars().count() > 100 {
+        return (400, json!({"state": "bad_request", "error": "search max 100 chars"}));
+    }
+    let svc = &ig::SERVICES[2];
+    let (hostport, token) = match ig::service_config(svc) {
+        Err(_) => return (502, json!({"state": "degraded",
+            "error": "Populator URL env is invalid", "resource": name, "results": []})),
+        Ok(None) => return (503, json!({"state": "not_configured",
+            "error": "Populator not configured — set FORGE_SOT_POPULATOR_URL (or POPULATOR_URL)",
+            "resource": name, "results": []})),
+        Ok(Some(v)) => v,
+    };
+    match probe_integration(&hostport, path, token.as_deref()) {
+        Ok((200, body)) => match ig::shape_populator_page(name, list_key, limit, offset, &search, &body) {
+            Ok(page) => (200, page),
+            Err(_) => (502, json!({"state": "degraded",
+                "error": "Populator returned an unexpected response",
+                "resource": name, "results": []})),
+        },
+        Ok((code, _)) => { let (http, state, err) =
+            ig::downstream_state_svc("Populator", Some(code), None);
+            (http, json!({"state": state, "error": err, "resource": name, "results": []})) }
+        Err(e) => { let (http, state, err) =
+            ig::downstream_state_svc("Populator", None, Some(e));
+            (http, json!({"state": state, "error": err, "resource": name, "results": []})) }
+    }
+}
+
 fn integrations_status() -> Value {
     let handles: Vec<_> = molecule_new::integrations::SERVICES.iter().map(|svc| {
         std::thread::spawn(move || {
@@ -1262,7 +1327,7 @@ fn integrations_status() -> Value {
     json!({"services": services,
         "itsm": molecule_new::integrations::itsm_status_json(),
         "forgesot_categories": molecule_new::integrations::FORGESOT_CATEGORIES,
-        "milestone": "M3 ForgeHarvest read; ITSM is DUMMY until itsm-bridge"})
+        "milestone": "M4 Populator read; ITSM is DUMMY until itsm-bridge"})
 }
 
 fn handle(mut stream: TcpStream, store: Store) {
@@ -1386,6 +1451,16 @@ fn handle(mut stream: TcpStream, store: Store) {
         let resource = path.trim_start_matches("/api/integrations/forgeharvest/")
             .trim_end_matches('/');
         let (code, v) = harvest_rows(resource, &query);
+        return respond_json(&mut stream, code, &v);
+    }
+    if method == "GET" && path == "/api/integrations/populator" {
+        let (code, v) = populator_index();
+        return respond_json(&mut stream, code, &v);
+    }
+    if method == "GET" && path.starts_with("/api/integrations/populator/") {
+        let resource = path.trim_start_matches("/api/integrations/populator/")
+            .trim_end_matches('/');
+        let (code, v) = populator_rows(resource, &query);
         return respond_json(&mut stream, code, &v);
     }
     if path == "/api/integrations/itsm/tickets" {
@@ -2210,5 +2285,56 @@ mod tests {
         let (code, v) = harvest_index();
         assert_eq!(code, 200); assert_eq!(v["state"], "not_configured");
         assert!(v["resources"].as_array().unwrap().len() >= 16);
+    }
+    #[test]
+    fn populator_m4_fake_server() {
+        assert_eq!(required_perm("GET", "/api/integrations/populator"),
+            Some("sot.view"));
+        assert_eq!(required_perm("GET", "/api/integrations/populator/diff"),
+            Some("sot.read"));
+        assert!(!molecule_new::can("viewer", "sot.read"));
+        for bad in ["run", "items/raise-ticket", "direct-write"] {
+            assert_eq!(populator_rows(bad, "").0, 404, "{bad} never proxied");
+        }
+        let addr = fake_forgesot(|req| {
+            assert!(req.contains("GET /api/diff"), "{req}");
+            assert!(req.contains("Authorization: Bearer "), "{req}");
+            (200, json!({"items": [
+                {"dedup_key": "SW1", "class": "conflict",
+                 "token_sha256": "hashsecret", "password": "pwsecret"},
+                {"dedup_key": "sw2", "class": "undocumented"}]}).to_string())
+        });
+        std::env::set_var("FORGE_SOT_POPULATOR_URL", format!("http://{addr}"));
+        std::env::set_var("FORGE_SOT_POPULATOR_TOKEN", "pop-token-9");
+        std::env::remove_var("POPULATOR_URL");
+        let (code, v) = populator_rows("diff", "limit=9999&search=sw1");
+        assert_eq!(code, 200); assert_eq!(v["count"], 1); assert_eq!(v["limit"], 100);
+        let txt = v.to_string();
+        assert!(!txt.contains("hashsecret") && !txt.contains("pwsecret")
+            && !txt.contains("pop-token-9"), "no leak: {txt}");
+        let addr = fake_forgesot(|_| (401,
+            json!({"error": "token=<redacted>"}).to_string()));
+        std::env::set_var("FORGE_SOT_POPULATOR_URL", format!("http://{addr}"));
+        let (code, v) = populator_rows("conflicts", "");
+        assert_eq!(code, 502); assert_eq!(v["state"], "auth_error");
+        assert!(!v.to_string().contains("pop-token-9"));
+        std::env::set_var("FORGE_SOT_POPULATOR_URL", "http://127.0.0.1:1");
+        let (code, v) = populator_rows("conflicts", "");
+        assert_eq!(code, 502); assert_eq!(v["state"], "unavailable");
+        let addr = fake_forgesot(|_| { std::thread::sleep(
+            std::time::Duration::from_millis(700));
+            (200, json!({"items": []}).to_string()) });
+        std::env::set_var("FORGE_SOT_POPULATOR_URL", format!("http://{addr}"));
+        std::env::set_var("INTEGRATION_TIMEOUT_MS", "250");
+        let (code, v) = populator_rows("conflicts", "");
+        assert_eq!(code, 504); assert_eq!(v["state"], "timeout");
+        std::env::remove_var("INTEGRATION_TIMEOUT_MS");
+        std::env::remove_var("FORGE_SOT_POPULATOR_URL");
+        std::env::remove_var("FORGE_SOT_POPULATOR_TOKEN");
+        let (code, v) = populator_rows("conflicts", "");
+        assert_eq!(code, 503); assert_eq!(v["state"], "not_configured");
+        let (code, v) = populator_index();
+        assert_eq!(code, 200); assert_eq!(v["state"], "not_configured");
+        assert!(v["resources"].as_array().unwrap().len() >= 14);
     }
 }
