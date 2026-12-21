@@ -57,11 +57,16 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
 }
 
 pub fn service_config(svc: &Service) -> Result<Option<(String, Option<String>)>, String> {
-    // FORGE_SOT_URL/FORGE_SOT_TOKEN accepted as aliases for ForgeSoT.
-    let url_var = if svc.id == "forgesot"
+    // FORGE_SOT_*/FORGE_HARVEST_* accepted as aliases.
+    let (alias_url, alias_token) = match svc.id {
+        "forgesot" => ("FORGE_SOT_URL", "FORGE_SOT_TOKEN"),
+        "forgeharvest" => ("FORGE_HARVEST_URL", "FORGE_HARVEST_TOKEN"),
+        _ => ("", ""),
+    };
+    let url_var = if !alias_url.is_empty()
         && std::env::var(svc.env_url).map(|v| v.trim().is_empty()).unwrap_or(true)
-        && std::env::var("FORGE_SOT_URL").map(|v| !v.trim().is_empty()).unwrap_or(false)
-        { "FORGE_SOT_URL" } else { svc.env_url };
+        && std::env::var(alias_url).map(|v| !v.trim().is_empty()).unwrap_or(false)
+        { alias_url } else { svc.env_url };
     match std::env::var(url_var) {
         Err(_) => Ok(None),
         Ok(v) if v.trim().is_empty() => Ok(None),
@@ -70,8 +75,8 @@ pub fn service_config(svc: &Service) -> Result<Option<(String, Option<String>)>,
                 .map_err(|e| format!("{} invalid: {e}", url_var))?;
             let token = std::env::var(svc.env_token).ok()
                 .filter(|t| !t.trim().is_empty())
-                .or_else(|| if svc.id == "forgesot" {
-                    std::env::var("FORGE_SOT_TOKEN").ok() } else { None })
+                .or_else(|| if alias_token.is_empty() { None }
+                    else { std::env::var(alias_token).ok() })
                 .map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
             Ok(Some((hostport, token)))
         }
@@ -387,6 +392,11 @@ pub fn shape_entity_page(entity: &str, plural: &str, category: &str,
 }
 /// Map a downstream outcome to (gateway HTTP code, state, safe error).
 /// Auth failure is 502/auth_error, not 401 (that means Molecule login).
+pub fn downstream_state_svc(svc_label: &str, code: Option<u16>, err: Option<&str>)
+    -> (u16, &'static str, String) {
+    let (h, st, e) = downstream_state(code, err);
+    (h, st, e.replace("ForgeSoT", svc_label))
+}
 pub fn downstream_state(code: Option<u16>, err: Option<&str>) -> (u16, &'static str, &'static str) {
     match (code, err) {
         (_, Some("timeout")) => (504, "timeout", "ForgeSoT timed out"),
@@ -398,6 +408,77 @@ pub fn downstream_state(code: Option<u16>, err: Option<&str>) -> (u16, &'static 
         (Some(503), _) => (502, "degraded", "ForgeSoT degraded"),
         _ => (502, "degraded", "ForgeSoT returned an unexpected response"),
     }
+}
+
+/// M3 ForgeHarvest read resources: (resource, downstream path, list key).
+/// Allowlist only — user input never becomes a downstream path. Raw
+/// evidence content is never proxied: `raw` is metadata from governance
+/// (run_id/hash/retention/expiry), never GET /api/v1/raw/{id}.
+pub const HARVEST_RESOURCES: [(&str, &str, &str); 16] = [
+    ("dashboard", "/api/v1/dashboard", ""),
+    ("targets", "/api/v1/devices", "devices"),
+    ("collectors", "/api/v1/adapters", "adapters"),
+    ("commands", "/api/v1/commands", "commands"),
+    ("capabilities", "/api/v1/capabilities", ""),
+    ("schedules", "/api/v1/schedules", "schedules"),
+    ("runs", "/api/v1/runs", "runs"),
+    ("jobs", "/api/v1/jobs", "jobs"),
+    ("identify", "/api/v1/identify", "queue"),
+    ("raw", "/api/v1/governance", "raw_evidence"),
+    ("parsed", "/api/v1/runs", "runs"),
+    ("consumers", "/api/v1/consumer/queue", "queue"),
+    ("handoffs", "/api/v1/handoffs", "handoffs"),
+    ("health", "/api/v1/health", ""),
+    ("metrics", "/api/v1/metrics", ""),
+    ("retention", "/api/v1/limits", ""),
+];
+pub const HARVEST_SETTINGS: (&str, &str, &str) = ("settings", "/api/v1/settings", "");
+pub fn harvest_resource(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    if name == "settings" { return Some(HARVEST_SETTINGS); }
+    HARVEST_RESOURCES.iter().copied().find(|(n, _, _)| *n == name)
+}
+pub fn harvest_index_json(state: &str, configured: bool) -> Value {
+    let mut resources: Vec<&str> = HARVEST_RESOURCES.iter().map(|r| r.0).collect();
+    resources.push("settings");
+    json!({"service": "forgeharvest", "state": state, "configured": configured,
+        "read_only": true, "resources": resources,
+        "note": "raw = metadata only, raw content never proxied"})
+}
+/// Strip raw/secret material beyond sanitize_entity_value.
+pub fn sanitize_harvest_value(v: &Value) -> Value {
+    match sanitize_entity_value(v) {
+        Value::Object(m) => Value::Object(m.into_iter().filter(|(k, _)| {
+            let lk = k.to_ascii_lowercase();
+            !(lk == "raw" || lk == "raw_text" || lk.contains("ciphertext")
+              || lk == "token_hash" || lk == "export_json" || lk == "observed")
+        }).map(|(k, val)| (k, sanitize_harvest_value(&val))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(sanitize_harvest_value).collect()),
+        other => other,
+    }
+}
+/// Shape a Harvest resource page: extract list (or wrap object as one
+/// row), case-insensitive search across row JSON, paginate, sanitize.
+pub fn shape_harvest_page(resource: &str, list_key: &str, limit: u64,
+                          offset: u64, search: &str, body: &Value)
+    -> Result<Value, &'static str> {
+    let rows_all: Vec<Value> = if list_key.is_empty() {
+        if body.is_object() { vec![body.clone()] } else { return Err("degraded"); }
+    } else {
+        body[list_key].as_array().ok_or("degraded")?.clone()
+    };
+    let needle = search.trim().to_ascii_lowercase();
+    let filtered: Vec<Value> = rows_all.into_iter()
+        .filter(|r| needle.is_empty()
+            || r.to_string().to_ascii_lowercase().contains(&needle))
+        .map(|r| sanitize_harvest_value(&r)).collect();
+    let count = filtered.len() as u64;
+    let rows: Vec<Value> = filtered.into_iter()
+        .skip(offset as usize).take(limit as usize).collect();
+    Ok(json!({"service": "forgeharvest", "state": "ok", "read_only": true,
+        "resource": resource, "count": count, "limit": limit, "offset": offset,
+        "next_offset": if offset + limit < count { json!(offset + limit) } else { Value::Null },
+        "previous_offset": if offset > 0 { json!(offset.saturating_sub(limit)) } else { Value::Null },
+        "results": rows}))
 }
 
 #[cfg(test)]
@@ -502,5 +583,28 @@ mod tests {
         assert_eq!(downstream_state(Some(403), None).1, "auth_error");
         assert_eq!(downstream_state(None, Some("timeout")), (504, "timeout", "ForgeSoT timed out"));
         assert_eq!(downstream_state(Some(500), None).1, "degraded");
+    }
+    #[test] fn harvest_resources_and_shape() {
+        assert_eq!(harvest_resource("targets").unwrap().1, "/api/v1/devices");
+        assert_eq!(harvest_resource("raw").unwrap().2, "raw_evidence");
+        assert!(harvest_resource("raw/run-1").is_none());
+        assert!(harvest_resource("collect").is_none());
+        assert!(harvest_resource("../settings").is_none());
+        let body = json!({"devices": [
+            {"id": "sw1", "host": "10.0.0.1", "token_hash": "abc123hash",
+             "raw_text": "secret raw", "cred_ref": "env:SW_PW"},
+            {"id": "sw2", "host": "10.0.0.2"}]});
+        // lowercase search matches case-insensitively (search regression)
+        let page = shape_harvest_page("targets", "devices", 25, 0, "SW1", &body).unwrap();
+        assert_eq!(page["count"], 1);
+        let txt = page.to_string();
+        assert!(!txt.contains("abc123hash") && !txt.contains("secret raw"));
+        let page = shape_harvest_page("dashboard", "", 25, 0, "",
+            &json!({"devices": 2, "runs": 3})).unwrap();
+        assert_eq!(page["count"], 1);
+        assert!(shape_harvest_page("runs", "runs", 25, 0, "",
+            &json!({"error": "token=x"})).is_err());
+        assert_eq!(downstream_state_svc("ForgeHarvest", Some(403), None).2,
+            "ForgeHarvest rejected the service token");
     }
 }

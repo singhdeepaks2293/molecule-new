@@ -154,14 +154,14 @@ curl 'http://127.0.0.1:8080/api/events?after_seq=42'   # resume stream
 curl 'http://127.0.0.1:8080/api/events?type=device.found'
 ```
 
-## Source of Truth integration (M2 ForgeSoT read)
+## Source of Truth integration (M3 ForgeHarvest read)
 
 Separate services, Molecule UI shell + gateway; unset URL = not configured.
 `GET /api/integrations/status` (login + `sot.view`) probes health in
 parallel with `INTEGRATION_TIMEOUT_MS` (250–10000, default 2000), returns
 state/version/latency only — never URLs, tokens, or downstream error bodies.
 Env: `FORGE_SOT_URL`/`FORGE_SOT_TOKEN` (aliases `FORGESOT_URL`/`FORGESOT_TOKEN`),
-`FORGEHARVEST_URL`/`FORGEHARVEST_TOKEN`, `POPULATOR_URL`/`POPULATOR_TOKEN`,
+`FORGE_HARVEST_URL`/`FORGE_HARVEST_TOKEN` (aliases `FORGEHARVEST_*`), `POPULATOR_URL`/`POPULATOR_TOKEN`,
 `NETSOT_URL`/`NETSOT_TOKEN` (`http://host:port` base only).
 M2 ForgeSoT read (read-only, no writes): `GET /api/integrations/forgesot/entities`
 (login + `sot.view`) returns the 113-entity registry/categories + live state;
@@ -169,7 +169,17 @@ M2 ForgeSoT read (read-only, no writes): `GET /api/integrations/forgesot/entitie
 (login + `sot.read`; viewer forbidden) proxies ForgeSoT `/api/v1/{plural}`
 with the env token, limit capped at 100, 64KB response cap, one attempt,
 secret fields stripped, downstream error bodies never proxied. States:
-`ok/not_configured/unavailable/timeout/auth_error/degraded`. Write/approve
+`ok/not_configured/unavailable/timeout/auth_error/degraded`.
+M3 ForgeHarvest read (read-only): `GET /api/integrations/forgeharvest`
+(`sot.view`) resource index + state;
+`GET /api/integrations/forgeharvest/{resource}?limit&offset&search`
+(`sot.read`; viewer forbidden) allowlist dashboard/targets/collectors/
+commands/capabilities/schedules/runs/jobs/identify/raw/parsed/consumers/
+handoffs/health/metrics/retention/settings. Raw = metadata only (governance
+raw_evidence), raw content never proxied; secrets/token_hash stripped;
+search case-insensitive, limit capped 100. Harvest rejects non-loopback
+Host (rebinding defence), so gateway sends `Host: localhost:<port>` with
+the Bearer service token. Write/approve
 are later milestones; read-only default, manual approve, no auto-apply.
 ITSM is **DUMMY** for now (`ITSM_MODE=dummy` default): Source of Truth →
 Overview → Test dummy ticket, or `POST /api/integrations/itsm/tickets`

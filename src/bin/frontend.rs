@@ -344,6 +344,10 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
         ("GET", "/api/integrations/forgesot/entities") => Some("sot.view"),
         ("GET", p) if p.starts_with("/api/integrations/forgesot/entities/") =>
             Some("sot.read"),
+        // M3: Harvest index = sot.view; resource rows = sot.read.
+        ("GET", "/api/integrations/forgeharvest") => Some("sot.view"),
+        ("GET", p) if p.starts_with("/api/integrations/forgeharvest/") =>
+            Some("sot.read"),
         ("GET", p) if p.starts_with("/api/integrations/") => Some("sot.view"),
         _ => None,
     }
@@ -945,6 +949,14 @@ fn requeue_devices(ips:Vec<String>,reason:&str,group_id:&str){
 /// retry/lockout), short timeout, response capped, redirects not followed.
 fn probe_integration(hostport: &str, path: &str, token: Option<&str>)
     -> Result<(u16, Value), &'static str> {
+    probe_integration_host(hostport, path, token, None)
+}
+/// ForgeHarvest rejects non-loopback Host (DNS-rebinding defence), so
+/// server-to-server gateway calls send Host: localhost:<port>; auth is
+/// still the Bearer service token, one attempt, no redirect follow.
+fn probe_integration_host(hostport: &str, path: &str, token: Option<&str>,
+                          host_header: Option<String>)
+    -> Result<(u16, Value), &'static str> {
     let addr: std::net::SocketAddr = hostport.parse()
         .or_else(|_| std::net::ToSocketAddrs::to_socket_addrs(&hostport)
             .ok().and_then(|mut i| i.next()).ok_or("unavailable"))?;
@@ -954,7 +966,8 @@ fn probe_integration(hostport: &str, path: &str, token: Option<&str>)
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
     let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {hostport}\r\n{auth}Connection: close\r\n\r\n");
+    let host_hdr = host_header.unwrap_or_else(|| hostport.to_string());
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\n{auth}Connection: close\r\n\r\n");
     s.write_all(req.as_bytes()).map_err(|_| "unavailable")?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
@@ -1160,6 +1173,71 @@ fn forgesot_entity_rows(entity: &str, query: &str) -> (u16, Value) {
     }
 }
 
+
+fn harvest_host_header(hostport: &str) -> Option<String> {
+    hostport.rsplit(':').next().map(|port| format!("localhost:{port}"))
+}
+fn harvest_index() -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    let svc = &ig::SERVICES[1];
+    let (state, configured) = match ig::service_config(svc) {
+        Err(_) => ("degraded", true),
+        Ok(None) => ("not_configured", false),
+        Ok(Some((hostport, token))) => {
+            match probe_integration_host(&hostport, svc.health_path,
+                    token.as_deref(), harvest_host_header(&hostport)) {
+                Ok((200, b)) => (if b["status"].as_str() == Some("degraded")
+                    { "degraded" } else { "ok" }, true),
+                Ok((401, _)) | Ok((403, _)) => ("auth_error", true),
+                Ok(_) => ("degraded", true),
+                Err("timeout") => ("timeout", true),
+                Err(_) => ("unavailable", true),
+            }
+        }
+    };
+    (200, ig::harvest_index_json(state, configured))
+}
+/// M3: ForgeHarvest resource rows (sot.read, read-only allowlist).
+fn harvest_rows(resource: &str, query: &str) -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    let Some((name, path, list_key)) = ig::harvest_resource(resource) else {
+        return (404, json!({"state": "not_found",
+            "error": format!("unknown ForgeHarvest resource '{resource}'")}));
+    };
+    let (limit, offset) = match ig::parse_pagination(
+        query_param(query, "limit"), query_param(query, "offset")) {
+        Ok(v) => v, Err(e) => return (400, json!({"state": "bad_request", "error": e})),
+    };
+    let search = query_param_decoded(query, "search").unwrap_or_default();
+    if search.chars().count() > 100 {
+        return (400, json!({"state": "bad_request", "error": "search max 100 chars"}));
+    }
+    let svc = &ig::SERVICES[1];
+    let (hostport, token) = match ig::service_config(svc) {
+        Err(_) => return (502, json!({"state": "degraded",
+            "error": "ForgeHarvest URL env is invalid", "resource": name, "results": []})),
+        Ok(None) => return (503, json!({"state": "not_configured",
+            "error": "ForgeHarvest not configured — set FORGE_HARVEST_URL (or FORGEHARVEST_URL)",
+            "resource": name, "results": []})),
+        Ok(Some(v)) => v,
+    };
+    match probe_integration_host(&hostport, path, token.as_deref(),
+                                 harvest_host_header(&hostport)) {
+        Ok((200, body)) => match ig::shape_harvest_page(name, list_key, limit, offset, &search, &body) {
+            Ok(page) => (200, page),
+            Err(_) => (502, json!({"state": "degraded",
+                "error": "ForgeHarvest returned an unexpected response",
+                "resource": name, "results": []})),
+        },
+        Ok((code, _)) => { let (http, state, err) =
+            ig::downstream_state_svc("ForgeHarvest", Some(code), None);
+            (http, json!({"state": state, "error": err, "resource": name, "results": []})) }
+        Err(e) => { let (http, state, err) =
+            ig::downstream_state_svc("ForgeHarvest", None, Some(e));
+            (http, json!({"state": state, "error": err, "resource": name, "results": []})) }
+    }
+}
+
 fn integrations_status() -> Value {
     let handles: Vec<_> = molecule_new::integrations::SERVICES.iter().map(|svc| {
         std::thread::spawn(move || {
@@ -1169,7 +1247,10 @@ fn integrations_status() -> Value {
                 Ok(None) => molecule_new::integrations::status_json(svc, false, None, None),
                 Ok(Some((hostport, token))) => {
                     let t0 = std::time::Instant::now();
-                    let probe = probe_integration(&hostport, svc.health_path, token.as_deref());
+                    let hh = if svc.id == "forgeharvest" {
+                        harvest_host_header(&hostport) } else { None };
+                    let probe = probe_integration_host(&hostport, svc.health_path,
+                        token.as_deref(), hh);
                     molecule_new::integrations::status_json(svc, true, Some(probe),
                         Some(t0.elapsed().as_millis() as u64))
                 }
@@ -1181,7 +1262,7 @@ fn integrations_status() -> Value {
     json!({"services": services,
         "itsm": molecule_new::integrations::itsm_status_json(),
         "forgesot_categories": molecule_new::integrations::FORGESOT_CATEGORIES,
-        "milestone": "M2 ForgeSoT read entities; ITSM is DUMMY until itsm-bridge"})
+        "milestone": "M3 ForgeHarvest read; ITSM is DUMMY until itsm-bridge"})
 }
 
 fn handle(mut stream: TcpStream, store: Store) {
@@ -1295,6 +1376,16 @@ fn handle(mut stream: TcpStream, store: Store) {
         let entity = path.trim_start_matches("/api/integrations/forgesot/entities/")
             .trim_end_matches('/');
         let (code, v) = forgesot_entity_rows(entity, &query);
+        return respond_json(&mut stream, code, &v);
+    }
+    if method == "GET" && path == "/api/integrations/forgeharvest" {
+        let (code, v) = harvest_index();
+        return respond_json(&mut stream, code, &v);
+    }
+    if method == "GET" && path.starts_with("/api/integrations/forgeharvest/") {
+        let resource = path.trim_start_matches("/api/integrations/forgeharvest/")
+            .trim_end_matches('/');
+        let (code, v) = harvest_rows(resource, &query);
         return respond_json(&mut stream, code, &v);
     }
     if path == "/api/integrations/itsm/tickets" {
@@ -2045,9 +2136,79 @@ mod tests {
         std::env::remove_var("FORGESOT_URL"); std::env::remove_var("FORGESOT_TOKEN");
         let (code, v) = forgesot_entity_rows("devices", "");
         assert_eq!(code, 503); assert_eq!(v["state"], "not_configured");
+        // search regression: lowercase "active" must filter to 1
+        // (live ForgeSoT q=active count=1; UI wiring race fixed in JS)
+        let addr = fake_forgesot(|req| {
+            assert!(req.contains("q=active"), "lowercase search forwarded: {req}");
+            (200, json!({"count": 1, "results": [
+                {"id": "s1", "name": "Active", "slug": "active"}]}).to_string())
+        });
+        std::env::set_var("FORGESOT_URL", format!("http://{addr}"));
+        std::env::set_var("FORGESOT_TOKEN", "test-token-123");
+        let (code, v) = forgesot_entity_rows("statuses", "search=active");
+        assert_eq!(code, 200); assert_eq!(v["count"], 1);
+        assert_eq!(v["results"][0]["slug"], "active");
+        std::env::remove_var("FORGESOT_URL"); std::env::remove_var("FORGESOT_TOKEN");
         let (code, v) = forgesot_registry();
         assert_eq!(code, 200); assert_eq!(v["entity_count"], 113);
         assert_eq!(v["state"], "not_configured");
     }
 
+    #[test]
+    fn forgeharvest_m3_fake_server() {
+        assert_eq!(required_perm("GET", "/api/integrations/forgeharvest"),
+            Some("sot.view"));
+        assert_eq!(required_perm("GET", "/api/integrations/forgeharvest/targets"),
+            Some("sot.read"));
+        assert!(!molecule_new::can("viewer", "sot.read"));
+        let (code, _) = harvest_rows("collect", "");
+        assert_eq!(code, 404);
+        let (code, _) = harvest_rows("raw/run-1", "");
+        assert_eq!(code, 404, "raw content never proxied");
+        // success: token + localhost Host sent, secrets/raw stripped,
+        // lowercase search filters, pagination caps
+        let addr = fake_forgesot(|req| {
+            assert!(req.contains("GET /api/v1/devices"), "{req}");
+            assert!(req.contains("Authorization: Bearer "), "{req}");
+            assert!(req.contains("Host: localhost:"), "rebinding-safe host: {req}");
+            (200, json!({"devices": [
+                {"id": "SW1", "host": "10.0.0.1", "token_hash": "hashsecret",
+                 "raw_text": "rawsecret"},
+                {"id": "sw2", "host": "10.0.0.2"}]}).to_string())
+        });
+        std::env::set_var("FORGE_HARVEST_URL", format!("http://{addr}"));
+        std::env::set_var("FORGE_HARVEST_TOKEN", "harvest-token-9");
+        std::env::remove_var("FORGEHARVEST_URL");
+        let (code, v) = harvest_rows("targets", "limit=9999&search=sw1");
+        assert_eq!(code, 200); assert_eq!(v["count"], 1); assert_eq!(v["limit"], 100);
+        let txt = v.to_string();
+        assert!(!txt.contains("hashsecret") && !txt.contains("rawsecret")
+            && !txt.contains("harvest-token-9"), "no leak: {txt}");
+        // auth error safe
+        let addr = fake_forgesot(|_| (401,
+            json!({"error": "token=<redacted>"}).to_string()));
+        std::env::set_var("FORGE_HARVEST_URL", format!("http://{addr}"));
+        let (code, v) = harvest_rows("runs", "");
+        assert_eq!(code, 502); assert_eq!(v["state"], "auth_error");
+        assert!(!v.to_string().contains("harvest-token-9"));
+        // unavailable + timeout + not configured
+        std::env::set_var("FORGE_HARVEST_URL", "http://127.0.0.1:1");
+        let (code, v) = harvest_rows("runs", "");
+        assert_eq!(code, 502); assert_eq!(v["state"], "unavailable");
+        let addr = fake_forgesot(|_| { std::thread::sleep(
+            std::time::Duration::from_millis(700));
+            (200, json!({"runs": []}).to_string()) });
+        std::env::set_var("FORGE_HARVEST_URL", format!("http://{addr}"));
+        std::env::set_var("INTEGRATION_TIMEOUT_MS", "250");
+        let (code, v) = harvest_rows("runs", "");
+        assert_eq!(code, 504); assert_eq!(v["state"], "timeout");
+        std::env::remove_var("INTEGRATION_TIMEOUT_MS");
+        std::env::remove_var("FORGE_HARVEST_URL");
+        std::env::remove_var("FORGE_HARVEST_TOKEN");
+        let (code, v) = harvest_rows("runs", "");
+        assert_eq!(code, 503); assert_eq!(v["state"], "not_configured");
+        let (code, v) = harvest_index();
+        assert_eq!(code, 200); assert_eq!(v["state"], "not_configured");
+        assert!(v["resources"].as_array().unwrap().len() >= 16);
+    }
 }

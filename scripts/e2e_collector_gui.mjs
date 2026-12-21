@@ -185,7 +185,8 @@ const fetch = async (path, opts) => {
   }
   if (path === '/api/integrations/status') {
     return { ok: true, status: 200, json: async () => ({ services: [
-      { id: 'forgesot', label: 'ForgeSoT', state: 'ok', configured: true }],
+      { id: 'forgesot', label: 'ForgeSoT', state: 'ok', configured: true },
+      { id: 'forgeharvest', label: 'ForgeHarvest', state: 'ok', configured: true }],
       itsm: { mode: 'dummy', real: false }, forgesot_categories: [] }) };
   }
   if (path === '/api/integrations/forgesot/entities') {
@@ -195,7 +196,15 @@ const fetch = async (path, opts) => {
         { name: 'device', plural: 'devices', category: 'DCIM' }] }],
       entities: [{ name: 'device', plural: 'devices', category: 'DCIM' }] }) };
   }
+  if (path.startsWith('/api/integrations/forgeharvest/')) {
+    globalThis.__harvPath = path;
+    return { ok: true, status: 200, json: async () => ({ state: 'ok',
+      resource: 'targets', count: 1, limit: 25, offset: 0,
+      next_offset: null, previous_offset: null,
+      results: [{ id: 't1', host: '10.0.0.9', status: 'confirmed' }] }) };
+  }
   if (path.startsWith('/api/integrations/forgesot/entities/devices')) {
+    globalThis.__sotPath = path;
     return { ok: true, status: 200, json: async () => ({ state: 'ok',
       entity: 'device', count: 1, limit: 25, offset: 0,
       next_offset: null, previous_offset: null,
@@ -959,9 +968,33 @@ code += `
   assert.match($('sotBody').innerHTML, /Viewer sees registry.status only/,
     'viewer sees no entity rows');
   assert.ok(!$('sotBody').innerHTML.includes('LAB-1'), 'viewer row data hidden');
+  // search regression: lowercase typed + immediate Search click
+  // (synchronous wiring; was setTimeout race) forwards search=active
+  perms = ['sot.view', 'sot.read'];
+  sotReg = null; sotEntity = 'devices'; sotSearch = '';
+  await loadSot('DCIM');
+  $('sotSearch').value = 'active';
+  assert.equal(typeof $('sotSearchBtn').onclick, 'function',
+    'search button wired synchronously: '+$('sotMsg').textContent);
+  $('sotSearchBtn').onclick();
+  await new Promise(r => setTimeout(r, 10));
+  assert.match(globalThis.__sotPath, /search=active/,
+    'lowercase search forwarded');
+  // M3 Harvest UI: targets table + viewer gate
+  sotSub = 'Targets'; harvSearch = ''; harvOffset = 0;
+  await loadSot('harvest');
+  assert.match($('sotBody').innerHTML, /ForgeHarvest · Targets/, 'harvest tab');
+  assert.ok($('sotBody').innerHTML.includes('10.0.0.9'), 'harvest target row');
+  assert.ok(globalThis.__harvPath.includes('targets'), 'harvest resource fetched');
+  perms = ['sot.view'];
+  await loadSot('harvest');
+  assert.match($('sotBody').innerHTML, /Viewer sees status only/,
+    'harvest viewer gate');
+  assert.ok(!$('sotBody').innerHTML.includes('10.0.0.9'),
+    'harvest viewer row hidden');
   perms = ['collector.run', 'collector.write'];
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview/forgesot-m2-read-viewer-gate');
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview/forgesot-m2-read-viewer-gate/search-lowercase-sync-wire/forgeharvest-m3-read-viewer-gate');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);
