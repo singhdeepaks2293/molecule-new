@@ -339,6 +339,11 @@ fn required_perm(method: &str, path: &str) -> Option<&'static str> {
         ("POST", "/api/vault/profiles") => Some("vault.profile.write"),
         ("DELETE", p) if p.starts_with("/api/vault/profiles/") => Some("vault.profile.write"),
         ("POST", "/api/integrations/itsm/tickets") => Some("sot.approve"),
+        // M2: registry/categories = sot.view (viewer sees status only);
+        // entity rows = sot.read (viewer forbidden, no data leak).
+        ("GET", "/api/integrations/forgesot/entities") => Some("sot.view"),
+        ("GET", p) if p.starts_with("/api/integrations/forgesot/entities/") =>
+            Some("sot.read"),
         ("GET", p) if p.starts_with("/api/integrations/") => Some("sot.view"),
         _ => None,
     }
@@ -968,8 +973,14 @@ fn probe_integration(hostport: &str, path: &str, token: Option<&str>)
     let code: u16 = head.split_whitespace().nth(1)
         .and_then(|v| v.parse().ok()).ok_or("unavailable")?;
     if (300..400).contains(&code) { return Err("unavailable"); }
-    let body: Value = serde_json::from_slice(&raw[split + 4..])
-        .unwrap_or_else(|_| json!({}));
+    let mut payload = raw[split + 4..].to_vec();
+    if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        payload = decode_chunked(&payload).ok_or("unavailable")?;
+    }
+    if payload.len() > 65_536 { return Err("unavailable"); }
+    // JSON only: an HTML error page is degraded, never proxied.
+    let body: Value = serde_json::from_slice(&payload)
+        .map_err(|_| "unavailable")?;
     Ok((code, body))
 }
 /// Dummy ITSM tickets, durable in Postgres (itsm_tickets) or the JSON
@@ -1056,6 +1067,99 @@ fn list_itsm_tickets() -> (u16, Value) {
         Err(e) => (502, json!({"error": format!("ticket store unavailable: {e}")})),
     }
 }
+fn decode_chunked(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new(); let mut rest = raw;
+    loop {
+        let nl = rest.windows(2).position(|w| w == b"\r\n")?;
+        let size = usize::from_str_radix(
+            String::from_utf8_lossy(&rest[..nl]).trim().split(';').next()?, 16).ok()?;
+        rest = &rest[nl + 2..];
+        if size == 0 { return Some(out); }
+        if rest.len() < size + 2 { return None; }
+        out.extend_from_slice(&rest[..size]);
+        if out.len() > 65_536 { return None; }
+        rest = &rest[size + 2..];
+    }
+}
+fn query_param_decoded(query: &str, key: &str) -> Option<String> {
+    let raw = query_param(query, key)?;
+    let bytes = raw.replace('+', " ").into_bytes();
+    let mut out = Vec::new(); let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(n) = u8::from_str_radix(
+                &String::from_utf8_lossy(&bytes[i + 1..i + 3]), 16) {
+                out.push(n); i += 3; continue;
+            }
+        }
+        out.push(bytes[i]); i += 1;
+    }
+    Some(String::from_utf8_lossy(&out).to_string())
+}
+/// M2: ForgeSoT registry/categories (sot.view). Registry is static
+/// knowledge; state comes from a live health probe, rows never faked.
+fn forgesot_registry() -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    let svc = &ig::SERVICES[0];
+    let (state, configured) = match ig::service_config(svc) {
+        Err(_) => ("degraded", true),
+        Ok(None) => ("not_configured", false),
+        Ok(Some((hostport, token))) => {
+            match probe_integration(&hostport, svc.health_path, token.as_deref()) {
+                Ok((200, b)) => (if b["status"].as_str() == Some("degraded")
+                    || b["ok"] == json!(false) { "degraded" } else { "ok" }, true),
+                Ok((401, _)) | Ok((403, _)) => ("auth_error", true),
+                Ok(_) => ("degraded", true),
+                Err("timeout") => ("timeout", true),
+                Err(_) => ("unavailable", true),
+            }
+        }
+    };
+    (200, ig::forgesot_registry_json(state, configured))
+}
+/// M2: ForgeSoT entity rows (sot.read, read-only). Allowlisted entity,
+/// capped pagination, one downstream attempt, token env-only, safe
+/// errors only — downstream bodies/secrets never proxied.
+fn forgesot_entity_rows(entity: &str, query: &str) -> (u16, Value) {
+    use molecule_new::integrations as ig;
+    let Some((name, plural, category)) = ig::forgesot_entity(entity) else {
+        return (404, json!({"state": "not_found",
+            "error": format!("unknown ForgeSoT entity '{entity}'")}));
+    };
+    let (limit, offset) = match ig::parse_pagination(
+        query_param(query, "limit"),
+        query_param(query, "offset")) {
+        Ok(v) => v, Err(e) => return (400, json!({"state": "bad_request", "error": e})),
+    };
+    let search = query_param_decoded(query, "search").unwrap_or_default();
+    if search.chars().count() > 100 {
+        return (400, json!({"state": "bad_request", "error": "search max 100 chars"}));
+    }
+    let svc = &ig::SERVICES[0];
+    let (hostport, token) = match ig::service_config(svc) {
+        Err(_) => return (502, json!({"state": "degraded",
+            "error": "ForgeSoT URL env is invalid", "entity": name, "results": []})),
+        Ok(None) => return (503, json!({"state": "not_configured",
+            "error": "ForgeSoT not configured — set FORGE_SOT_URL (or FORGESOT_URL)",
+            "entity": name, "results": []})),
+        Ok(Some(v)) => v,
+    };
+    let mut path = format!("/api/v1/{plural}?limit={limit}&offset={offset}");
+    if !search.is_empty() { path += &format!("&q={}", ig::url_encode(&search)); }
+    match probe_integration(&hostport, &path, token.as_deref()) {
+        Ok((200, body)) => match ig::shape_entity_page(name, plural, category, limit, offset, &body) {
+            Ok(page) => (200, page),
+            Err(_) => (502, json!({"state": "degraded",
+                "error": "ForgeSoT returned an unexpected response",
+                "entity": name, "results": []})),
+        },
+        Ok((code, _)) => { let (http, state, err) = ig::downstream_state(Some(code), None);
+            (http, json!({"state": state, "error": err, "entity": name, "results": []})) }
+        Err(e) => { let (http, state, err) = ig::downstream_state(None, Some(e));
+            (http, json!({"state": state, "error": err, "entity": name, "results": []})) }
+    }
+}
+
 fn integrations_status() -> Value {
     let handles: Vec<_> = molecule_new::integrations::SERVICES.iter().map(|svc| {
         std::thread::spawn(move || {
@@ -1077,7 +1181,7 @@ fn integrations_status() -> Value {
     json!({"services": services,
         "itsm": molecule_new::integrations::itsm_status_json(),
         "forgesot_categories": molecule_new::integrations::FORGESOT_CATEGORIES,
-        "milestone": "M1 status only — entity data arrives in M2; ITSM is DUMMY until itsm-bridge"})
+        "milestone": "M2 ForgeSoT read entities; ITSM is DUMMY until itsm-bridge"})
 }
 
 fn handle(mut stream: TcpStream, store: Store) {
@@ -1182,6 +1286,16 @@ fn handle(mut stream: TcpStream, store: Store) {
     }
     if method == "GET" && path == "/api/integrations/status" {
         return respond_json(&mut stream, 200, &integrations_status());
+    }
+    if method == "GET" && path == "/api/integrations/forgesot/entities" {
+        let (code, v) = forgesot_registry();
+        return respond_json(&mut stream, code, &v);
+    }
+    if method == "GET" && path.starts_with("/api/integrations/forgesot/entities/") {
+        let entity = path.trim_start_matches("/api/integrations/forgesot/entities/")
+            .trim_end_matches('/');
+        let (code, v) = forgesot_entity_rows(entity, &query);
+        return respond_json(&mut stream, code, &v);
     }
     if path == "/api/integrations/itsm/tickets" {
         let (code, v) = if method == "POST" { create_itsm_ticket(&body) }
@@ -1860,6 +1974,80 @@ mod tests {
         let mut fresh = json!({"ip":"10.0.0.2"});
         mark_data_stale(&mut fresh);
         assert!(fresh.get("data_stale").is_none());
+    }
+
+    fn fake_forgesot(handler: impl Fn(&str) -> (u16, String) + Send + 'static)
+        -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { continue };
+                let mut buf = [0u8; 8192];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (code, body) = handler(&req);
+                let _ = s.write_all(format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()).as_bytes());
+            }
+        });
+        addr
+    }
+    #[test]
+    fn forgesot_m2_fake_server() {
+        // viewer: registry allowed, rows forbidden
+        assert_eq!(required_perm("GET", "/api/integrations/forgesot/entities"),
+            Some("sot.view"));
+        assert_eq!(required_perm("GET", "/api/integrations/forgesot/entities/devices"),
+            Some("sot.read"));
+        assert!(molecule_new::can("viewer", "sot.view"));
+        assert!(!molecule_new::can("viewer", "sot.read"));
+        // invalid entity never reaches downstream
+        let (code, _) = forgesot_entity_rows("nope", "");
+        assert_eq!(code, 404);
+        // success + pagination cap + token sent, never returned
+        let addr = fake_forgesot(|req| {
+            assert!(req.contains("Authorization: Bearer test-token-123"), "{req}");
+            assert!(req.contains("limit=100"), "cap applied: {req}");
+            (200, json!({"count": 2, "results": [
+                {"id": "1", "name": "sw1", "password": "hunter2"},
+                {"id": "2", "name": "sw2"}]}).to_string())
+        });
+        std::env::set_var("FORGESOT_URL", format!("http://{addr}"));
+        std::env::set_var("FORGESOT_TOKEN", "test-token-123");
+        std::env::remove_var("FORGE_SOT_URL");
+        let (code, v) = forgesot_entity_rows("devices", "limit=9999&offset=0&search=sw");
+        assert_eq!(code, 200); assert_eq!(v["count"], 2); assert_eq!(v["limit"], 100);
+        assert!(!v.to_string().contains("hunter2"));
+        assert!(!v.to_string().contains("test-token-123"));
+        // auth error: safe state, downstream body not proxied
+        let addr = fake_forgesot(|_| (403,
+            json!({"error": "token=test-token-123 leaked"}).to_string()));
+        std::env::set_var("FORGESOT_URL", format!("http://{addr}"));
+        let (code, v) = forgesot_entity_rows("devices", "");
+        assert_eq!(code, 502); assert_eq!(v["state"], "auth_error");
+        assert!(!v.to_string().contains("test-token-123"));
+        // unavailable: closed port
+        std::env::set_var("FORGESOT_URL", "http://127.0.0.1:1");
+        let (code, v) = forgesot_entity_rows("devices", "");
+        assert_eq!(code, 502); assert_eq!(v["state"], "unavailable");
+        // timeout: downstream slower than INTEGRATION_TIMEOUT_MS
+        let addr = fake_forgesot(|_| { std::thread::sleep(
+            std::time::Duration::from_millis(700));
+            (200, json!({"count": 0, "results": []}).to_string()) });
+        std::env::set_var("FORGESOT_URL", format!("http://{addr}"));
+        std::env::set_var("INTEGRATION_TIMEOUT_MS", "250");
+        let (code, v) = forgesot_entity_rows("devices", "");
+        assert_eq!(code, 504); assert_eq!(v["state"], "timeout");
+        std::env::remove_var("INTEGRATION_TIMEOUT_MS");
+        // not configured
+        std::env::remove_var("FORGESOT_URL"); std::env::remove_var("FORGESOT_TOKEN");
+        let (code, v) = forgesot_entity_rows("devices", "");
+        assert_eq!(code, 503); assert_eq!(v["state"], "not_configured");
+        let (code, v) = forgesot_registry();
+        assert_eq!(code, 200); assert_eq!(v["entity_count"], 113);
+        assert_eq!(v["state"], "not_configured");
     }
 
 }

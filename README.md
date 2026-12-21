@@ -154,16 +154,23 @@ curl 'http://127.0.0.1:8080/api/events?after_seq=42'   # resume stream
 curl 'http://127.0.0.1:8080/api/events?type=device.found'
 ```
 
-## Source of Truth integration (M1 status only)
+## Source of Truth integration (M2 ForgeSoT read)
 
 Separate services, Molecule UI shell + gateway; unset URL = not configured.
 `GET /api/integrations/status` (login + `sot.view`) probes health in
 parallel with `INTEGRATION_TIMEOUT_MS` (250–10000, default 2000), returns
 state/version/latency only — never URLs, tokens, or downstream error bodies.
-Env: `FORGESOT_URL`/`FORGESOT_TOKEN`, `FORGEHARVEST_URL`/`FORGEHARVEST_TOKEN`,
-`POPULATOR_URL`/`POPULATOR_TOKEN`, `NETSOT_URL`/`NETSOT_TOKEN`
-(`http://host:port` base only). Entity data/write/approve are later
-milestones; read-only default, manual approve, no auto-apply.
+Env: `FORGE_SOT_URL`/`FORGE_SOT_TOKEN` (aliases `FORGESOT_URL`/`FORGESOT_TOKEN`),
+`FORGEHARVEST_URL`/`FORGEHARVEST_TOKEN`, `POPULATOR_URL`/`POPULATOR_TOKEN`,
+`NETSOT_URL`/`NETSOT_TOKEN` (`http://host:port` base only).
+M2 ForgeSoT read (read-only, no writes): `GET /api/integrations/forgesot/entities`
+(login + `sot.view`) returns the 113-entity registry/categories + live state;
+`GET /api/integrations/forgesot/entities/{entity}?limit&offset&search`
+(login + `sot.read`; viewer forbidden) proxies ForgeSoT `/api/v1/{plural}`
+with the env token, limit capped at 100, 64KB response cap, one attempt,
+secret fields stripped, downstream error bodies never proxied. States:
+`ok/not_configured/unavailable/timeout/auth_error/degraded`. Write/approve
+are later milestones; read-only default, manual approve, no auto-apply.
 ITSM is **DUMMY** for now (`ITSM_MODE=dummy` default): Source of Truth →
 Overview → Test dummy ticket, or `POST /api/integrations/itsm/tickets`
 (login + `sot.approve`, title/description/priority/idempotency_key) creates

@@ -383,7 +383,7 @@ pre.cfg{background:var(--bg);border:1px solid var(--border);border-radius:3px;pa
    </section>
    <section id="viewSot" class="hidden sotwrap">
     <h1 class="soth1">Source of Truth</h1>
-    <p class="sub">ForgeSoT holds <b>intended</b> state, the collector holds <b>observed</b> state, Populator diffs them for your approval, netsot syncs an external SoT. M1 shows live service status only — entity data arrives in M2, nothing here is fake data.</p>
+    <p class="sub">ForgeSoT holds <b>intended</b> state, the collector holds <b>observed</b> state, Populator diffs them for your approval, netsot syncs an external SoT. M2: ForgeSoT entities are read-only live data — nothing here is fake data.</p>
     <div id="sotMsg" class="status" role="alert"></div>
     <div id="sotBody"></div>
    </section>
@@ -833,13 +833,77 @@ const UI_VERSION='__UI_VERSION__';
 async function checkUiVersion(){try{const h=await(await fetch('/health',{cache:'no-store'})).json();
  if(h.ui_version&&UI_VERSION!=='__UI_VERSION__'&&h.ui_version!==UI_VERSION)$('uiStale').classList.remove('hidden')}catch(e){}}
 const VIEWS=[['devices','Devices'],['discovery','Discovery'],['vault','Vault'],['groups','Groups'],['unidentified','Unidentified'],['parsers','Parsers'],['topology','Topology'],['sot','Sot'],['users','Users'],['roles','Roles'],['sessions','Sessions'],['mfa','Mfa'],['logs','Logs']];
-let sotSec='Overview',sotSub='',dummyKey='';
+let sotSec='Overview',sotSub='',dummyKey='',sotEntity='',sotSearch='',sotOffset=0,sotLimit=25,sotDetail=null,sotReg=null;
 const SOT_CATS=['Overview','All entities · 113','DCIM','IPAM','Circuits','Virtualization','Cloud','VPN','Wireless','Organization','Extensibility','System & audit','Sync & drift'];
 const HARVEST_TABS=['Dashboard','Targets','Collectors','Schedules','Runs','Raw outputs','Parsed records','Consumers pull/ack','Health','Retention','API','Settings'];
 const POP_TABS=['Dashboard','Sources','Runs','Diff preview','Conflicts','Baseline','Approve & Raise Ticket','Drift','Direct write rules','Audit','API','Settings'];
 function svcState(d,id){const s=(d.services||[]).find(x=>x.id===id);return s?s.state.replace('_',' '):'unknown'}
 function unavailable(title,state,milestone){return `<section class="frame"><h2>${esc(title)}</h2><p><span class="pill">${esc(state)}</span></p><p class="note">No data shown — backend arrives in ${esc(milestone)}. This is an honest unavailable state, not sample data. Configure the service URL env and complete that milestone to populate this screen.</p></section>`}
 function subNav(tabs){return '<div class="subnav">'+tabs.map(t=>`<button type="button" data-sub="${esc(t)}" class="${(sotSub||tabs[0])===t?'active':''}">${esc(t)}</button>`).join('')+'</div>'}
+function sotStatePill(s){const pill={ok:'ok',degraded:'warn',not_configured:'',unavailable:'bad',timeout:'bad',auth_error:'bad'}[s]||'';return `<span class="pill ${pill}">${esc(String(s||'unknown').replace('_',' '))}</span>`}
+function canSotRead(){const preview=$('viewAsRole')?.value||'';return (typeof perms!=='undefined'&&perms.includes('sot.read'))&&preview!=='viewer'}
+async function forgesotHtml(d){
+ if(!sotReg){try{sotReg=await(await fetch('/api/integrations/forgesot/entities')).json()}catch(e){sotReg={state:'unavailable',categories:[],entities:[]}}}
+ const reg=sotReg,state=reg.state||svcState(d,'forgesot');
+ let h=`<section class="frame"><h2>ForgeSoT ${esc(sotSec==='entities'?'All entities · 113':sotSec)}</h2>
+ <p>${sotStatePill(state)} <span class="note">Read-only · 113 entity types · intended state. ${state==='not_configured'?'Not configured — set FORGE_SOT_URL (or FORGESOT_URL) to enable. No fake rows shown.':state==='ok'?'Live from ForgeSoT.':'ForgeSoT '+esc(state.replace('_',' '))+' — no rows shown, other tabs keep working.'}</span></p>`;
+ if(sotSec==='Sync & drift'){
+  h+='<p class="note">Sync &amp; drift is Populator diff/conflict state (M4), not a ForgeSoT entity category. Audit entities live under System &amp; audit. Documented-not-on-device = drift; undocumented change = sync locked until ticket approval.</p></section>';
+  return h;
+ }
+ const cats=reg.categories||[];
+ const showCats=sotSec==='entities'||sotSec==='Overview'?cats:cats.filter(c=>c.name===sotSec);
+ h+='<div class="subnav">'+cats.map(c=>`<button type="button" data-cat="${esc(c.name)}" class="${sotSec===c.name?'active':''}">${esc(c.name)} · ${c.count}</button>`).join('')+'</div>';
+ for(const c of showCats){
+  h+=`<h3>${esc(c.name)} <span class="note">${c.count} entities</span></h3><p>`+
+   c.entities.map(e=>`<button type="button" class="pill" data-entity="${esc(e.plural)}" style="cursor:pointer;${sotEntity===e.plural?'font-weight:700;border:1px solid var(--highlight)':''}">${esc(e.name)}</button>`).join(' ')+'</p>';
+ }
+ h+='</section>';
+ if(sotEntity)h+=await entityTableHtml(state);
+ return h;
+}
+async function entityTableHtml(state){
+ const ent=(sotReg.entities||[]).find(e=>e.plural===sotEntity);
+ const title=ent?ent.name:sotEntity;
+ if(!canSotRead())return `<section class="frame"><h2>${esc(title)}</h2><p class="note">Entity rows need <b>sot.read</b>. Viewer sees registry/status only — no data leak.</p></section>`;
+ let page=null,err='';
+ try{const r=await fetch(`/api/integrations/forgesot/entities/${encodeURIComponent(sotEntity)}?limit=${sotLimit}&offset=${sotOffset}&search=${encodeURIComponent(sotSearch)}`);
+  page=await r.json();if(!r.ok)err=page.error||('HTTP '+r.status);
+ }catch(e){err=e.message}
+ let h=`<section class="frame"><h2>${esc(title)} <span class="note">${esc(ent?ent.category:'')} · read-only</span></h2>
+ <div class="grid"><label>Search<input type="search" id="sotSearch" value="${esc(sotSearch)}" placeholder="Search ${esc(title)}"></label>
+ <label>Per page<select id="sotLimit">${[10,25,50,100].map(n=>`<option ${n===sotLimit?'selected':''}>${n}</option>`).join('')}</select></label></div>
+ <p><button type="button" class="btn" id="sotSearchBtn">Search</button></p>`;
+ if(err||!page||page.state!=='ok'){
+  h+=`<p>${sotStatePill(page?.state||state)}</p><p class="note">${esc(err||'ForgeSoT unavailable')} — no fake rows shown.</p></section>`;
+  return h;
+ }
+ const rows=page.results||[];
+ const pref=['name','slug','ssid','cid','prefix','address','vid','asn','username','id','status_id','created','updated'];
+ const keys=rows.length?Object.keys(rows[0]):[];
+ const cols=[...pref.filter(k=>keys.includes(k)),...keys.filter(k=>!pref.includes(k)&&!['description','comments','custom_fields','config_context','data'].includes(k))].slice(0,6);
+ const cell=v=>v==null?'—':typeof v==='object'?esc(JSON.stringify(v).slice(0,80)):esc(String(v).slice(0,80));
+ h+=`<p class="note">${page.count} record(s) · showing ${rows.length} · offset ${page.offset}</p>`;
+ h+=rows.length?`<div class="tablewrap"><table class="sottable"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>`+
+  rows.map((r,i)=>`<tr class="devrow" data-row="${i}">${cols.map(c=>`<td data-l="${esc(c)}">${cell(r[c])}</td>`).join('')}</tr>`).join('')+'</tbody></table></div>'
+  :'<p class="note">No records in ForgeSoT for this entity/search.</p>';
+ h+=`<p><button type="button" class="btn" id="sotPrev" ${page.previous_offset==null?'disabled':''}>← Prev</button>
+ <button type="button" class="btn" id="sotNext" ${page.next_offset==null?'disabled':''}>Next →</button></p>`;
+ if(sotDetail){
+  h+=`<h3>Detail — ${esc(sotDetail.name||sotDetail.id||title)}</h3><div class="tablewrap"><table class="sottable"><tbody>`+
+   Object.entries(sotDetail).map(([k,v])=>`<tr><td data-l="Field"><b>${esc(k)}</b></td><td>${cell(v)}</td></tr>`).join('')+'</tbody></table></div>';
+ }
+ h+='</section>';
+ setTimeout(()=>{
+  document.querySelectorAll('[data-row]').forEach(tr=>tr.onclick=()=>{sotDetail=rows[+tr.dataset.row];loadSot()});
+  const sb=$('sotSearchBtn');if(sb)sb.onclick=()=>{sotSearch=$('sotSearch').value;sotOffset=0;sotDetail=null;loadSot()};
+  const si=$('sotSearch');if(si)si.onkeydown=e=>{if(e.key==='Enter')sb.onclick()};
+  const sl=$('sotLimit');if(sl)sl.onchange=()=>{sotLimit=+sl.value;sotOffset=0;loadSot()};
+  const pv=$('sotPrev');if(pv)pv.onclick=()=>{sotOffset=page.previous_offset??0;sotDetail=null;loadSot()};
+  const nx=$('sotNext');if(nx)nx.onclick=()=>{sotOffset=page.next_offset??sotOffset;sotDetail=null;loadSot()};
+ },0);
+ return h;
+}
 async function loadSot(sec){if(sec)sotSec=sec;
  document.querySelectorAll('.sotnav').forEach(a=>a.classList.toggle('active',a.dataset.sec===sotSec));
  $('navSot').classList.toggle('active',sotSec==='Overview');
@@ -848,16 +912,18 @@ async function loadSot(sec){if(sec)sotSec=sec;
   const cards='<div class="grid">'+d.services.map(s=>`<div class="frame"><h2>${esc(s.label)}</h2><p><span class="pill ${pill(s.state)}">${esc(s.state.replace('_',' '))}</span></p><p class="note">${s.configured?'Configured by operator env':'Not configured — set its URL env to enable'}${s.version?' · version '+esc(s.version):''}${s.latency_ms!=null?' · '+s.latency_ms+' ms':''}</p></div>`).join('')+'</div>';
   let h='';
   if(sotSec==='Overview'||sotSec==='entities'||SOT_CATS.includes(sotSec)){
-   h=cards+`<section class="frame"><h2>ForgeSoT ${esc(sotSec)}</h2><p class="note">${esc(d.milestone)}</p><p>${d.forgesot_categories.map(c=>`<span class="pill">${esc(c)}</span>`).join(' ')}</p><p class="note">113 entity types across DCIM/IPAM/Circuits/Virtualization/Cloud/VPN/Wireless/Organization/Extensibility/System &amp; audit. Entity tables arrive in M2 (ForgeSoT read proxy, sot.read, pagination) — service state: ${esc(svcState(d,'forgesot'))}. Read-only default, manual approve, no auto-apply.</p></section>`;
+   h=(sotSec==='Overview'?cards:'')+await forgesotHtml(d);
    if(sotSec==='Overview')h+=await dummyTicketHtml(d);
   }else if(sotSec==='harvest'){h=subNav(HARVEST_TABS)+unavailable('ForgeHarvest · '+(sotSub||'Dashboard'),svcState(d,'forgeharvest'),'M3 (Harvest read proxy: targets/runs/pull-ack)');
   }else if(sotSec==='populator'){h=subNav(POP_TABS)+unavailable('Populator · '+(sotSub||'Dashboard'),svcState(d,'populator'),'M4/M5 (diff/conflicts read, then Approve & Raise Ticket)')+'<p class="note">Rules kept: Run manual only, scheduled diff plan-only never auto-apply, ticket only on Approve &amp; Raise Ticket, baseline cap 20, sync locked on undocumented change.</p>';
    if((sotSub||'')==='Approve & Raise Ticket')h+=await dummyTicketHtml(d);
   }else if(sotSec==='netsot'){h=unavailable('External SoT · netsot',svcState(d,'netsot'),'M6 (adapters/health/external match)')+'<p class="note">netsot syncs ForgeSoT ⇄ NetBox/Nautobot/Infoblox, normalize/denormalize, YAML mapping, read-only default; push opt-in per adapter in M8.</p>';
-  }else if(sotSec==='api'){h=`<section class="frame"><h2>API explorer</h2><p class="note">Real Molecule endpoints available now:</p><ul><li><code>GET /api/integrations/status</code> — sot.view</li><li><code>GET /api/integrations/itsm/tickets</code> — sot.view, DUMMY list</li><li><code>POST /api/integrations/itsm/tickets</code> — sot.approve, DUMMY create</li><li><code>GET /api/events</code> — logs</li></ul><p class="note">ForgeSoT/Harvest/Populator/netsot entity APIs arrive with M2–M6; nothing here calls them yet.</p></section>`;
+  }else if(sotSec==='api'){h=`<section class="frame"><h2>API explorer</h2><p class="note">Real Molecule endpoints available now:</p><ul><li><code>GET /api/integrations/status</code> — sot.view</li><li><code>GET /api/integrations/forgesot/entities</code> — sot.view, 113 registry/categories</li><li><code>GET /api/integrations/forgesot/entities/{entity}?limit&amp;offset&amp;search</code> — sot.read, read-only, limit capped 100</li><li><code>GET /api/integrations/itsm/tickets</code> — sot.view, DUMMY list</li><li><code>POST /api/integrations/itsm/tickets</code> — sot.approve, DUMMY create</li><li><code>GET /api/events</code> — logs</li></ul><p class="note">ForgeHarvest/Populator/netsot data APIs arrive with M3–M6.</p></section>`;
   }
   $('sotBody').innerHTML=h;$('sotMsg').textContent='';
   document.querySelectorAll('[data-sub]').forEach(b=>b.onclick=()=>{sotSub=b.dataset.sub;loadSot()});
+  document.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>{sotSec=b.dataset.cat;sotEntity='';sotDetail=null;loadSot()});
+  document.querySelectorAll('[data-entity]').forEach(b=>b.onclick=()=>{sotEntity=b.dataset.entity;sotSearch='';sotOffset=0;sotDetail=null;loadSot()});
   wireDummyTicket();
  }catch(e){$('sotMsg').textContent='Integration status unavailable: '+e.message}}
 async function dummyTicketHtml(d){let rows='';try{const t=await(await fetch('/api/integrations/itsm/tickets')).json();
@@ -877,8 +943,8 @@ function wireDummyTicket(){const b=$('dummyBtn');if(!b)return;
    const d=await api('/api/integrations/itsm/tickets',{title:$('dummyTitle').value,description:$('dummyDesc').value,priority:$('dummyPriority').value,idempotency_key:dummyKey});
    dummyKey='';await loadSot();const m=$('dummyMsg');if(m){m.className='status ok';m.textContent='✓ DUMMY ticket '+(d.ticket?.ticket_id||'')+' '+(d.duplicate?'(already existed, no duplicate)':'created')+' — no real ticket raised.'}
   }catch(e){const m=$('dummyMsg');if(m){m.className='status bad';m.textContent=e.message}b.disabled=false}}}
-$('navSot').onclick=e=>{e.preventDefault();sotSub='';show('sot');loadSot('Overview')};
-document.querySelectorAll('.sotnav').forEach(a=>a.onclick=e=>{e.preventDefault();sotSub='';show('sot');loadSot(a.dataset.sec)});
+$('navSot').onclick=e=>{e.preventDefault();sotSub='';sotReg=null;show('sot');loadSot('Overview')};
+document.querySelectorAll('.sotnav').forEach(a=>a.onclick=e=>{e.preventDefault();sotSub='';sotEntity='';sotDetail=null;sotReg=null;show('sot');loadSot(a.dataset.sec)});
 $('viewAsRole').onchange=()=>{const v=$('viewAsRole').value;$('viewAsNote').textContent=v?'Preview only — server still enforces your real role.':'';if(!$('viewSot').classList.contains('hidden'))loadSot()};
 function show(v){checkUiVersion();for(const[n,id]of VIEWS){$('view'+id).classList.toggle('hidden',v!==n);$('nav'+id).classList.toggle('active',v===n)}
  if(v==='devices')loadDevices();else if(v==='vault')loadVault();

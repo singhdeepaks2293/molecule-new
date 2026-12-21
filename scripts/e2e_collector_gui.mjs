@@ -183,6 +183,27 @@ const fetch = async (path, opts) => {
         remote_device: 'unknown-sw', remote_port: 'Gi0/1', confidence: 'unresolved',
         evidence: 'no match' }] }) };
   }
+  if (path === '/api/integrations/status') {
+    return { ok: true, status: 200, json: async () => ({ services: [
+      { id: 'forgesot', label: 'ForgeSoT', state: 'ok', configured: true }],
+      itsm: { mode: 'dummy', real: false }, forgesot_categories: [] }) };
+  }
+  if (path === '/api/integrations/forgesot/entities') {
+    return { ok: true, status: 200, json: async () => ({ state: 'ok',
+      entity_count: 113,
+      categories: [{ name: 'DCIM', count: 1, entities: [
+        { name: 'device', plural: 'devices', category: 'DCIM' }] }],
+      entities: [{ name: 'device', plural: 'devices', category: 'DCIM' }] }) };
+  }
+  if (path.startsWith('/api/integrations/forgesot/entities/devices')) {
+    return { ok: true, status: 200, json: async () => ({ state: 'ok',
+      entity: 'device', count: 1, limit: 25, offset: 0,
+      next_offset: null, previous_offset: null,
+      results: [{ id: 'd1', name: 'sw1', serial: 'LAB-1' }] }) };
+  }
+  if (path === '/api/integrations/itsm/tickets') {
+    return { ok: true, status: 200, json: async () => ({ tickets: [] }) };
+  }
   assert.equal(path, '/api/collector/state');
   assert.equal(opts?.cache, 'no-store', 'collector state bypasses cache');
   stateFetches++;
@@ -926,7 +947,21 @@ code += `
   assert.match($('devList').innerHTML, /move to IOS 14-14\.5 pending/,
     'pending move shown with old group kept');
 
-  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview');
+  // M2 ForgeSoT read UI: registry + entity table + viewer gate
+  perms = ['sot.view', 'sot.read'];
+  sotReg = null; sotEntity = 'devices';
+  await loadSot('DCIM');
+  assert.match($('sotBody').innerHTML, /DCIM · 1/, 'SoT category chip');
+  assert.match($('sotBody').innerHTML, /sw1/, 'ForgeSoT entity row rendered');
+  assert.match($('sotBody').innerHTML, /1 record/, 'entity count shown');
+  perms = ['sot.view'];
+  await loadSot('DCIM');
+  assert.match($('sotBody').innerHTML, /Viewer sees registry.status only/,
+    'viewer sees no entity rows');
+  assert.ok(!$('sotBody').innerHTML.includes('LAB-1'), 'viewer row data hidden');
+  perms = ['collector.run', 'collector.write'];
+
+  console.log('PASS collector GUI logic: exact POC fields, identify add, groups/parsers render, dropdown, auto-refresh, tab-return refresh, exact live sequence, stale-tab guard, group update, in-page confirm, bulk delete, devices POC replica + tabs, field linking, devices auto-refresh, stuck/error/viewer/poll-preserve/coverage/identifiers/topology/no-group-create-restore/overlap-preview/forgesot-m2-read-viewer-gate');
 })().catch(e => { console.error(e); process.exit(1); });
 `;
 eval(code);

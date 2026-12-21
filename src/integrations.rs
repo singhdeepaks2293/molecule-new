@@ -57,13 +57,21 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
 }
 
 pub fn service_config(svc: &Service) -> Result<Option<(String, Option<String>)>, String> {
-    match std::env::var(svc.env_url) {
+    // FORGE_SOT_URL/FORGE_SOT_TOKEN accepted as aliases for ForgeSoT.
+    let url_var = if svc.id == "forgesot"
+        && std::env::var(svc.env_url).map(|v| v.trim().is_empty()).unwrap_or(true)
+        && std::env::var("FORGE_SOT_URL").map(|v| !v.trim().is_empty()).unwrap_or(false)
+        { "FORGE_SOT_URL" } else { svc.env_url };
+    match std::env::var(url_var) {
         Err(_) => Ok(None),
         Ok(v) if v.trim().is_empty() => Ok(None),
         Ok(v) => {
             let hostport = validate_base_url(&v)
-                .map_err(|e| format!("{} invalid: {e}", svc.env_url))?;
+                .map_err(|e| format!("{} invalid: {e}", url_var))?;
             let token = std::env::var(svc.env_token).ok()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| if svc.id == "forgesot" {
+                    std::env::var("FORGE_SOT_TOKEN").ok() } else { None })
                 .map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
             Ok(Some((hostport, token)))
         }
@@ -161,6 +169,237 @@ pub fn dummy_seq(ticket_id: &str) -> Option<u64> {
     ticket_id.strip_prefix("DUMMY-")?.parse().ok()
 }
 
+/// M2 ForgeSoT read registry: (entity, plural, POC category), mirrored
+/// from ForgeSoT registry.rs (113 entities). Gateway only ever proxies
+/// entities in this allowlist — user input never becomes a downstream
+/// path segment unchecked.
+pub const FORGESOT_ENTITIES: [(&str, &str, &str); 113] = [
+    ("tenant_group", "tenant-groups", "Organization"),
+    ("tenant", "tenants", "Organization"),
+    ("contact_group", "contact-groups", "Organization"),
+    ("contact_role", "contact-roles", "Organization"),
+    ("contact", "contacts", "Organization"),
+    ("team", "teams", "Organization"),
+    ("contact_assignment", "contact-assignments", "Organization"),
+    ("manufacturer", "manufacturers", "Organization"),
+    ("platform", "platforms", "Organization"),
+    ("status", "statuses", "Organization"),
+    ("role", "roles", "Organization"),
+    ("tag", "tags", "Organization"),
+    ("custom_field", "custom-fields", "Extensibility"),
+    ("relationship", "relationships", "Extensibility"),
+    ("relationship_association", "relationship-associations", "Extensibility"),
+    ("config_context", "config-contexts", "Extensibility"),
+    ("config_context_schema", "config-context-schemas", "Extensibility"),
+    ("dynamic_group", "dynamic-groups", "Extensibility"),
+    ("webhook", "webhooks", "Extensibility"),
+    ("data_source", "data-sources", "Extensibility"),
+    ("secret_ref", "secret-refs", "Extensibility"),
+    ("secrets_group", "secrets-groups", "Extensibility"),
+    ("software", "softwares", "Extensibility"),
+    ("software_image", "software-images", "Extensibility"),
+    ("location_type", "location-types", "DCIM"),
+    ("location", "locations", "DCIM"),
+    ("rack_type", "rack-types", "DCIM"),
+    ("rack", "racks", "DCIM"),
+    ("rack_reservation", "rack-reservations", "DCIM"),
+    ("power_panel", "power-panels", "DCIM"),
+    ("power_feed", "power-feeds", "DCIM"),
+    ("device_type", "device-types", "DCIM"),
+    ("module_type", "module-types", "DCIM"),
+    ("virtual_chassis", "virtual-chassis", "DCIM"),
+    ("device", "devices", "DCIM"),
+    ("virtual_device_context", "virtual-device-contexts", "DCIM"),
+    ("module", "modules", "DCIM"),
+    ("interface", "interfaces", "DCIM"),
+    ("console_port", "console-ports", "DCIM"),
+    ("console_server_port", "console-server-ports", "DCIM"),
+    ("power_port", "power-ports", "DCIM"),
+    ("power_outlet", "power-outlets", "DCIM"),
+    ("rear_port", "rear-ports", "DCIM"),
+    ("front_port", "front-ports", "DCIM"),
+    ("device_bay", "device-bays", "DCIM"),
+    ("module_bay", "module-bays", "DCIM"),
+    ("inventory_item", "inventory-items", "DCIM"),
+    ("cable", "cables", "DCIM"),
+    ("interface_template", "interface-templates", "DCIM"),
+    ("console_port_template", "console-port-templates", "DCIM"),
+    ("console_server_port_template", "console-server-port-templates", "DCIM"),
+    ("power_port_template", "power-port-templates", "DCIM"),
+    ("power_outlet_template", "power-outlet-templates", "DCIM"),
+    ("front_port_template", "front-port-templates", "DCIM"),
+    ("rear_port_template", "rear-port-templates", "DCIM"),
+    ("device_bay_template", "device-bay-templates", "DCIM"),
+    ("module_bay_template", "module-bay-templates", "DCIM"),
+    ("inventory_item_template", "inventory-item-templates", "DCIM"),
+    ("wireless_lan_group", "wireless-lan-groups", "Wireless"),
+    ("wireless_lan", "wireless-lans", "Wireless"),
+    ("wireless_link", "wireless-links", "Wireless"),
+    ("namespace", "namespaces", "IPAM"),
+    ("rir", "rirs", "IPAM"),
+    ("aggregate", "aggregates", "IPAM"),
+    ("asn_range", "asn-ranges", "IPAM"),
+    ("asn", "asns", "IPAM"),
+    ("route_target", "route-targets", "IPAM"),
+    ("vrf", "vrfs", "IPAM"),
+    ("vlan_group", "vlan-groups", "IPAM"),
+    ("vlan", "vlans", "IPAM"),
+    ("prefix", "prefixes", "IPAM"),
+    ("ip_range", "ip-ranges", "IPAM"),
+    ("ip_address", "ip-addresses", "IPAM"),
+    ("ip_assignment", "ip-assignments", "IPAM"),
+    ("fhrp_group", "fhrp-groups", "IPAM"),
+    ("fhrp_assignment", "fhrp-assignments", "IPAM"),
+    ("service_template", "service-templates", "IPAM"),
+    ("service", "services", "IPAM"),
+    ("provider", "providers", "Circuits"),
+    ("provider_account", "provider-accounts", "Circuits"),
+    ("provider_network", "provider-networks", "Circuits"),
+    ("circuit_type", "circuit-types", "Circuits"),
+    ("circuit_group", "circuit-groups", "Circuits"),
+    ("circuit", "circuits", "Circuits"),
+    ("circuit_termination", "circuit-terminations", "Circuits"),
+    ("cluster_type", "cluster-types", "Virtualization"),
+    ("cluster_group", "cluster-groups", "Virtualization"),
+    ("cluster", "clusters", "Virtualization"),
+    ("virtual_machine", "virtual-machines", "Virtualization"),
+    ("vm_interface", "vm-interfaces", "Virtualization"),
+    ("virtual_disk", "virtual-disks", "Virtualization"),
+    ("cloud_resource_type", "cloud-resource-types", "Cloud"),
+    ("cloud_account", "cloud-accounts", "Cloud"),
+    ("cloud_network", "cloud-networks", "Cloud"),
+    ("tunnel_group", "tunnel-groups", "VPN"),
+    ("ike_proposal", "ike-proposals", "VPN"),
+    ("ike_policy", "ike-policies", "VPN"),
+    ("ipsec_proposal", "ipsec-proposals", "VPN"),
+    ("ipsec_policy", "ipsec-policies", "VPN"),
+    ("ipsec_profile", "ipsec-profiles", "VPN"),
+    ("tunnel", "tunnels", "VPN"),
+    ("tunnel_termination", "tunnel-terminations", "VPN"),
+    ("l2vpn", "l2vpns", "VPN"),
+    ("l2vpn_termination", "l2vpn-terminations", "VPN"),
+    ("user", "users", "System & audit"),
+    ("group", "groups", "System & audit"),
+    ("permission", "permissions", "System & audit"),
+    ("api_token", "api-tokens", "System & audit"),
+    ("changelog", "changelog", "System & audit"),
+    ("journal", "journals", "System & audit"),
+    ("attachment", "attachments", "System & audit"),
+    ("field_provenance", "field-provenances", "System & audit"),
+    ("webhook_delivery", "webhook-deliveries", "System & audit"),
+];
+pub const FORGESOT_ENTITY_CATEGORIES: [&str; 10] = ["DCIM", "IPAM",
+    "Circuits", "Virtualization", "Cloud", "VPN", "Wireless",
+    "Organization", "Extensibility", "System & audit"];
+pub fn forgesot_entity(name_or_plural: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    FORGESOT_ENTITIES.iter().copied()
+        .find(|(n, p, _)| *n == name_or_plural || *p == name_or_plural)
+}
+/// Registry/categories payload. `state` is the live ForgeSoT state
+/// (ok/not_configured/unavailable/timeout/auth_error/degraded); the
+/// registry itself is static knowledge, entity rows are never faked.
+pub fn forgesot_registry_json(state: &str, configured: bool) -> Value {
+    let categories: Vec<Value> = FORGESOT_ENTITY_CATEGORIES.iter().map(|c| {
+        let ents: Vec<Value> = FORGESOT_ENTITIES.iter()
+            .filter(|(_, _, cat)| cat == c)
+            .map(|(n, p, _)| json!({"name": n, "plural": p, "category": c}))
+            .collect();
+        json!({"name": c, "count": ents.len(), "entities": ents})
+    }).collect();
+    json!({"service": "forgesot", "state": state, "configured": configured,
+        "read_only": true, "entity_count": FORGESOT_ENTITIES.len(),
+        "categories": categories,
+        "entities": FORGESOT_ENTITIES.iter()
+            .map(|(n, p, c)| json!({"name": n, "plural": p, "category": c}))
+            .collect::<Vec<_>>()})
+}
+pub const FORGESOT_MAX_LIMIT: u64 = 100;
+/// Parse/clamp pagination. Invalid values are an error, never silently
+/// an unbounded downstream list.
+pub fn parse_pagination(limit: Option<&str>, offset: Option<&str>)
+    -> Result<(u64, u64), String> {
+    let limit = match limit {
+        None | Some("") => 50,
+        Some(v) => v.parse::<u64>().map_err(|_| "limit must be a positive integer")?,
+    }.clamp(1, FORGESOT_MAX_LIMIT);
+    let offset = match offset {
+        None | Some("") => 0,
+        Some(v) => v.parse::<u64>().map_err(|_| "offset must be a non-negative integer")?,
+    };
+    if offset > 1_000_000 { return Err("offset too large".into()); }
+    Ok((limit, offset))
+}
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' =>
+                out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+/// Strip secret-bearing fields recursively before entity data reaches
+/// the browser. Reference ids (secret_ref_id, secrets_group_id) are
+/// identifiers, not secrets, and stay.
+pub fn sanitize_entity_value(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in m {
+                let lk = k.to_ascii_lowercase();
+                let is_ref = lk.ends_with("_ref_id") || lk == "secrets_group_id"
+                    || lk == "secret_ref_id";
+                let secret = !is_ref && (lk == "password"
+                    || lk.contains("password") || lk.contains("private_key")
+                    || lk.contains("api_key") || lk.contains("secret")
+                    || lk == "token" || lk.ends_with("_token")
+                    || lk.contains("credential"));
+                if !secret { out.insert(k.clone(), sanitize_entity_value(val)); }
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().map(sanitize_entity_value).collect()),
+        other => other.clone(),
+    }
+}
+/// Shape a downstream ForgeSoT list page. Validates shape, caps rows to
+/// the requested limit, sanitizes secrets. Downstream error bodies are
+/// never passed through (handled by caller state mapping).
+pub fn shape_entity_page(entity: &str, plural: &str, category: &str,
+                         limit: u64, offset: u64, body: &Value)
+    -> Result<Value, &'static str> {
+    let results = body["results"].as_array().ok_or("degraded")?;
+    let count = body["count"].as_u64().ok_or("degraded")?;
+    let rows: Vec<Value> = results.iter().take(limit as usize)
+        .map(|r| { let mut v = sanitize_entity_value(r);
+            // secret_ref.parameters may hold provider secret material.
+            if entity == "secret_ref" {
+                if let Some(o) = v.as_object_mut() { o.remove("parameters"); }
+            } v }).collect();
+    Ok(json!({"service": "forgesot", "state": "ok", "read_only": true,
+        "entity": entity, "plural": plural, "category": category,
+        "count": count, "limit": limit, "offset": offset,
+        "next_offset": if offset + limit < count { json!(offset + limit) } else { Value::Null },
+        "previous_offset": if offset > 0 { json!(offset.saturating_sub(limit)) } else { Value::Null },
+        "results": rows}))
+}
+/// Map a downstream outcome to (gateway HTTP code, state, safe error).
+/// Auth failure is 502/auth_error, not 401 (that means Molecule login).
+pub fn downstream_state(code: Option<u16>, err: Option<&str>) -> (u16, &'static str, &'static str) {
+    match (code, err) {
+        (_, Some("timeout")) => (504, "timeout", "ForgeSoT timed out"),
+        (_, Some(_)) => (502, "unavailable", "ForgeSoT unavailable"),
+        (Some(401), _) | (Some(403), _) =>
+            (502, "auth_error", "ForgeSoT rejected the service token"),
+        (Some(404), _) => (404, "not_found", "ForgeSoT entity not found"),
+        (Some(200), _) => (200, "ok", ""),
+        (Some(503), _) => (502, "degraded", "ForgeSoT degraded"),
+        _ => (502, "degraded", "ForgeSoT returned an unexpected response"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +457,50 @@ mod tests {
     #[test] fn categories_exact() {
         assert_eq!(FORGESOT_CATEGORIES.len(), 13);
         assert!(FORGESOT_CATEGORIES.contains(&"All entities · 113"));
+    }
+
+    #[test] fn forgesot_registry_113() {
+        assert_eq!(FORGESOT_ENTITIES.len(), 113);
+        let mut names: Vec<_> = FORGESOT_ENTITIES.iter().map(|e| e.0).collect();
+        names.sort(); names.dedup(); assert_eq!(names.len(), 113);
+        let mut plurals: Vec<_> = FORGESOT_ENTITIES.iter().map(|e| e.1).collect();
+        plurals.sort(); plurals.dedup(); assert_eq!(plurals.len(), 113);
+        let reg = forgesot_registry_json("not_configured", false);
+        assert_eq!(reg["entity_count"], 113);
+        let sum: u64 = reg["categories"].as_array().unwrap().iter()
+            .map(|c| c["count"].as_u64().unwrap()).sum();
+        assert_eq!(sum, 113);
+        assert_eq!(forgesot_entity("device").unwrap().1, "devices");
+        assert_eq!(forgesot_entity("ip-addresses").unwrap().0, "ip_address");
+        assert_eq!(forgesot_entity("changelog").unwrap().2, "System & audit");
+        assert!(forgesot_entity("devices/../../etc").is_none());
+        assert!(forgesot_entity("nope").is_none());
+    }
+    #[test] fn pagination_capped_and_validated() {
+        assert_eq!(parse_pagination(None, None).unwrap(), (50, 0));
+        assert_eq!(parse_pagination(Some("9999"), Some("5")).unwrap(), (100, 5));
+        assert_eq!(parse_pagination(Some("0"), None).unwrap(), (1, 0));
+        assert!(parse_pagination(Some("abc"), None).is_err());
+        assert!(parse_pagination(None, Some("-1")).is_err());
+        assert!(parse_pagination(None, Some("99999999")).is_err());
+        assert_eq!(url_encode("a b&c=d"), "a%20b%26c%3Dd");
+    }
+    #[test] fn entity_page_sanitizes_and_caps() {
+        let body = json!({"count": 3, "results": [
+            {"id": "1", "name": "sw1", "password": "hunter2",
+             "api_token": "fst_x_secret", "secret_ref_id": "ref-1",
+             "nested": {"private_key": "KEY", "ok": true}},
+            {"id": "2", "name": "sw2"}, {"id": "3", "name": "sw3"}]});
+        let page = shape_entity_page("device", "devices", "DCIM", 2, 0, &body).unwrap();
+        assert_eq!(page["results"].as_array().unwrap().len(), 2);
+        assert_eq!(page["count"], 3); assert_eq!(page["next_offset"], 2);
+        let s = page.to_string();
+        assert!(!s.contains("hunter2") && !s.contains("fst_x_secret") && !s.contains("KEY"));
+        assert!(s.contains("ref-1"), "reference ids stay");
+        assert!(shape_entity_page("device", "devices", "DCIM", 2, 0,
+            &json!({"error": "token=secret123"})).is_err());
+        assert_eq!(downstream_state(Some(403), None).1, "auth_error");
+        assert_eq!(downstream_state(None, Some("timeout")), (504, "timeout", "ForgeSoT timed out"));
+        assert_eq!(downstream_state(Some(500), None).1, "degraded");
     }
 }
