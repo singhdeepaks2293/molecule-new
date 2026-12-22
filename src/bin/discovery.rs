@@ -542,11 +542,18 @@ fn write_temp_key(secret: &str) -> Result<TempKey, String> {
 /// output larger than the pipe buffer (~64KB) cannot deadlock/truncate.
 /// On timeout the child is killed and partial output is returned.
 #[cfg(test)]
-fn run_child(cmd: Command, timeout: Duration) -> Result<(bool, String, String), String> {
+fn run_child(cmd: Command, timeout: Duration)
+    -> Result<(bool, Option<i32>, String, String), String> {
     run_child_stdin(cmd, timeout, None)
 }
+/// Returns (ok, exit_code, stdout, stderr). ok is exactly "not timed
+/// out and exit status success" — stderr content never flips it.
+/// The exit code is carried through so a failure with empty stderr
+/// (e.g. OpenSSH 255 when the remote closes the channel without an
+/// exit-status) is diagnosable instead of showing whatever benign
+/// warning happened to be on stderr.
 fn run_child_stdin(mut cmd: Command, timeout: Duration, stdin_data: Option<Vec<u8>>)
-    -> Result<(bool, String, String), String> {
+    -> Result<(bool, Option<i32>, String, String), String> {
     cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -581,7 +588,60 @@ fn run_child_stdin(mut cmd: Command, timeout: Duration, stdin_data: Option<Vec<u
         if !stderr.is_empty() && !stderr.ends_with('\n') { stderr.push('\n'); }
         stderr.push_str(&format!("timed out after {}s", timeout.as_secs()));
     }
-    Ok((!timed_out && status.map(|s| s.success()).unwrap_or(false), stdout, stderr))
+    let code = status.and_then(|s| s.code());
+    Ok((!timed_out && status.map(|s| s.success()).unwrap_or(false), code, stdout, stderr))
+}
+/// OpenSSH with StrictHostKeyChecking=accept-new prints this to
+/// stderr on first contact and still exits 0. It is not an error:
+/// stripping it keeps it out of error fields, where it otherwise
+/// masquerades as the cause of an unrelated non-zero exit. Only the
+/// exact permanently-added line is removed — a changed-key warning
+/// ("REMOTE HOST IDENTIFICATION HAS CHANGED") is never stripped.
+fn strip_benign_ssh_warnings(stderr: &str) -> String {
+    stderr.lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("Warning: Permanently added ")
+                && t.contains("to the list of known hosts"))
+        })
+        .collect::<Vec<_>>().join("\n")
+}
+/// Changed host key: accept-new trusts a NEW key but still refuses a
+/// CHANGED one (exit 255, no stdout). That must stay a hard failure
+/// with a clear error — never auto-accepted or retried away. Common
+/// benign cause: device/simulator regenerated its host key, leaving
+/// a stale known_hosts entry; the other cause is MITM.
+fn is_hostkey_mismatch(stderr: &str) -> bool {
+    let e = stderr.to_lowercase();
+    e.contains("remote host identification has changed")
+        || e.contains("host key verification failed")
+        || (e.contains("offending") && e.contains("key in"))
+}
+/// Human error for a failed SSH command. Empty stderr is reported
+/// with the exit code instead of inventing a cause: 255 with no
+/// stderr is OpenSSH's generic error exit, seen when the remote
+/// returns output then closes the channel without an exit-status.
+fn ssh_error(code: Option<i32>, stderr: &str) -> String {
+    let detail: String = stderr.trim().chars().take(500).collect();
+    if is_hostkey_mismatch(stderr) {
+        return format!("SSH host key mismatch — remote host identification has changed; \
+            refusing to connect. Verify the device key out of band; if the device \
+            legitimately regenerated it, remove the stale known_hosts entry on the \
+            collector/jump host. Detail: {detail}");
+    }
+    if detail.is_empty() {
+        return match code {
+            Some(255) => "ssh exited with status 255 and no error output \
+                (SSH transport error, or remote closed the channel without \
+                sending an exit-status)".into(),
+            Some(c) => format!("command exited with status {c} and no error output"),
+            None => "command failed with no exit status (killed or timed out)".into(),
+        };
+    }
+    match code {
+        Some(c) => format!("{detail} (exit status {c})"),
+        None => detail,
+    }
 }
 /// Authentication failure: retrying other identify rules would only rack up
 /// failed logins and can lock the device account. Callers must stop.
@@ -591,12 +651,13 @@ fn is_auth_failure(stderr: &str) -> bool {
      "invalid password", "login incorrect", "access denied", "authentication failure",
      "bad password", "permission denied (publickey"].iter().any(|p| e.contains(p))
 }
-fn ssh_cmd(jump: &Jump, remote: &str, timeout: Duration) -> Result<(bool, String, String), String> {
+fn ssh_cmd(jump: &Jump, remote: &str, timeout: Duration)
+    -> Result<(bool, Option<i32>, String, String), String> {
     ssh_cmd_stdin(jump, remote, None, timeout)
 }
 /// Secrets in a remote script go over SSH stdin, never local argv.
 fn ssh_cmd_stdin(jump: &Jump, remote: &str, stdin_data: Option<Vec<u8>>, timeout: Duration)
-    -> Result<(bool, String, String), String> {
+    -> Result<(bool, Option<i32>, String, String), String> {
     let ip = jump.ip.trim(); let user = jump.user.trim();
     if ip.is_empty() || user.is_empty() { return Err("Jump host IP and username required".into()); }
     ip.parse::<Ipv4Addr>().map_err(|_| "Bad jump host IP".to_string())?;
@@ -625,7 +686,11 @@ fn ssh_cmd_stdin(jump: &Jump, remote: &str, stdin_data: Option<Vec<u8>>, timeout
         cmd.arg("-e").arg("ssh").env("SSHPASS", &jump.secret);
     }
     cmd.args(&args);
-    run_child_stdin(cmd, timeout, stdin_data)
+    // Benign accept-new warning removed here so every caller (direct,
+    // jump, nested jump->device whose stderr is forwarded) sees only
+    // real error text. ok/exit code are untouched by the strip.
+    let (ok, code, stdout, stderr) = run_child_stdin(cmd, timeout, stdin_data)?;
+    Ok((ok, code, stdout, strip_benign_ssh_warnings(&stderr)))
 }
 
 // SNMP secrets arrive inside the script body (stdin), never argv;
@@ -675,10 +740,9 @@ fn probe_jump(ips: &[Ipv4Addr], payload: &Payload, job: &Arc<Job>) -> Result<(),
         let remote = format!("bash -s -- {}", list.join(" "));
         let script = format!("{}\n{}", env, REMOTE).into_bytes();
         let timeout = Duration::from_secs((60).max(chunk.len() as u64 * (tsec * 3 + 2)));
-        let (ok, stdout, stderr) = ssh_cmd_stdin(&payload.jump, &remote, Some(script), timeout)?;
+        let (ok, code, stdout, stderr) = ssh_cmd_stdin(&payload.jump, &remote, Some(script), timeout)?;
         if !ok && stdout.is_empty() {
-            let tail: String = stderr.chars().rev().take(500).collect::<String>().chars().rev().collect();
-            return Err(format!("Jump SSH failed: {}", if tail.trim().is_empty() { "unknown".into() } else { tail }));
+            return Err(format!("Jump SSH failed: {}", ssh_error(code, &stderr)));
         }
         let mut seen = 0usize;
         for line in stdout.lines() {
@@ -889,7 +953,8 @@ fn complete_outputs(commands: &[String], outs: Vec<Value>) -> Vec<Value> {
         match pool.iter().position(|o| o["command"].as_str() == Some(cmd.as_str())) {
             Some(i) => pool.remove(i),
             None => json!({"command": cmd, "ok": false, "raw": "",
-                "auth_failed": false, "error": "no output returned"}),
+                "auth_failed": false, "hostkey_mismatch": false,
+                "exit_code": null, "error": "no output returned"}),
         }
     }).collect()
 }
@@ -943,18 +1008,27 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
     // path (direct, jump, mid-list failure, auth stop, bad command),
     // so the frontend can pair outputs to commands by name.
     let mut outs = vec![];
-    let mut stopped = false;
+    // Some(reason) once auth or host-key failure stops the batch:
+    // retrying cannot succeed and (auth) risks account lockout.
+    let mut stopped: Option<&str> = None;
     for c in body["commands"].as_array().cloned().unwrap_or_default() {
         let cmd = c.as_str().unwrap_or("").trim().to_string();
-        if stopped {
+        if let Some(reason) = stopped {
             outs.push(json!({"command": cmd, "ok": false, "raw": "",
-                "auth_failed": true,
-                "error": "not run: SSH authentication failed earlier in this batch"}));
+                "auth_failed": reason == "auth",
+                "hostkey_mismatch": reason == "hostkey",
+                "exit_code": null,
+                "error": if reason == "hostkey" {
+                    "not run: SSH host key mismatch earlier in this batch"
+                } else {
+                    "not run: SSH authentication failed earlier in this batch"
+                }}));
             continue;
         }
         if let Err(e) = molecule_new::collector::validate_command(&cmd) {
             outs.push(json!({"command": cmd, "ok": false, "raw": "",
-                "auth_failed": false, "error": e}));
+                "auth_failed": false, "hostkey_mismatch": false,
+                "exit_code": null, "error": e}));
             continue;
         }
         let result = match &jump_host {
@@ -964,21 +1038,32 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
             None => ssh_cmd(&device, &cmd, Duration::from_secs(30)),
         };
         match result {
-            Ok((ok, stdout, stderr)) => {
-                let auth_failed = !ok && is_auth_failure(&stderr);
+            Ok((ok, code, stdout, stderr)) => {
+                // ok is exit-status truth, never inferred from stdout
+                // or stderr: output with a non-zero exit stays
+                // ok:false (raw is still returned for identify), and
+                // the benign known-hosts warning was already stripped
+                // so error names the real cause / exit code.
+                let mismatch = !ok && is_hostkey_mismatch(&stderr);
+                let auth_failed = !ok && !mismatch && is_auth_failure(&stderr);
                 outs.push(json!({"command": cmd, "ok": ok, "raw": stdout,
                     "auth_failed": auth_failed,
+                    "hostkey_mismatch": mismatch,
+                    "exit_code": code,
                     "error": if ok { String::new() }
-                             else { stderr.chars().take(500).collect::<String>() }}));
-                // Stop running: more commands = more failed logins =
-                // lockout risk. Remaining commands still get entries.
-                if auth_failed { stopped = true; }
+                             else { ssh_error(code, &stderr) }}));
+                if mismatch { stopped = Some("hostkey"); }
+                else if auth_failed { stopped = Some("auth"); }
             }
             Err(e) => {
-                let auth_failed = is_auth_failure(&e);
+                let mismatch = is_hostkey_mismatch(&e);
+                let auth_failed = !mismatch && is_auth_failure(&e);
                 outs.push(json!({"command": cmd, "ok": false, "raw": "",
-                    "auth_failed": auth_failed, "error": e}));
-                if auth_failed { stopped = true; }
+                    "auth_failed": auth_failed,
+                    "hostkey_mismatch": mismatch,
+                    "exit_code": null, "error": e}));
+                if mismatch { stopped = Some("hostkey"); }
+                else if auth_failed { stopped = Some("auth"); }
             }
         }
     }
@@ -1053,10 +1138,10 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
             if path == "/api/jump/test" {
                 let mut payload: Payload = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
                 resolve_profiles(&mut payload)?;
-                let (ok, stdout, stderr) = ssh_cmd(&payload.jump,
+                let (ok, code, stdout, stderr) = ssh_cmd(&payload.jump,
                     "echo molecule-new-jump-ok; command -v ping; command -v snmpget || echo no-snmpget",
                     Duration::from_secs(20))?;
-                if !ok { return Err(format!("Jump SSH failed: {}", stderr.trim())); }
+                if !ok { return Err(format!("Jump SSH failed: {}", ssh_error(code, &stderr))); }
                 let msg = if stdout.contains("no-snmpget") {
                     "Jump host reachable. WARNING: snmpget missing on jump, SNMP will error."
                 } else { "Jump host reachable. snmpget available." };
@@ -1272,13 +1357,18 @@ mod tests {
         // >64KB stdout+stderr: old wait-then-read deadlocked at pipe buffer.
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("head -c 300000 /dev/zero | tr '\\0' x; head -c 100000 /dev/zero | tr '\\0' y >&2");
-        let (ok, out, err) = run_child(cmd, Duration::from_secs(20)).unwrap();
-        assert!(ok); assert_eq!(out.len(), 300000); assert_eq!(err.len(), 100000);
+        let (ok, code, out, err) = run_child(cmd, Duration::from_secs(20)).unwrap();
+        assert!(ok && code == Some(0)); assert_eq!(out.len(), 300000); assert_eq!(err.len(), 100000);
         // Timeout returns partial output instead of hanging.
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg("echo partial; sleep 5");
-        let (ok, out, err) = run_child(cmd, Duration::from_millis(300)).unwrap();
+        let (ok, _code, out, err) = run_child(cmd, Duration::from_millis(300)).unwrap();
         assert!(!ok && out.contains("partial") && err.contains("timed out"));
+        // Non-zero exit with stdout: ok stays false, code is carried.
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg("echo show-version-output; exit 255");
+        let (ok, code, out, err) = run_child(cmd, Duration::from_secs(5)).unwrap();
+        assert!(!ok && code == Some(255) && out.contains("show-version-output") && err.is_empty());
     }
     #[test]
     fn temp_keys_unique_and_removed() {
@@ -1293,6 +1383,50 @@ mod tests {
         }
         drop(keys);
         for p in paths { assert!(!p.exists()); }
+    }
+    #[test]
+    fn benign_known_hosts_warning_stripped_not_mismatch() {
+        // accept-new first contact: warning on stderr, exit 0. It must
+        // not survive into error fields or read as a mismatch/auth fail.
+        let w = "Warning: Permanently added '[127.0.0.1]:22011' (ED25519) \
+                 to the list of known hosts.\n";
+        assert_eq!(strip_benign_ssh_warnings(w), "");
+        assert!(!is_hostkey_mismatch(w) && !is_auth_failure(w));
+        // Real stderr alongside the warning is kept, warning removed.
+        let mixed = format!("{w}Permission denied (publickey,password).\n");
+        assert_eq!(strip_benign_ssh_warnings(&mixed),
+                   "Permission denied (publickey,password).");
+        assert!(is_auth_failure(&strip_benign_ssh_warnings(&mixed)));
+        // Replica CE-smoke shape: raw output + exit 255 + only the
+        // benign warning. Error must name the 255, not the warning.
+        let e = ssh_error(Some(255), &strip_benign_ssh_warnings(w));
+        assert!(e.contains("255") && e.contains("exit-status"), "{e}");
+        assert!(!e.contains("Permanently added"), "{e}");
+    }
+    #[test]
+    fn hostkey_mismatch_detected_and_never_stripped() {
+        // Stale known_hosts (key regenerated) / MITM: exit 255, no
+        // stdout. Must stay a hard, clearly-labelled failure.
+        let m = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                 @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+                 IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n\
+                 Offending ED25519 key in /home/x/.ssh/known_hosts:1\n\
+                 Host key for [127.0.0.1]:22011 has changed and you have \
+                 requested strict checking.\nHost key verification failed.\n";
+        assert!(is_hostkey_mismatch(m));
+        assert_eq!(strip_benign_ssh_warnings(m).lines().count(), 7);
+        let e = ssh_error(Some(255), m);
+        assert!(e.contains("host key mismatch") && e.contains("known_hosts"), "{e}");
+        assert!(!is_hostkey_mismatch("Connection refused"));
+        assert!(!is_hostkey_mismatch("Permission denied (publickey,password)."));
+    }
+    #[test]
+    fn ssh_error_exit_code_shapes() {
+        assert!(ssh_error(Some(1), "").contains("status 1"));
+        assert!(ssh_error(None, "").contains("no exit status"));
+        let e = ssh_error(Some(255), "Permission denied (publickey,password).");
+        assert!(e.contains("Permission denied") && e.contains("255"), "{e}");
     }
     #[test]
     fn auth_failure_detection() {

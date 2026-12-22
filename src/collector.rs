@@ -904,7 +904,8 @@ pub fn pair_outputs(mappings:&[Value],outputs:&[Value])->Vec<(Value,Value)>{
   let cmd=m["command"].as_str().unwrap_or("");
   let out=outputs.iter().find(|o|o["command"].as_str()==Some(cmd)).cloned()
     .unwrap_or_else(||json!({"command":cmd,"ok":false,"raw":"",
-      "auth_failed":false,"error":"no output returned"}));
+      "auth_failed":false,"hostkey_mismatch":false,"exit_code":null,
+      "error":"no output returned"}));
   (m.clone(),out)}).collect()}
 /// Impact preview for saving `saved` (state must already contain the
 /// candidate group): which known devices move into it, stay, leave it,

@@ -674,6 +674,12 @@ fn sanitize_parser(mut p:Value,raw_ok:bool)->Value{
  p}
 fn auth_failed(outs:&[Value])->bool{
  outs.iter().any(|o|o["auth_failed"].as_bool()==Some(true))}
+/// Changed host key: retrying other identify rules cannot succeed
+/// and must never auto-accept. Stop with discovery's clear error.
+fn hostkey_mismatch(outs:&[Value])->Option<String>{
+ outs.iter().find(|o|o["hostkey_mismatch"].as_bool()==Some(true))
+  .map(|o|o["error"].as_str().unwrap_or(
+   "SSH host key mismatch — remote host identification has changed").to_string())}
 /// B2: a re-collection ending stuck/no_group/error keeps the last good
 /// snapshots/device_tabs, flagged stale with when they were collected.
 fn mark_data_stale(d:&mut Value){
@@ -742,6 +748,15 @@ fn collect_device(ip:String,actor_name:String){
      else{d["identity_status"]=json!("unidentified");
       d["identify_error"]=json!(e);mark_data_stale(d)}});
     emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
+  // Changed host key: stop now, never auto-accept or retry rules.
+  if let Some(err)=hostkey_mismatch(&outs){
+   let safe=redact_outputs(&outs);
+   update_device(&ip,|d|{d["collection_status"]=json!("error");
+    d["identify_outputs"]=json!(safe);
+    if had_pending{mark_move_failed(d,&err)}
+    else{d["identity_status"]=json!("unidentified");
+     d["identify_error"]=json!(err);mark_data_stale(d)}});
+   emit("collection.failed",&corr,json!({"ip":ip,"error":err,"hostkey_mismatch":true}));return}
   // Wrong credentials: stop now. Trying every remaining rule would mean
   // ~20 failed logins and can lock the device account.
   if auth_failed(&outs){
@@ -816,6 +831,11 @@ fn collect_device(ip:String,actor_name:String){
     if had_pending{mark_move_failed(d,&e)}
     else{d["identify_error"]=json!(e);mark_data_stale(d)}});
    emit("collection.failed",&corr,json!({"ip":ip,"error":e}));return}};
+ if let Some(err)=hostkey_mismatch(&outs){
+  update_device(&ip,|d|{d["collection_status"]=json!("error");
+   if had_pending{mark_move_failed(d,&err)}
+   else{d["identify_error"]=json!(err);mark_data_stale(d)}});
+  emit("collection.failed",&corr,json!({"ip":ip,"error":err,"hostkey_mismatch":true}));return}
  if auth_failed(&outs){
   let err="SSH authentication failed — stopped to avoid account lockout; check credential profile";
   update_device(&ip,|d|{d["collection_status"]=json!("error");
