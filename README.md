@@ -90,6 +90,14 @@ never in prod. OIDC/LDAP are planned, not built.
   60-second lease directly from Vault (`X-Vault-Token`,
   service-to-service; browser access to lease is blocked). Secrets live
   only in Discovery memory (+ 0600 temp config for SNMPv3).
+- ForgeReplica devices (lab/simulated): set the device credential
+  profile id to `forgereplica:<device>` (e.g. `forgereplica:leaf1`)
+  and `ssh_port` to the replica SSH port. Discovery then leases via
+  `POST {FORGEREPLICA_URL:-http://127.0.0.1:8421}/api/credentials/lease`
+  (adapter bearer `FORGEREPLICA_ADAPTER_TOKEN`, optional expected
+  identity `FORGEREPLICA_ADAPTER_IDENTITY`) and redeems the opaque
+  lease over the returned local Unix socket — plaintext in memory
+  only, direct SSH only (jump refused), fail closed, no Vault fallback.
 - `VAULT_INTERNAL_TOKEN` is **required and fail-closed**: unset, empty
   or a known placeholder (`dev-internal-token-change-me`,
   `change-me-in-prod`) denies Vault lease redemption and every discovery

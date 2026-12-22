@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::sync::Once;
 pub mod builtin;
 pub mod collector;
+pub mod forgereplica;
 pub mod identifiers;
 pub mod integrations;
 pub mod oidc;

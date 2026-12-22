@@ -614,6 +614,7 @@ fn topology_json(raw_ok:bool)->Value{
     "counts_only":true})}}
 fn run_commands(dev:&Value,commands:&[String])->Result<Vec<Value>,String>{
  let body=json!({"ip":dev["ip"],"profile_id":dev["credential_profile_id"],
+  "ssh_port":dev["ssh_port"],
   "via":dev["via"],"jump_ip":dev["jump_ip"],"jump_port":dev["jump_port"],
   "jump_profile_id":dev["jump_profile_id"],"commands":commands}).to_string();
  let (code,b)=proxy("POST","/internal/collect",body.as_bytes())?;

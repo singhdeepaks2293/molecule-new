@@ -897,8 +897,33 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
     let ip = body["ip"].as_str().unwrap_or("").to_string();
     ip.parse::<Ipv4Addr>().map_err(|_| "bad ip".to_string())?;
     let profile_id = body["profile_id"].as_str().unwrap_or("");
-    if profile_id.is_empty() { return Err("SSH credential profile required".into()); }
-    let device = profile_to_target(&ip, &vault_lease(profile_id)?)?;
+    // ForgeReplica credential_ref (profile id "forgereplica:<device>", or
+    // explicit forgereplica_device/credential_ref): lease+redeem via the
+    // broker client, secret in memory only, direct transport only.
+    // Existing Vault profile ids are unchanged.
+    let replica = molecule_new::forgereplica::replica_device(profile_id)
+        .map(|d| d.to_string())
+        .or_else(|| body["forgereplica_device"].as_str()
+            .and_then(|d| molecule_new::forgereplica::replica_device(
+                &format!("forgereplica:{d}")).map(|d| d.to_string())))
+        .or_else(|| body["credential_ref"].as_str()
+            .and_then(molecule_new::forgereplica::replica_device).map(|d| d.to_string()));
+    let ssh_port = body["ssh_port"].as_u64().map(|p| p as u16).filter(|p| *p != 0);
+    let mut device = if let Some(dev_id) = &replica {
+        if !body["jump_profile_id"].as_str().unwrap_or("").is_empty()
+            || body["via"].as_str().unwrap_or("").starts_with("jump") {
+            return Err("forgereplica credential is direct-only: refusing jump host (secret must not transit a jump)".into());
+        }
+        let cred = molecule_new::forgereplica::ssh_credential_from_env(dev_id)?;
+        Jump { ip: ip.clone(), port: ssh_port.or(Some(22)),
+            user: cred.username.clone(), auth: "password".into(),
+            secret: cred.secret.clone() }
+    } else {
+        if profile_id.is_empty() { return Err("SSH credential profile required".into()); }
+        let mut d = profile_to_target(&ip, &vault_lease(profile_id)?)?;
+        if ssh_port.is_some() { d.port = ssh_port; }
+        d
+    };
     // Via jump host when the device was discovered/imported through one:
     // never silently fall back to a direct connection.
     let jump_profile_id = body["jump_profile_id"].as_str().unwrap_or("");
@@ -957,6 +982,8 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
             }
         }
     }
+    // Wipe the in-memory credential copy once collection is done.
+    unsafe { device.secret.as_bytes_mut().fill(0) };
     let commands: Vec<String> = body["commands"].as_array().cloned().unwrap_or_default()
         .iter().map(|c| c.as_str().unwrap_or("").trim().to_string()).collect();
     Ok(json!({"ip": ip, "via": if jump_host.is_some() { "jump" } else { "direct" },
@@ -1315,4 +1342,18 @@ mod tests {
         assert_eq!(complete_outputs(&cmds, vec![]).len(), 3);
     }
 
+    #[test]
+    fn forgereplica_collect_rejects_jump_and_bad_ref() {
+        // Replica secret must never transit a jump host: fail closed
+        // before any lease/network call.
+        let e = collect_outputs(&json!({"ip":"127.0.0.1","ssh_port":22011,
+            "profile_id":"forgereplica:leaf1","via":"jump 10.0.0.254",
+            "jump_profile_id":"prof-j","commands":["show version"]})).unwrap_err();
+        assert!(e.contains("direct-only"), "{e}");
+        // Malformed replica ref is not a replica ref: falls to Vault path
+        // only via a real profile id, empty stays an explicit error.
+        let e = collect_outputs(&json!({"ip":"127.0.0.1","profile_id":"",
+            "commands":["show version"]})).unwrap_err();
+        assert!(e.contains("credential profile required"), "{e}");
+    }
 }
