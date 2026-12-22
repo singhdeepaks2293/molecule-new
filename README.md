@@ -670,3 +670,20 @@ enumerated serials cap 20 plan-only. Scheduled diff stays plan-only,
 tickets are never auto-raised, reads never raise tickets, and direct
 write/delete/schedule/decide are not proxied. Audit event
 `populator.action.*` carries actor/action/item ref only.
+
+## SSO M6 — Molecule OIDC provider
+
+Login once in Molecule, same username/roles in ForgeSoT, ForgeHarvest and
+Populator. Passwords are never copied to Forge tools; they verify ES256
+JWTs via JWKS. Endpoints: `/.well-known/openid-configuration`,
+`/oidc/jwks.json`, `/oidc/authorize` (code + PKCE S256, state/nonce,
+existing session+MFA), `/oidc/token` (15-min access/id token, refresh
+rotation with reuse-revokes-family), `/oidc/userinfo`, `/oidc/logout`,
+`/oidc/revoke`. Env: `MOLECULE_OIDC_ISSUER`,
+`MOLECULE_OIDC_PRIVATE_KEY_PEM` or `_FILE` (dev key generated 0600 if
+absent — inject a persisted secret in production; key rotation = new kid,
+old tokens fail, re-login), per client
+`MOLECULE_OIDC_REDIRECT_<CLIENT>` exact allowlist and
+`MOLECULE_OIDC_CLIENT_SECRET_<CLIENT>`. Claims: sub/preferred_username,
+roles, aud=client, nonce, amr. Disabled/locked users denied; role
+downgrade applies at next token issue/login in each tool.

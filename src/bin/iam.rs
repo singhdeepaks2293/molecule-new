@@ -174,6 +174,20 @@ fn mfa(c: &mut postgres::Client, body: &Value, ip: &str) -> (u16, Value) {
     match make_session(c, &u, ip) { Ok(v) => (200, v), Err(e) => (500, json!({"error": e})) }
 }
 
+fn respond_redirect(s: &mut TcpStream, location: &str) {
+    let _ = s.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").as_bytes());
+}
+fn oidc_issue(c: &mut postgres::Client, u: &User, client: &str, nonce: &str, amr: &str, family: Option<String>) -> Value {
+    let refresh = hex(&rand_bytes(32));
+    let family = family.unwrap_or_else(|| new_id("fam"));
+    let _ = c.execute("INSERT INTO oidc_refresh(token_hash,family,username,client_id,nonce,amr,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)",
+        &[&sha256_hex(&refresh), &family, &u.username, &client, &nonce, &amr,
+          &((now_secs() + 30 * 86400) as i64)]);
+    let mut v = oidc::issue_tokens(&u.username, &u.role, client, nonce, amr);
+    v["refresh_token"] = json!(refresh);
+    emit(&u.username, "oidc.token.issued", json!({"username": u.username, "client_id": client, "role": u.role}));
+    v
+}
 fn respond(s: &mut TcpStream, code: u16, v: &Value) {
     let reason = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized",
         403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", _ => "Error" };
@@ -196,6 +210,8 @@ fn handle(mut stream: TcpStream) {
     let method = parts.next().unwrap_or("").to_string();
     let raw = parts.next().unwrap_or("/").to_string();
     let path = raw.split('?').next().unwrap_or("/").to_string();
+    let query = raw.split_once('?').map(|(_, q)| q.to_string()).unwrap_or_default();
+    let qform = oidc::form_parse(&query);
     let header = |k: &str| head.lines().find(|l| l.to_lowercase().starts_with(&format!("{}:", k.to_lowercase())))
         .and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     let clen: usize = header("content-length").parse().unwrap_or(0);
@@ -203,6 +219,7 @@ fn handle(mut stream: TcpStream) {
         match stream.read(&mut tmp) { Ok(0) => break, Ok(n) => buf.extend_from_slice(&tmp[..n]), Err(_) => break }
     }
     let body: Value = serde_json::from_slice(&buf[he..]).unwrap_or_else(|_| json!({}));
+    let form = oidc::form_parse(&String::from_utf8_lossy(&buf[he..]));
     let token = {
         let a = header("authorization");
         if let Some(t) = a.strip_prefix("Bearer ") { t.trim().to_string() }
@@ -219,6 +236,142 @@ fn handle(mut stream: TcpStream) {
                 respond(s, 401, &json!({"error": "login required"})); false } }
     };
     match (method.as_str(), path.as_str()) {
+
+        ("GET", "/.well-known/openid-configuration") =>
+            respond(&mut stream, 200, &oidc::discovery()),
+        ("GET", "/oidc/jwks.json") => respond(&mut stream, 200, &oidc::jwks()),
+        ("GET", "/oidc/authorize") => {
+            let g = |k: &str| oidc::form_get(&qform, k).unwrap_or("").to_string();
+            let (client, redirect, state, nonce) = (g("client_id"), g("redirect_uri"), g("state"), g("nonce"));
+            if let Err(e) = oidc::validate_authorize(&client, &redirect, &g("response_type"),
+                &g("scope"), &g("code_challenge"), &g("code_challenge_method"), &state, &nonce) {
+                emit("anonymous", "oidc.authorize.failed", json!({"client_id": client, "error": e}));
+                return respond(&mut stream, 400, &json!({"error": "invalid_request", "error_description": e}));
+            }
+            let Some(u) = &me else {
+                // Browser flow: frontend turns this into Molecule login, then
+                // the tool retries authorize with the same state/nonce/PKCE.
+                return respond(&mut stream, 401, &json!({"error": "login_required",
+                    "login_url": format!("{}/", oidc::issuer())}));
+            };
+            if u.locked_until > now_secs() as i64 {
+                return respond(&mut stream, 423, &json!({"error": "account locked"}));
+            }
+            let code = hex(&rand_bytes(32));
+            let amr = if u.mfa_enrolled { "mfa" } else { "pwd" };
+            let _ = c.execute("INSERT INTO oidc_codes(code_hash,username,client_id,redirect_uri,code_challenge,nonce,amr,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+                &[&sha256_hex(&code), &u.username, &client, &redirect, &g("code_challenge"),
+                  &nonce, &amr, &((now_secs() + 300) as i64)]);
+            emit(&u.username, "oidc.authorize", json!({"username": u.username, "client_id": client, "role": u.role}));
+            let sep = if redirect.contains('?') { "&" } else { "?" };
+            respond_redirect(&mut stream, &format!("{redirect}{sep}code={}&state={}",
+                oidc::pct_encode(&code), oidc::pct_encode(&state)));
+        }
+        ("POST", "/oidc/token") => {
+            let g = |k: &str| oidc::form_get(&form, k).unwrap_or("").to_string();
+            // client_secret_basic or _post
+            let mut client = g("client_id"); let mut secret = g("client_secret");
+            let auth = header("authorization");
+            if let Some(b64) = auth.strip_prefix("Basic ") {
+                if let Some(dec) = oidc::b64url_decode(&b64.replace('+', "-").replace('/', "_")) {
+                    let txt = String::from_utf8_lossy(&dec).to_string();
+                    if let Some((id, sec)) = txt.split_once(':') {
+                        client = oidc::pct_decode(id); secret = oidc::pct_decode(sec);
+                    }
+                }
+            }
+            if !oidc::CLIENTS.contains(&client.as_str()) || !oidc::client_secret_ok(&client, &secret) {
+                emit("anonymous", "oidc.token.failed", json!({"client_id": client, "error": "invalid_client"}));
+                return respond(&mut stream, 401, &json!({"error": "invalid_client"}));
+            }
+            match g("grant_type").as_str() {
+                "authorization_code" => {
+                    let code = g("code");
+                    // Single-use: delete-and-return atomically.
+                    let row = c.query_opt("DELETE FROM oidc_codes WHERE code_hash=$1 RETURNING username,client_id,redirect_uri,code_challenge,nonce,amr,expires_at",
+                        &[&sha256_hex(&code)]).ok().flatten();
+                    let Some(r) = row else {
+                        return respond(&mut stream, 400, &json!({"error": "invalid_grant"}));
+                    };
+                    let (name, cid, redir, chal, nonce, amr, exp): (String,String,String,String,String,String,i64) =
+                        (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6));
+                    if exp < now_secs() as i64 || cid != client || redir != g("redirect_uri")
+                        || !oidc::pkce_ok(&g("code_verifier"), &chal) {
+                        emit(&name, "oidc.token.failed", json!({"username": name, "client_id": client, "error": "invalid_grant"}));
+                        return respond(&mut stream, 400, &json!({"error": "invalid_grant"}));
+                    }
+                    let Some(u) = get_user(&mut c, &name).filter(|u| !u.disabled) else {
+                        return respond(&mut stream, 400, &json!({"error": "invalid_grant"}));
+                    };
+                    respond(&mut stream, 200, &oidc_issue(&mut c, &u, &client, &nonce, &amr, None));
+                }
+                "refresh_token" => {
+                    let rt = g("refresh_token");
+                    let row = c.query_opt("SELECT family,username,client_id,nonce,amr,expires_at,revoked FROM oidc_refresh WHERE token_hash=$1",
+                        &[&sha256_hex(&rt)]).ok().flatten();
+                    let Some(r) = row else {
+                        return respond(&mut stream, 400, &json!({"error": "invalid_grant"}));
+                    };
+                    let (family, name, cid, nonce, amr, exp, revoked): (String,String,String,String,String,i64,bool) =
+                        (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5), r.get(6));
+                    if revoked {
+                        // Reuse of rotated token = theft signal: kill family.
+                        let _ = c.execute("UPDATE oidc_refresh SET revoked=true WHERE family=$1", &[&family]);
+                        emit(&name, "oidc.refresh.reuse_revoked", json!({"username": name, "client_id": client}));
+                        return respond(&mut stream, 400, &json!({"error": "invalid_grant"}));
+                    }
+                    if exp < now_secs() as i64 || cid != client {
+                        return respond(&mut stream, 400, &json!({"error": "invalid_grant"}));
+                    }
+                    let Some(u) = get_user(&mut c, &name).filter(|u| !u.disabled) else {
+                        return respond(&mut stream, 400, &json!({"error": "invalid_grant"}));
+                    };
+                    let _ = c.execute("UPDATE oidc_refresh SET revoked=true WHERE token_hash=$1", &[&sha256_hex(&rt)]);
+                    respond(&mut stream, 200, &oidc_issue(&mut c, &u, &client, &nonce, &amr, Some(family)));
+                }
+                _ => respond(&mut stream, 400, &json!({"error": "unsupported_grant_type"})),
+            }
+        }
+        ("GET", "/oidc/userinfo") => {
+            let a = header("authorization");
+            let tok = a.strip_prefix("Bearer ").unwrap_or("").trim();
+            match oidc::verify_jwt(tok, None) {
+                Ok(claims) => {
+                    let name = claims["sub"].as_str().unwrap_or("");
+                    match get_user(&mut c, name).filter(|u| !u.disabled) {
+                        Some(u) => respond(&mut stream, 200, &json!({"sub": u.username,
+                            "preferred_username": u.username, "roles": [u.role]})),
+                        None => respond(&mut stream, 401, &json!({"error": "invalid_token"})),
+                    }
+                }
+                Err(_) => respond(&mut stream, 401, &json!({"error": "invalid_token"})),
+            }
+        }
+        ("POST", "/oidc/revoke") | ("POST", "/oidc/logout") | ("GET", "/oidc/logout") => {
+            let rt = oidc::form_get(&form, "refresh_token")
+                .or_else(|| oidc::form_get(&qform, "refresh_token")).unwrap_or("");
+            if !rt.is_empty() {
+                if let Ok(Some(r)) = c.query_opt("SELECT family,username FROM oidc_refresh WHERE token_hash=$1",
+                    &[&sha256_hex(rt)]) {
+                    let (family, name): (String, String) = (r.get(0), r.get(1));
+                    let _ = c.execute("UPDATE oidc_refresh SET revoked=true WHERE family=$1", &[&family]);
+                    emit(&name, "oidc.logout", json!({"username": name}));
+                }
+            }
+            if path == "/oidc/logout" {
+                if let Some(u) = &me {
+                    let _ = c.execute("DELETE FROM sessions WHERE token_hash=$1", &[&sha256_hex(&token)]);
+                    emit(&u.username, "oidc.logout", json!({"username": u.username, "via": "end_session"}));
+                }
+                let post = oidc::form_get(&qform, "post_logout_redirect_uri").unwrap_or("");
+                let client = oidc::form_get(&qform, "client_id").unwrap_or("");
+                if !post.is_empty() && oidc::client_redirects(client).iter()
+                    .any(|r| post == r || post.starts_with(&format!("{}/", r.trim_end_matches("/auth/oidc/callback")))) {
+                    return respond_redirect(&mut stream, post);
+                }
+            }
+            respond(&mut stream, 200, &json!({"ok": true}));
+        }
         ("GET", "/health") => respond(&mut stream, 200, &json!({"ok": true, "service": "iam"})),
         ("GET", "/api/auth/status") => {
             let n: i64 = c.query_one("SELECT count(*) FROM users", &[]).map(|r| r.get(0)).unwrap_or(0);

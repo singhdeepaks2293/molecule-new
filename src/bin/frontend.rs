@@ -291,6 +291,21 @@ fn proxy_hdr(url: &str, name: &str, method: &str, path: &str, body: &[u8], extra
     let code: u16 = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502);
     Ok((code, raw[split + 4..].to_vec()))
 }
+fn proxy_full(url: &str, method: &str, path: &str, body: &[u8], extra: &str, ctype: &str)
+    -> Result<(u16, String, Vec<u8>), String> {
+    let rest = url.strip_prefix("http://").ok_or("service URL must be http://")?;
+    let hostport = rest.split('/').next().unwrap_or(rest);
+    let mut s = TcpStream::connect(hostport).map_err(|e| format!("iam unreachable: {e}"))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {hostport}\r\nContent-Type: {ctype}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(body).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new(); s.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("bad service response")?;
+    let head = String::from_utf8_lossy(&raw[..split]).to_string();
+    let code: u16 = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502);
+    Ok((code, head, raw[split + 4..].to_vec()))
+}
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
     let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", 502 => "Bad Gateway", _ => "Error" };
     // no-store on everything: the UI is one embedded page and the APIs are
@@ -1622,6 +1637,40 @@ fn handle(mut stream: TcpStream, store: Store) {
             "vault_initialized": vault["initialized"],
             "internal_auth": disc_health["internal_auth"],
             "ui_version": ui_version()}));
+    }
+    // ---- OIDC provider (SSO M6): discovery/JWKS/authorize/token/userinfo
+    if path == "/.well-known/openid-configuration" || path.starts_with("/oidc/") {
+        let token = session_cookie(&head);
+        let auth = head.lines().find(|l| l.to_lowercase().starts_with("authorization:"))
+            .map(|l| format!("{}\r\n", l.trim())).unwrap_or_default();
+        let extra = format!("X-Session-Token: {token}\r\n{auth}");
+        let full = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
+        let ctype = head.lines().find(|l| l.to_lowercase().starts_with("content-type:"))
+            .and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string())
+            .unwrap_or_else(|| "application/x-www-form-urlencoded".into());
+        return match proxy_full(&iam_url(), &method, &full, body_bytes, &extra, &ctype) {
+            Ok((302, rhead, _)) => {
+                let loc = rhead.lines().find(|l| l.to_lowercase().starts_with("location:"))
+                    .and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+                let cookie = if path == "/oidc/logout" {
+                    "Set-Cookie: molecule_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0\r\n" } else { "" };
+                let _ = stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\n{cookie}Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").as_bytes());
+            }
+            Ok((401, _, b)) if path == "/oidc/authorize" => {
+                // No Molecule session: send browser to Molecule login page.
+                let _ = b;
+                let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+            }
+            Ok((code, _, b)) => {
+                if path == "/oidc/logout" {
+                    let v: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({"ok": true}));
+                    return respond_cookie(&mut stream, code, &v,
+                        "molecule_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+                }
+                respond(&mut stream, code, "application/json", &b)
+            }
+            Err(e) => respond_json(&mut stream, 502, &json!({"error": e})),
+        };
     }
     // ---- IAM: login/setup/mfa are public; everything else needs session
     if path.starts_with("/api/auth/") || path.starts_with("/api/iam/") {

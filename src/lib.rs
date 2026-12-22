@@ -10,6 +10,7 @@ pub mod builtin;
 pub mod collector;
 pub mod identifiers;
 pub mod integrations;
+pub mod oidc;
 
 pub const ROLES: [&str; 8] = ["admin", "operator", "viewer", "provisioning",
     "operations", "l1", "l2", "l3"];
@@ -233,6 +234,15 @@ CREATE TABLE IF NOT EXISTS itsm_tickets (
 CREATE TABLE IF NOT EXISTS populator_actions (
   idempotency_key TEXT PRIMARY KEY, action TEXT NOT NULL,
   data JSONB NOT NULL, created_at BIGINT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS oidc_codes (
+  code_hash TEXT PRIMARY KEY, username TEXT NOT NULL, client_id TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL, code_challenge TEXT NOT NULL, nonce TEXT NOT NULL,
+  amr TEXT NOT NULL DEFAULT 'pwd', expires_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS oidc_refresh (
+  token_hash TEXT PRIMARY KEY, family TEXT NOT NULL, username TEXT NOT NULL,
+  client_id TEXT NOT NULL, nonce TEXT NOT NULL DEFAULT '', amr TEXT NOT NULL DEFAULT 'pwd',
+  expires_at BIGINT NOT NULL, revoked BOOLEAN NOT NULL DEFAULT false);
+CREATE INDEX IF NOT EXISTS oidc_refresh_family_idx ON oidc_refresh(family);
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');
