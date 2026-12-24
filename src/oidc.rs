@@ -205,6 +205,43 @@ pub fn verify_jwt(token: &str, aud: Option<&str>) -> Result<Value, String> {
     if claims["nbf"].as_i64().unwrap_or(0) - 60 > now { return Err("not yet valid".into()); }
     Ok(claims)
 }
+/// Userinfo accepts ONLY access tokens: typ claim must be at+jwt (an
+/// id_token, typ JWT, is not a credential for an API) and aud must be
+/// one of our registered clients. verify_jwt alone checked neither.
+pub fn verify_access_token(token: &str) -> Result<Value, String> {
+    let claims = verify_jwt(token, None)?;
+    if claims["typ"] != "at+jwt" { return Err("not an access token".into()); }
+    let aud = claims["aud"].as_str().unwrap_or("");
+    if !CLIENTS.contains(&aud) { return Err("bad audience".into()); }
+    Ok(claims)
+}
+/// HTML-escape for the consent page (authorize params are attacker-
+/// controllable; they must never break out of attribute/text context).
+pub fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        .replace('"', "&quot;").replace('\'', "&#39;")
+}
+/// Consent CSRF token, bound to the Molecule session (only its hash is
+/// used as key material) and to every authorize parameter plus a short
+/// expiry. A login-CSRF attacker who tricks a signed-in browser into
+/// GET /oidc/authorize cannot mint a code: approval is a POST carrying
+/// this token, which only the consent page served to that session has.
+pub fn consent_csrf(session_token_hash: &str, client: &str, redirect: &str,
+    response_type: &str, scope: &str, challenge: &str, method: &str,
+    state: &str, nonce: &str, expires_at: i64) -> String {
+    crate::sha256_hex(&format!(
+        "oidc-consent-v1\0{session_token_hash}\0{client}\0{redirect}\0{response_type}\
+         \0{scope}\0{challenge}\0{method}\0{state}\0{nonce}\0{expires_at}"))
+}
+pub fn consent_csrf_ok(given: &str, session_token_hash: &str, client: &str,
+    redirect: &str, response_type: &str, scope: &str, challenge: &str,
+    method: &str, state: &str, nonce: &str, expires_at: i64, now: i64) -> bool {
+    if expires_at < now || expires_at > now + 900 { return false; }
+    let expected = consent_csrf(session_token_hash, client, redirect, response_type,
+        scope, challenge, method, state, nonce, expires_at);
+    given.len() == expected.len()
+        && given.bytes().zip(expected.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
 
 #[cfg(test)]
 mod tests {
@@ -256,5 +293,34 @@ mod tests {
         assert!(client_secret_ok("forgeharvest", "test-secret-value"));
         assert!(!client_secret_ok("forgeharvest", "wrong"));
         assert!(!client_secret_ok("forgesot", "test-secret-value"));
+    }
+
+    #[test]
+    fn userinfo_rejects_id_token_and_wrong_aud() {
+        std::env::set_var("MOLECULE_OIDC_ISSUER", "http://127.0.0.1:8080");
+        let t = issue_tokens("admin", "admin", "forgesot", "n1", "pwd");
+        let at = verify_access_token(t["access_token"].as_str().unwrap()).unwrap();
+        assert_eq!(at["typ"], "at+jwt");
+        assert_eq!(at["amr"], json!(["pwd"]));
+        // id_token is not an access token, even with a valid signature.
+        assert!(verify_access_token(t["id_token"].as_str().unwrap()).is_err());
+        // Access token for an unregistered audience is rejected.
+        let bad = issue_tokens("admin", "admin", "evil-client", "n1", "pwd");
+        assert!(verify_access_token(bad["access_token"].as_str().unwrap()).is_err());
+    }
+    #[test]
+    fn consent_csrf_bound_to_session_and_params() {
+        let exp = 2_000_000_000i64;
+        let tok = consent_csrf("sesshash-a", "forgesot", "http://127.0.0.1/cb",
+            "code", "openid", "chal", "S256", "st", "no", exp);
+        let ok = |given: &str, sess: &str, state: &str, e: i64, now: i64|
+            consent_csrf_ok(given, sess, "forgesot", "http://127.0.0.1/cb",
+                "code", "openid", "chal", "S256", state, "no", e, now);
+        assert!(ok(&tok, "sesshash-a", "st", exp, exp - 60));
+        assert!(!ok(&tok, "sesshash-b", "st", exp, exp - 60), "other session");
+        assert!(!ok(&tok, "sesshash-a", "attacker-state", exp, exp - 60), "param swap");
+        assert!(!ok("", "sesshash-a", "st", exp, exp - 60), "missing (plain GET approval)");
+        assert!(!ok(&tok, "sesshash-a", "st", exp, exp + 1), "expired");
+        assert_eq!(html_escape("<a href=\"x\">'&"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;");
     }
 }

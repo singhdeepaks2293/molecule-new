@@ -706,6 +706,9 @@ Start
    <section id="viewMfa" class="hidden">
     <h1>MFA</h1><p class="sub">TOTP authenticator for your account.</p>
     <section class="frame"><p class="note" id="mfaStatus">Checking…</p>
+      <p class="note">Re-enrolling replaces your authenticator and revokes your other sessions. Confirm it is you first:</p>
+      <div class="grid"><div><label for="enrollPass">Current password</label><input type="password" id="enrollPass" autocomplete="current-password"></div>
+      <div><label for="enrollCurCode">…or current MFA code</label><input type="text" id="enrollCurCode" inputmode="numeric" maxlength="6"></div></div>
       <div class="row"><button type="button" class="btn" id="enrollBtn">Enroll / re-enroll authenticator</button><span class="status" id="enrollMsg"></span></div>
       <div id="enroll2" class="hidden"><p class="note">Scan this QR code with your authenticator app:</p>
       <img class="qr" id="enrollQr2" alt="MFA QR code — scan with your authenticator app">
@@ -814,8 +817,8 @@ function pill(v,on){if(!on)return'<span class="pill skip">Not checked</span>';if
 function verdict(d){if(d.ssh)return'<span class="verdict ready">Ready to import</span>';if(d.icmp||d.snmp)return'<span class="verdict partial">Alive, no SSH</span>';return'<span class="verdict dead">No response</span>'}
 function render(){const on={icmp:$('pIcmp').checked,ssh:$('pSsh').checked,snmp:$('pSnmp').checked};let h='';
  devices.forEach((d,i)=>{if(filter==='alive'&&!(d.icmp||d.ssh||d.snmp))return;if(filter==='ssh'&&!d.ssh)return;if(filter==='icmp'&&!d.icmp)return;if(filter==='snmp'&&!d.snmp)return;if(filter==='noreply'&&(d.icmp||d.ssh||d.snmp))return;if(['router','switch','server'].includes(filter)&&(d.device_type||'').toLowerCase()!==filter)return;
- h+=`<tr class="dev" data-i="${i}"><td class="sel"><input type="checkbox" data-sel="${i}" ${d.selected?'checked':''} ${d.ssh?'':'disabled'}></td><td><span class="host mono">${d.ip}</span><span class="host"><small>${d.hostname||''}</small></span></td><td data-l="Type"><span class="pill ${d.device_type&&d.device_type!=='Unknown'?'ok':'no'}">${esc(d.device_type||'Unknown')}</span></td><td data-l="Found in" class="mono">${d.found_in||''}</td><td data-l="ICMP">${pill(d.icmp,on.icmp)}</td><td data-l="SSH">${pill(d.ssh,on.ssh)}</td><td data-l="SNMP">${pill(d.snmp,on.snmp)}</td><td data-l="Verdict">${verdict(d)}</td></tr>`;
- if(expanded===i)h+=`<tr class="detail"><td colspan="8"><dl><div><dt>ICMP</dt><dd>${d.icmp_ms!=null?d.icmp_ms+' ms':(d.errors?.icmp||'no reply')}</dd></div><div><dt>SSH banner</dt><dd>${d.ssh_banner||d.errors?.ssh||'—'}</dd></div><div><dt>SNMP ${d.snmp_version||''} sysDescr</dt><dd>${d.snmp_sysdescr||d.errors?.snmp||'—'}</dd></div><div><dt>Device type</dt><dd>${esc(d.device_type||'Unknown')} (${esc(d.device_type_confidence||'none')}) — ${esc(d.device_type_evidence||'')}</dd></div><div><dt>sysObjectID / sysServices</dt><dd>${esc(d.snmp_sysobjectid||'—')} / ${d.snmp_sysservices??'—'}</dd></div><div><dt>Found in</dt><dd>${(d.found_in_sources||[]).join(', ')||d.found_in||'—'}</dd></div><div><dt>Probed via</dt><dd>${d.via}</dd></div></dl></td></tr>`});
+ h+=`<tr class="dev" data-i="${i}"><td class="sel"><input type="checkbox" data-sel="${i}" ${d.selected?'checked':''} ${d.ssh?'':'disabled'}></td><td><span class="host mono">${esc(d.ip)}</span><span class="host"><small>${esc(d.hostname||'')}</small></span></td><td data-l="Type"><span class="pill ${d.device_type&&d.device_type!=='Unknown'?'ok':'no'}">${esc(d.device_type||'Unknown')}</span></td><td data-l="Found in" class="mono">${esc(d.found_in||'')}</td><td data-l="ICMP">${pill(d.icmp,on.icmp)}</td><td data-l="SSH">${pill(d.ssh,on.ssh)}</td><td data-l="SNMP">${pill(d.snmp,on.snmp)}</td><td data-l="Verdict">${verdict(d)}</td></tr>`;
+ if(expanded===i)h+=`<tr class="detail"><td colspan="8"><dl><div><dt>ICMP</dt><dd>${esc(d.icmp_ms!=null?d.icmp_ms+' ms':(d.errors?.icmp||'no reply'))}</dd></div><div><dt>SSH banner</dt><dd>${esc(d.ssh_banner||d.errors?.ssh||'—')}</dd></div><div><dt>SNMP ${esc(d.snmp_version||'')} sysDescr</dt><dd>${esc(d.snmp_sysdescr||d.errors?.snmp||'—')}</dd></div><div><dt>Device type</dt><dd>${esc(d.device_type||'Unknown')} (${esc(d.device_type_confidence||'none')}) — ${esc(d.device_type_evidence||'')}</dd></div><div><dt>sysObjectID / sysServices</dt><dd>${esc(d.snmp_sysobjectid||'—')} / ${esc(d.snmp_sysservices??'—')}</dd></div><div><dt>Found in</dt><dd>${esc((d.found_in_sources||[]).join(', ')||d.found_in||'—')}</dd></div><div><dt>Probed via</dt><dd>${esc(d.via)}</dd></div></dl></td></tr>`});
  $('tbody').innerHTML=h||'<tr><td colspan="8"><div class="empty">No devices match.</div></td></tr>';
  $('sFound').textContent=devices.filter(d=>d.icmp||d.ssh||d.snmp).length;$('sSsh').textContent=devices.filter(d=>d.ssh).length;$('sSnmp').textContent=devices.filter(d=>d.snmp).length;$('sPingOff').textContent=devices.filter(d=>!d.icmp&&(d.ssh||d.snmp)).length;
  const counts={all:devices.length,alive:devices.filter(d=>d.icmp||d.ssh||d.snmp).length,ssh:devices.filter(d=>d.ssh).length,icmp:devices.filter(d=>d.icmp).length,snmp:devices.filter(d=>d.snmp).length,noreply:devices.filter(d=>!(d.icmp||d.ssh||d.snmp)).length,router:devices.filter(d=>d.device_type==='Router').length,switch:devices.filter(d=>d.device_type==='Switch').length,server:devices.filter(d=>d.device_type==='Server').length};document.querySelectorAll('[data-count]').forEach(e=>e.textContent='('+counts[e.dataset.count]+')');const n=devices.filter(d=>d.selected).length;$('importBtn').disabled=!n;$('importBtn').textContent=`Import selected (${n})`}
@@ -828,7 +831,7 @@ $('scanBtn').onclick=async()=>{try{devices=[];expanded=null;$('empty').classList
  }catch(e){$('scanBtn').disabled=false;$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
 $('cancelBtn').onclick=async()=>{if(job)await api('/api/scan/'+job+'/cancel',{})};
 $('selectReady').onclick=()=>{devices.forEach(d=>d.selected=!!d.ssh);render()};
-$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${d.imported} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${x.ip}</span> ${x.hostname||''}</li>`).join('')+'</ul>';$('done').classList.add('show');scheduleDevicePoll(true);loadDevices();loadEvents()}catch(e){$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
+$('importBtn').onclick=async()=>{try{const credId=$('cred').value||$('sshProfile').value;const credName=profiles.find(x=>x.id===credId)?.name||'';const sel=devices.filter(d=>d.selected).map(x=>({...x,credential_profile_id:credId,credential_profile_name:credName}));const d=await api('/api/import',{devices:sel});$('done').innerHTML=`<b>✓ ${esc(d.imported)} device(s) imported</b><ul>`+sel.map(x=>`<li><span class="mono">${esc(x.ip)}</span> ${esc(x.hostname||'')}</li>`).join('')+'</ul>';$('done').classList.add('show');scheduleDevicePoll(true);loadDevices();loadEvents()}catch(e){$('scanStatus').className='status bad';$('scanStatus').textContent=e.message}};
 const UI_VERSION='__UI_VERSION__';
 async function checkUiVersion(){try{const h=await(await fetch('/health',{cache:'no-store'})).json();
  if(h.ui_version&&UI_VERSION!=='__UI_VERSION__'&&h.ui_version!==UI_VERSION)$('uiStale').classList.remove('hidden')}catch(e){}}
@@ -854,9 +857,9 @@ async function forgesotHtml(d){
  }
  const cats=reg.categories||[];
  const showCats=sotSec==='entities'||sotSec==='Overview'?cats:cats.filter(c=>c.name===sotSec);
- h+='<div class="subnav">'+cats.map(c=>`<button type="button" data-cat="${esc(c.name)}" class="${sotSec===c.name?'active':''}">${esc(c.name)} · ${c.count}</button>`).join('')+'</div>';
+ h+='<div class="subnav">'+cats.map(c=>`<button type="button" data-cat="${esc(c.name)}" class="${sotSec===c.name?'active':''}">${esc(c.name)} · ${esc(c.count)}</button>`).join('')+'</div>';
  for(const c of showCats){
-  h+=`<h3>${esc(c.name)} <span class="note">${c.count} entities</span></h3><p>`+
+  h+=`<h3>${esc(c.name)} <span class="note">${esc(c.count)} entities</span></h3><p>`+
    c.entities.map(e=>`<button type="button" class="pill" data-entity="${esc(e.plural)}" style="cursor:pointer;${sotEntity===e.plural?'font-weight:700;border:1px solid var(--highlight)':''}">${esc(e.name)}</button>`).join(' ')+'</p>';
  }
  h+='</section>';
@@ -884,7 +887,7 @@ async function entityTableHtml(state){
  const keys=rows.length?Object.keys(rows[0]):[];
  const cols=[...pref.filter(k=>keys.includes(k)),...keys.filter(k=>!pref.includes(k)&&!['description','comments','custom_fields','config_context','data'].includes(k))].slice(0,6);
  const cell=v=>v==null?'—':typeof v==='object'?esc(JSON.stringify(v).slice(0,80)):esc(String(v).slice(0,80));
- h+=`<p class="note">${page.count} record(s) · showing ${rows.length} · offset ${page.offset}</p>`;
+ h+=`<p class="note">${esc(page.count)} record(s) · showing ${rows.length} · offset ${esc(page.offset)}</p>`;
  h+=rows.length?`<div class="tablewrap"><table class="sottable"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>`+
   rows.map((r,i)=>`<tr class="devrow" data-row="${i}">${cols.map(c=>`<td data-l="${esc(c)}">${cell(r[c])}</td>`).join('')}</tr>`).join('')+'</tbody></table></div>'
   :'<p class="note">No records in ForgeSoT for this entity/search.</p>';
@@ -930,7 +933,7 @@ async function harvestHtml(d){
  const keys=rows.length?Object.keys(rows[0]):[];
  const pref=['id','run_id','device_id','name','host','status','tier','adapter','consumer','created_at','collected_at'];
  const cols=[...pref.filter(k=>keys.includes(k)),...keys.filter(k=>!pref.includes(k))].slice(0,6);
- h+=`<p class="note">${page.count} record(s) · showing ${rows.length} · offset ${page.offset}</p>`;
+ h+=`<p class="note">${esc(page.count)} record(s) · showing ${rows.length} · offset ${esc(page.offset)}</p>`;
  h+=rows.length?`<div class="tablewrap"><table class="sottable"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>`+
   rows.map((r,i)=>`<tr class="devrow" data-hrow="${i}">${cols.map(c=>`<td data-l="${esc(c)}">${cell(r[c])}</td>`).join('')}</tr>`).join('')+'</tbody></table></div>'
   :'<p class="note">No records in ForgeHarvest for this resource/search.</p>';
@@ -973,7 +976,7 @@ async function populatorHtml(d){
  const keys=rows.length?Object.keys(rows[0]):[];
  const pref=['dedup_key','queue','class','state','direction','name','ticket_id','kind','serial','device','age_cycles','created_at'];
  const cols=[...pref.filter(k=>keys.includes(k)),...keys.filter(k=>!pref.includes(k))].slice(0,6);
- h+=`<p class="note">${page.count} record(s) · showing ${rows.length} · offset ${page.offset}${tab==='Approve & Raise Ticket'?' · select one item, then Approve & Raise Ticket — never auto-raised':''}</p>`;
+ h+=`<p class="note">${esc(page.count)} record(s) · showing ${rows.length} · offset ${esc(page.offset)}${tab==='Approve & Raise Ticket'?' · select one item, then Approve & Raise Ticket — never auto-raised':''}</p>`;
  h+=rows.length?`<div class="tablewrap"><table class="sottable"><thead><tr>${cols.map(c=>`<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>`+
   rows.map((r,i)=>`<tr class="devrow" data-prow="${i}">${cols.map(c=>`<td data-l="${esc(c)}">${cell(r[c])}</td>`).join('')}</tr>`).join('')+'</tbody></table></div>'
   :'<p class="note">No records in Populator for this resource/search.</p>';
@@ -1075,7 +1078,7 @@ async function loadSot(sec){const gen=++sotGen;
  $('navSot').classList.toggle('active',sotSec==='Overview');
  try{const d=await(await fetch('/api/integrations/status')).json();
   const pill=s=>({ok:'ok',degraded:'warn',not_configured:'',unavailable:'bad',timeout:'bad',auth_error:'bad'}[s]||'');
-  const cards='<div class="grid">'+d.services.map(s=>`<div class="frame"><h2>${esc(s.label)}</h2><p><span class="pill ${pill(s.state)}">${esc(s.state.replace('_',' '))}</span></p><p class="note">${s.configured?'Configured by operator env':'Not configured — set its URL env to enable'}${s.version?' · version '+esc(s.version):''}${s.latency_ms!=null?' · '+s.latency_ms+' ms':''}</p></div>`).join('')+'</div>';
+  const cards='<div class="grid">'+d.services.map(s=>`<div class="frame"><h2>${esc(s.label)}</h2><p><span class="pill ${pill(s.state)}">${esc(s.state.replace('_',' '))}</span></p><p class="note">${s.configured?'Configured by operator env':'Not configured — set its URL env to enable'}${s.version?' · version '+esc(s.version):''}${s.latency_ms!=null?' · '+esc(s.latency_ms)+' ms':''}</p></div>`).join('')+'</div>';
   let h='';
   if(sotSec==='Overview'||sotSec==='entities'||SOT_CATS.includes(sotSec)){
    h=(sotSec==='Overview'?cards:'')+await forgesotHtml(d);
@@ -1394,7 +1397,7 @@ function renderDeviceDetail(x){x=x||importedDevices.find(d=>d.ip===openDevice);
  $('devDetail').innerHTML=`<button type="button" class="linkbtn" data-devback="1">← Devices</button>
  <h1 class="soth1">${esc(x.hostname||x.ip)}</h1>
  <p class="sub">${esc(id.vendor||'Unknown vendor')} · ${esc(id.os||'unknown OS')} ${esc(id.version||'')} · ${esc(id.hardware||'hardware unknown')} · <span class="mono">${esc(x.ip)}</span> · group ${esc(x.group_name||'—')} · ${collectionPill(x)}</p>
- <div class="tabs" role="tablist">${[...DEVICE_TABS.map(([t])=>t),'Identifiers'].map(t=>`<button type="button" role="tab" data-devtab="${t}" aria-selected="${t===openDeviceTab}">${t}${(x.device_tabs?.[t]?.rows||[]).length?' ('+x.device_tabs[t].rows.length+')':''}</button>`).join('')}</div>
+ <div class="tabs" role="tablist">${[...DEVICE_TABS.map(([t])=>t),'Identifiers'].map(t=>`<button type="button" role="tab" data-devtab="${esc(t)}" aria-selected="${t===openDeviceTab}">${esc(t)}${(x.device_tabs?.[t]?.rows||[]).length?' ('+x.device_tabs[t].rows.length+')':''}</button>`).join('')}</div>
  ${noGroupBanner}${staleBanner}${errorBanner}
  <div class="${x.data_stale?'stale-data':''}">${body}</div>
  <div class="row">${hasPerm('collector.run')?'<button type="button" class="btn" data-collect="'+esc(x.ip)+'">Re-run collection</button>':''}${hasPerm('device.remove')?'<button type="button" class="btn" data-del="'+esc(x.ip)+'">Remove</button>':''}</div>`;
@@ -1471,8 +1474,8 @@ async function loadEvents(){try{const r=await fetch('/api/events?limit=20');cons
 
 let profiles=[];
 function fillPicker(id,types,noneLabel){const el=$(id),cur=el.value;
- el.innerHTML=`<option value="">${noneLabel}</option>`+profiles.filter(x=>types.includes(x.type))
-  .map(x=>`<option value="${x.id}">${esc(x.name)} (${x.type})</option>`).join('');
+ el.innerHTML=`<option value="">${esc(noneLabel)}</option>`+profiles.filter(x=>types.includes(x.type))
+  .map(x=>`<option value="${esc(x.id)}">${esc(x.name)} (${esc(x.type)})</option>`).join('');
  if([...el.options].some(o=>o.value===cur))el.value=cur}
 async function loadProfiles(){try{const r=await fetch('/api/vault/profiles');const d=await r.json();
  profiles=d.profiles||[];
@@ -1482,11 +1485,11 @@ async function loadProfiles(){try{const r=await fetch('/api/vault/profiles');con
  fillPicker('jumpProfile',['ssh','ssh_key'],'Select Vault profile…');
  $('profEmpty').classList.toggle('hidden',profiles.length>0);
  $('profTbl').classList.toggle('hidden',!profiles.length);
- $('profBody').innerHTML=profiles.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.type)}</td><td class="mono">••••••••</td><td class="mono">${esc(x.id)}</td><td><button class="btn" data-profdel="${x.id}">Delete</button></td></tr>`).join('');
+ $('profBody').innerHTML=profiles.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.type)}</td><td class="mono">••••••••</td><td class="mono">${esc(x.id)}</td><td><button class="btn" data-profdel="${esc(x.id)}">Delete</button></td></tr>`).join('');
  return d}catch(e){return{}}}
 async function loadVault(){const d=await loadProfiles();
  try{const r=await fetch('/api/vault/status');const st=await r.json();
- $('vaultStatus').innerHTML=st.initialized?(st.sealed?'<b>Sealed</b> — unseal to lease credentials.':'<b>Unsealed</b> — Discovery can lease profiles.')+' '+st.profiles+' profile(s).':'<b>Not initialized</b> — set a master passphrase and Initialize.';
+ $('vaultStatus').innerHTML=st.initialized?(st.sealed?'<b>Sealed</b> — unseal to lease credentials.':'<b>Unsealed</b> — Discovery can lease profiles.')+' '+esc(st.profiles)+' profile(s).':'<b>Not initialized</b> — set a master passphrase and Initialize.';
  $('vaultInit').disabled=!!st.initialized;$('vaultUnseal').disabled=!st.initialized||!st.sealed;$('vaultSeal').disabled=!st.initialized||!!st.sealed;
  }catch(e){$('vaultStatus').textContent='Vault unreachable.'}}
 async function vaultAction(path,msgEl){const m=$(msgEl);m.className='status';m.textContent='…';
@@ -1550,11 +1553,11 @@ $('mfaBtn').onclick=async()=>{try{const d=await api('/api/auth/mfa',{mfa_token:m
 $('logoutBtn').onclick=async()=>{await api('/api/auth/logout',{});location.reload()};
 async function loadRoles(){try{const d=await(await fetch('/api/iam/roles')).json();
  $('rolesBody').innerHTML=d.roles.map(r=>`<tr><td><b>${esc(r.label)}</b><br><span class="mono">${esc(r.id)}</span></td><td>${r.mfa_required?'Required':'Optional'}</td><td>${r.permissions.map(esc).join(', ')}</td></tr>`).join('');
- $('newRole').innerHTML=d.roles.map(r=>`<option value="${r.id}">${esc(r.label)}</option>`).join('')}catch(e){}}
+ $('newRole').innerHTML=d.roles.map(r=>`<option value="${esc(r.id)}">${esc(r.label)}</option>`).join('')}catch(e){}}
 async function loadUsers(){loadRoles();try{const r=await fetch('/api/iam/users');const d=await r.json();
  if(!r.ok)throw new Error(d.error||r.status);
  $('usersBody').innerHTML=d.users.map(u=>`<tr><td><b>${esc(u.username)}</b></td>
-  <td><select data-role="${esc(u.username)}" ${canDo('identity.admin')?'':'disabled'}>${['admin','operator','viewer','provisioning','operations','l1','l2','l3'].map(x=>`<option ${x===u.role?'selected':''}>${x}</option>`).join('')}</select></td>
+  <td><select data-role="${esc(u.username)}" ${canDo('identity.admin')?'':'disabled'}>${['admin','operator','viewer','provisioning','operations','l1','l2','l3'].map(x=>`<option ${x===u.role?'selected':''}>${esc(x)}</option>`).join('')}</select></td>
   <td>${u.mfa_enrolled?'Enrolled':(u.mfa_required?'Required — pending':'Optional')}</td>
   <td>${u.disabled?'Disabled':(u.locked?'Locked':'Active')}</td>
   <td><button class="btn" data-disable="${esc(u.username)}" data-v="${u.disabled?0:1}">${u.disabled?'Enable':'Disable'}</button>
@@ -1580,20 +1583,20 @@ $('usersBody').onclick=async e=>{const b=e.target.closest('button');if(!b)return
  else return;loadUsers()};
 async function loadSessions(){try{const d=await(await fetch('/api/iam/sessions')).json();
  const t=x=>new Date(x*1000).toLocaleString();
- $('sessionsBody').innerHTML=(d.sessions||[]).map(x=>`<tr><td>${esc(x.username)}</td><td class="mono">${esc(x.ip||'')}</td><td>${t(x.created_at)}</td><td>${t(x.last_seen)}</td><td>${t(x.expires_at)}</td><td><button class="btn" data-revoke="${esc(x.id)}">Revoke</button></td></tr>`).join('')||'<tr><td colspan="6"><div class="empty">No sessions.</div></td></tr>'}catch(e){}}
+ $('sessionsBody').innerHTML=(d.sessions||[]).map(x=>`<tr><td>${esc(x.username)}</td><td class="mono">${esc(x.ip||'')}</td><td>${esc(t(x.created_at))}</td><td>${esc(t(x.last_seen))}</td><td>${esc(t(x.expires_at))}</td><td><button class="btn" data-revoke="${esc(x.id)}">Revoke</button></td></tr>`).join('')||'<tr><td colspan="6"><div class="empty">No sessions.</div></td></tr>'}catch(e){}}
 $('sessionsBody').onclick=async e=>{const b=e.target.closest('[data-revoke]');if(b){await fetch('/api/iam/sessions/'+b.dataset.revoke,{method:'DELETE'});loadSessions()}};
 function loadMfa(){$('mfaStatus').innerHTML=me.mfa_enrolled?'<b>MFA enrolled</b> for '+esc(me.username)+'.':(me.mfa_required?'<b>MFA required</b> — enroll below.':'MFA optional for Viewer — enroll below if you want it.')}
-$('enrollBtn').onclick=async()=>{try{const d=await api('/api/auth/mfa/enroll',{});$('enroll2').classList.remove('hidden');$('enrollSecret2').textContent=d.secret+'  '+d.otpauth;setQr('enrollQr2',d.qr_svg)}
+$('enrollBtn').onclick=async()=>{try{const d=await api('/api/auth/mfa/enroll',{password:$('enrollPass').value,current_code:$('enrollCurCode').value.trim()});$('enrollPass').value='';$('enrollCurCode').value='';$('enroll2').classList.remove('hidden');$('enrollSecret2').textContent=d.secret+'  '+d.otpauth;setQr('enrollQr2',d.qr_svg)}
  catch(e){$('enrollMsg').className='status bad';$('enrollMsg').textContent=e.message}};
 $('enrollVerifyBtn').onclick=async()=>{try{await api('/api/auth/mfa/enroll/verify',{code:$('enrollCode').value.trim()});
  me.mfa_enrolled=true;loadMfa();$('enrollMsg').className='status ok';$('enrollMsg').textContent='✓ MFA enrolled'}
  catch(e){$('enrollMsg').className='status bad';$('enrollMsg').textContent=e.message}};
 $('changePassBtn').onclick=async()=>{try{await api('/api/auth/password',{current:$('curPass').value,new:$('newPass2').value});
- $('curPass').value='';$('newPass2').value='';$('passMsg').className='status ok';$('passMsg').textContent='✓ password changed'}
+ $('curPass').value='';$('newPass2').value='';$('passMsg').className='status ok';$('passMsg').textContent='✓ password changed — other sessions revoked'}
  catch(e){$('passMsg').className='status bad';$('passMsg').textContent=e.message}};
 async function loadLogs(){try{const d=await(await fetch('/api/events?limit=500')).json();
  lastLogs=(d.events||[]).filter(e=>!logCat||e.type.startsWith(logCat));
- $('logsBody').innerHTML=lastLogs.slice().reverse().map(e=>`<tr><td>${e.seq}</td><td class="mono">${esc(e.ts)}</td><td class="mono">${esc(e.type)}</td><td>${esc(e.actor||'')}</td><td class="mono">${esc(JSON.stringify(e.data||{}))}</td></tr>`).join('')||'<tr><td colspan="5"><div class="empty">No events.</div></td></tr>'}catch(e){}}
+ $('logsBody').innerHTML=lastLogs.slice().reverse().map(e=>`<tr><td>${esc(e.seq)}</td><td class="mono">${esc(e.ts)}</td><td class="mono">${esc(e.type)}</td><td>${esc(e.actor||'')}</td><td class="mono">${esc(JSON.stringify(e.data||{}))}</td></tr>`).join('')||'<tr><td colspan="5"><div class="empty">No events.</div></td></tr>'}catch(e){}}
 $('logFilters').onclick=e=>{const b=e.target.closest('[data-cat]');if(!b)return;logCat=b.dataset.cat;
  [...$('logFilters').querySelectorAll('[data-cat]')].forEach(c=>c.setAttribute('aria-pressed',c===b));loadLogs()};
 $('logsRefresh').onclick=loadLogs;
@@ -1643,9 +1646,9 @@ function extractOne(pattern,text){if(!pattern||!pattern.trim())return{value:'',e
  catch(e){return{value:'',error:'invalid regex: '+e.message}}}
 function rxPreview(rx,text){const vals={},missing=[],errors=[];
  for(const[k,label]of RXF){const r=extractOne(rx[k],text);vals[k]=r.value;if(r.error)errors.push(label+': '+r.error);if(!r.value)missing.push(label)}
- return `<p>${RXF.map(([k,label])=>vals[k]?`<span class="pill ok">${label}: ${esc(vals[k])}</span>`:`<span class="pill bad">${label} ✕ missing</span>`).join(' ')}</p>`+
+ return `<p>${RXF.map(([k,label])=>vals[k]?`<span class="pill ok">${esc(label)}: ${esc(vals[k])}</span>`:`<span class="pill bad">${esc(label)} ✕ missing</span>`).join(' ')}</p>`+
  (errors.length?`<p class="note" style="background:var(--badbg);color:var(--bad)">${errors.map(esc).join('<br>')}</p>`:'')+
- (missing.length?`<p class="note"><b>✕ Stuck:</b> ${missing.join(', ')} not filled — device does not move into any Device Group.</p>`:`<p><span class="pill ok">✓ All 4 filled — moves into Device Group</span></p>`)}
+ (missing.length?`<p class="note"><b>✕ Stuck:</b> ${esc(missing.join(', '))} not filled — device does not move into any Device Group.</p>`:`<p><span class="pill ok">✓ All 4 filled — moves into Device Group</span></p>`)}
 function renderIdentify(){
  $('identifyList').innerHTML=collector.identify.map((r,i)=>`<tr${i===editingIdentify?' style="background:var(--soft)"':''}><td class="muted">${i+1}</td>
  <td><input type="checkbox" data-iton="${i}" ${r.enabled?'checked':''} aria-label="Enable identify rule ${i+1}"></td>
@@ -1659,10 +1662,10 @@ function renderIdentifyEdit(){const box=$('identifyEdit');if(editingIdentify===n
  box.innerHTML=`<form class="frame" id="idf"><h2>${isNew?'Add identify rule':'Edit identify rule'}</h2><div class="grid">
  <label>Initial commands — one per line, add a 2nd / 3rd line if one command is not enough<textarea id="idCmds" rows="3" spellcheck="false" placeholder="show version&#10;show inventory">${esc(r.commands.join('\n'))}</textarea></label>
  <label>Match words (comma separated, any one matches)<input type="text" id="idMatch" class="mono" value="${esc(r.match_words.join(', '))}" placeholder="JUNOS, Juniper"></label>
- <label>OS tag it moves into<select id="idOs">${OS_TAGS.map(([k,v])=>`<option value="${k}" ${k===r.os_tag?'selected':''}>${k} — ${v}</option>`).join('')}</select></label></div>
+ <label>OS tag it moves into<select id="idOs">${OS_TAGS.map(([k,v])=>`<option value="${esc(k)}" ${k===r.os_tag?'selected':''}>${esc(k)} — ${esc(v)}</option>`).join('')}</select></label></div>
  <h3>Regex extract — all four must fill, or the device gets stuck</h3>
  <p class="muted">Each regex runs on the combined output of the commands above; <b>capture group 1</b> <code>(...)</code> is the value taken. Empty capture = field missing = device stuck, not moved into any Device Group.</p>
- <div class="grid">${RXF.map(([k,l])=>`<label>${l} regex<input type="text" id="idRx_${k}" class="mono" spellcheck="false" value="${esc(r.regex[k])}" placeholder="${k==='vendor'?'(Cisco)':k==='os'?'(IOS XE)':k==='version'?'Version\\s+([\\d.]+)':'PID:\\s*([^,]+)'}"></label>`).join('')}</div>
+ <div class="grid">${RXF.map(([k,l])=>`<label>${esc(l)} regex<input type="text" id="idRx_${k}" class="mono" spellcheck="false" value="${esc(r.regex[k])}" placeholder="${k==='vendor'?'(Cisco)':k==='os'?'(IOS XE)':k==='version'?'Version\\s+([\\d.]+)':'PID:\\s*([^,]+)'}"></label>`).join('')}</div>
  <label>Test output — sample combined output, edit or paste real device output<textarea id="idTestOut" rows="6" spellcheck="false" placeholder="Paste show version output here to test the regex">${esc(r.test_output||'')}</textarea></label>
  <div class="rxprev" id="idPreview" aria-live="polite">${rxPreview(r.regex,r.test_output||'')}</div>
  <div class="err" id="idErr" role="alert"></div>
@@ -1738,13 +1741,13 @@ function renderGroups(){
  if(nb)nb.classList.toggle('hidden',!hasPerm('collector.write'));
  $('groupList').innerHTML=collector.groups.map(g=>{const matches=importedDevices.filter(d=>d.group_id===g.id||d.group_name===g.name);
   return `<tr${editingGroup&&editingGroup.id===g.id?' style="background:var(--soft)"':''}>
-  <td><input class="bulkcheck" type="checkbox" data-gselect="${g.id}" ${selectedDeleteGroups.has(g.id)?'checked':''} aria-label="Select group ${esc(g.name)} for deletion"></td>
-  <td><input type="checkbox" data-gon="${g.id}" ${g.enabled?'checked':''} aria-label="Enable group"></td>
-  <td>${esc(g.name)}${editingGroup&&editingGroup.id===g.id?' <span class="pill ok">editing — mapping in form below</span>':''}<br><span class="muted">priority ${g.priority} · ${parsersForGroup(g.id).length} saved parser(s) for this group</span></td>
+  <td><input class="bulkcheck" type="checkbox" data-gselect="${esc(g.id)}" ${selectedDeleteGroups.has(g.id)?'checked':''} aria-label="Select group ${esc(g.name)} for deletion"></td>
+  <td><input type="checkbox" data-gon="${esc(g.id)}" ${g.enabled?'checked':''} aria-label="Enable group"></td>
+  <td>${esc(g.name)}${editingGroup&&editingGroup.id===g.id?' <span class="pill ok">editing — mapping in form below</span>':''}<br><span class="muted">priority ${esc(g.priority)} · ${parsersForGroup(g.id).length} saved parser(s) for this group</span></td>
   <td class="mono hideS">${esc(osName(g.os_tag))} <span class="pill">${esc(g.os_tag)}</span><br>model ${esc(g.model||'*')}${g.min_version||g.max_version?`<br>${esc(g.min_version||'any')} to ${esc(g.max_version||'any')}`:''}</td>
   <td class="mono hideS">${g.commands.map(m=>esc(m.command)+' → '+(m.parser_id?esc(parserById(m.parser_id)?.name||m.parser_id)+' → <b>'+esc(m.device_tab||'no tab linked')+' tab</b>':'<span class="pill warn">no parser (raw only)</span>')).join('<br>')||'—'}</td>
   <td class="hideS">${matches.map(d=>esc(d.hostname||d.ip)).join('<br>')||'—'}</td>
-  <td><button class="btn p editbtn" data-gedit="${g.id}">Edit</button></td></tr>`}).join('')||'<tr><td colspan="7"><div class="empty"><b>No Device Groups yet</b>Create a group or restore the default groups — identified devices stay stuck until one exists.</div></td></tr>';renderBulkControls()}
+  <td><button class="btn p editbtn" data-gedit="${esc(g.id)}">Edit</button></td></tr>`}).join('')||'<tr><td colspan="7"><div class="empty"><b>No Device Groups yet</b>Create a group or restore the default groups — identified devices stay stuck until one exists.</div></td></tr>';renderBulkControls()}
 $('groupList').onclick=e=>{const ed=e.target.closest('[data-gedit]');if(ed)editGroup(collector.groups.find(g=>g.id===ed.dataset.gedit))};
 $('groupList').onchange=async e=>{const sel=e.target.closest('[data-gselect]');
  if(sel){sel.checked?selectedDeleteGroups.add(sel.dataset.gselect):selectedDeleteGroups.delete(sel.dataset.gselect);
@@ -1843,12 +1846,12 @@ function linkBox(m,i,parser){if(!parser)return'';
  const fields=parserFields(parser.template),cols=tabCols(m.device_tab);
  return `<div class="linkbox">
  <div class="tabpick"><label>Fills device tab<select data-gtab="${i}" aria-label="Device tab filled by command ${i+1}">
- ${DEVICE_TABS.map(([t])=>`<option value="${t}" ${t===m.device_tab?'selected':''}>${t}</option>`).join('')}</select></label></div>
+ ${DEVICE_TABS.map(([t])=>`<option value="${esc(t)}" ${t===m.device_tab?'selected':''}>${esc(t)}</option>`).join('')}</select></label></div>
  <p class="muted" style="margin:6px 0 0">Link each parser field to a <b>${esc(m.device_tab)}</b> column, or leave it <b>don't store</b>. <b>SoT record is not in this list</b> — a parser never fills it.</p>
  <div class="fieldgrid">${fields.map(f=>`<div class="fieldrow"><code>${esc(f)}</code><span aria-hidden="true">→</span>
   <select data-gfield="${i}:${esc(f)}" aria-label="Link parser field ${esc(f)} to ${esc(m.device_tab)} column">
   <option value="" ${!m.field_map?.[f]?'selected':''}>— don't store —</option>
-  ${cols.map(([k,l])=>`<option value="${m.device_tab}.${k}" ${m.field_map?.[f]===m.device_tab+'.'+k?'selected':''}>${esc(l)}</option>`).join('')}
+  ${cols.map(([k,l])=>`<option value="${esc(m.device_tab)}.${esc(k)}" ${m.field_map?.[f]===m.device_tab+'.'+k?'selected':''}>${esc(l)}</option>`).join('')}
   </select></div>`).join('')||'<span class="muted">This parser template has no Value fields.</span>'}</div>
  ${linkPreview(m,parser)}</div>`}
 function overviewCoverage(){
@@ -1906,7 +1909,7 @@ function mappingSection(g,isNew){
   const mismatch=sel&&slugUi(m.command.split('|')[0])!==slugUi(sel.command);
   const opts=`<option value="" ${!m.parser_id?'selected':''}>— No parser (raw output only) —</option>`+
    avail.map(p=>{const taken=usedBy[p.id]!==undefined&&usedBy[p.id]!==i;
-    return `<option value="${p.id}" ${p.id===m.parser_id?'selected':''} ${taken?'disabled':''}>${esc(p.name)} · for: ${esc(p.command)}${taken?' — already mapped to “'+esc(editingGroup.commands[usedBy[p.id]].command)+'” (one-to-one)':''}</option>`}).join('');
+    return `<option value="${esc(p.id)}" ${p.id===m.parser_id?'selected':''} ${taken?'disabled':''}>${esc(p.name)} · for: ${esc(p.command)}${taken?' — already mapped to “'+esc(editingGroup.commands[usedBy[p.id]].command)+'” (one-to-one)':''}</option>`}).join('');
   return `<div class="mapblock"><div class="maprow">
    <div><label>Command ${i+1} — typed once, here<input type="text" class="mapcmd mono" data-gcmd="${i}" spellcheck="false" placeholder="show lldp neighbors" value="${esc(m.command)}" aria-label="Command ${i+1}"></label>
    <div class="mapstat">${m.parser_id?'<span class="pill ok">✓ mapped 1 : 1 → '+esc(m.device_tab)+' tab</span>':'<span class="pill warn">no parser — raw only</span>'}${mismatch?' <span class="pill warn">parser was created for “'+esc(sel.command)+'” — check this pairing</span>':''}</div></div>
@@ -1945,11 +1948,11 @@ function editGroup(g){if(!g)return;const rawCommands=asArr(g.commands).map(m=>{m
  const isNew=!collector.groups.some(x=>x.id===g.id);renderGroups();
  $('groupEdit').innerHTML=`<form class="frame" id="gf"><h2>${isNew?'New group':'Edit group — '+esc(g.name)}</h2><div class="grid">
  <label>Name<input type="text" id="gName" value="${esc(g.name)}"></label>
- <label>OS tag (set by Identify)<select id="gTag">${OS_TAGS.map(([k,v])=>`<option value="${k}" ${k===g.os_tag?'selected':''}>${k} — ${v}</option>`).join('')}</select></label>
+ <label>OS tag (set by Identify)<select id="gTag">${OS_TAGS.map(([k,v])=>`<option value="${esc(k)}" ${k===g.os_tag?'selected':''}>${esc(k)} — ${esc(v)}</option>`).join('')}</select></label>
  <label>Model (* = any)<input type="text" id="gModel" value="${esc(g.model||'*')}"></label>
  <label>Minimum version<input type="text" id="gMin" value="${esc(g.min_version||'')}"></label>
  <label>Maximum version<input type="text" id="gMax" value="${esc(g.max_version||'')}"></label>
- <label>Priority (lowest first)<input type="number" id="gPriority" value="${g.priority}"></label></div>
+ <label>Priority (lowest first)<input type="number" id="gPriority" value="${esc(g.priority)}"></label></div>
  ${mappingSection(g,isNew)}
  <label class="note" style="display:block"><input type="checkbox" id="gSensitiveAck" ${g.sensitive_commands_acknowledged?'checked':''}>
  I understand sensitive config output — commands like <span class="mono">show running-config</span> return full device config. Output is secret-redacted before storage and raw is role-gated, but redaction is pattern-based: check your vendor config format first. Required to save such commands.</label>
@@ -2085,10 +2088,10 @@ function renderUnidentified(){$('unCount').textContent=collector.unidentified.le
   ${rawBlocks(d.identify_outputs)}
   <div class="selbox"><b>2 · Create regex from selected raw text</b>
   <div class="muted">Select text in a raw block above, then click which field it is. A regex with capture group <code>(...)</code> is created for you (version numbers are generalised to <code>\\d+</code>) — edit it if needed, check the live result in step 3, then save.</div>
-  <div class="row">${RXF.map(([k,l])=>`<button type="button" class="btn" data-use="${di}:${k}">Use selection → ${l} regex</button>`).join('')}</div>
+  <div class="row">${RXF.map(([k,l])=>`<button type="button" class="btn" data-use="${di}:${esc(k)}">Use selection → ${esc(l)} regex</button>`).join('')}</div>
   <div class="selmsg muted" id="selmsg-${di}" aria-live="polite">No raw text selected yet.</div></div>
   <h3>3 · Fix regex here — all four must fill</h3>
-  <div class="grid">${RXF.map(([k,l])=>`<label>${l} regex<input type="text" class="mono" spellcheck="false" id="unrx-${di}-${k}" value="${esc(rule.regex?.[k]||'')}"></label>`).join('')}</div>
+  <div class="grid">${RXF.map(([k,l])=>`<label>${esc(l)} regex<input type="text" class="mono" spellcheck="false" id="unrx-${di}-${esc(k)}" value="${esc(rule.regex?.[k]||'')}"></label>`).join('')}</div>
   <div class="rxprev" id="unprev-${di}" aria-live="polite">${rxPreview(rule.regex||{},raw)}</div>
   <div class="err" id="unmsg-${di}" role="alert"></div>
   <p><button type="submit" class="btn p">Save regex — re-run &amp; move into group</button></p></form>`}).join('')}
@@ -2144,9 +2147,9 @@ function filteredGroups(){const q=($('groupSearch').value||'').trim().toLowerCas
  return collector.groups.filter(g=>!q||g.name.toLowerCase().includes(q)||g.os_tag.toLowerCase().includes(q)||osName(g.os_tag).toLowerCase().includes(q))}
 function renderGroupPicker(){const all=filteredGroups(),shown=all.slice(0,30);
  $('groupChips').innerHTML=selectedGroups.size?`<div class="selchips">${[...selectedGroups].map(id=>{const g=collector.groups.find(x=>x.id===id);
-  return g?`<span class="selchip">${esc(g.name)}<button type="button" data-unpick="${id}" aria-label="Remove ${esc(g.name)}">×</button></span>`:''}).join('')}</div>`
+  return g?`<span class="selchip">${esc(g.name)}<button type="button" data-unpick="${esc(id)}" aria-label="Remove ${esc(g.name)}">×</button></span>`:''}).join('')}</div>`
   :'<div class="muted" style="margin-top:8px">No Device Group selected yet.</div>';
- $('groupPicker').innerHTML=shown.length?shown.map(g=>`<label class="gitem"><input type="checkbox" data-pick="${g.id}" ${selectedGroups.has(g.id)?'checked':''}> <span>${esc(g.name)}</span> <span class="pill">${esc(g.os_tag)}</span></label>`).join('')
+ $('groupPicker').innerHTML=shown.length?shown.map(g=>`<label class="gitem"><input type="checkbox" data-pick="${esc(g.id)}" ${selectedGroups.has(g.id)?'checked':''}> <span>${esc(g.name)}</span> <span class="pill">${esc(g.os_tag)}</span></label>`).join('')
   :`<div class="empty">No Device Group matches “${esc($('groupSearch').value)}”. Clear the search to see all ${collector.groups.length} groups.</div>`;
  $('groupCount').textContent=`Showing ${Math.min(30,all.length)} of ${all.length} matching group(s) · ${collector.groups.length} group(s) total${all.length>30?' — type in search to narrow it down':''} · ${selectedGroups.size} selected (selected groups stay selected even when search hides them)`}
 $('groupSearch').oninput=renderGroupPicker;
@@ -2168,16 +2171,16 @@ function renderParsers(){$('parserSave').disabled=false;$('parserCount').textCon
  $('savedParsersTitle').textContent=`Saved TextFSM parsers (${collector.parsers.length})`;
  if(!collector.parsers.length){$('parserList').innerHTML='<p class="muted">No parser saved yet.</p>';$('parserDetail').innerHTML='';renderBulkControls();return}
  $('parserList').innerHTML=`<div class="scroll"><table><tr><th style="width:38px">Select</th><th>Saved parser</th><th>Vendor / command</th><th>Version</th><th class="hideS">Custom tag</th><th class="hideS">Created by</th><th>Device Group(s)</th><th></th></tr>
- ${collector.parsers.map(p=>{const mapped=mappedIn(p.id);return `<tr><td>${p.builtin?'':'<input class="bulkcheck" type="checkbox" data-pselect="'+p.id+'" '+(selectedDeleteParsers.has(p.id)?'checked':'')+' aria-label="Select parser '+esc(p.name)+' for deletion">'}</td><td class="mono"><b>${esc(p.name)}</b>${p.builtin?' <span class="pill ok">built-in</span>':''}<br><span class="muted">${(p.records||[]).length} record(s) in live test</span></td>
+ ${collector.parsers.map(p=>{const mapped=mappedIn(p.id);return `<tr><td>${p.builtin?'':'<input class="bulkcheck" type="checkbox" data-pselect="'+esc(p.id)+'" '+(selectedDeleteParsers.has(p.id)?'checked':'')+' aria-label="Select parser '+esc(p.name)+' for deletion">'}</td><td class="mono"><b>${esc(p.name)}</b>${p.builtin?' <span class="pill ok">built-in</span>':''}<br><span class="muted">${(p.records||[]).length} record(s) in live test</span></td>
  <td>${esc(p.vendor)}<br><code>${esc(p.command)}</code></td>
- <td><span class="pill ok">v${p.version}</span><br><span class="muted">system</span></td>
+ <td><span class="pill ok">v${esc(p.version)}</span><br><span class="muted">system</span></td>
  <td class="hideS mono">${esc(p.custom_tag)}</td><td class="hideS mono">${esc(p.username)}</td>
  <td>${p.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join('<br>')||'—'}<br>${mapped.length?'<span class="pill ok">mapped 1 : 1</span><br><span class="muted mono">'+mapped.map(esc).join('<br>')+'</span>':'<span class="pill warn">not mapped yet</span><br><span class="muted">Click Edit on that group in Device Groups — mapping is inside Edit (it appears only in that group\'s dropdown)</span>'}</td>
- <td><button type="button" class="btn" data-pview="${p.id}">${parserViewId===p.id?'Hide':'View'}</button> <button type="button" class="btn" data-pload="${p.id}">Load as new version</button> <button type="button" class="btn" data-pcopy="${p.id}">Copy name</button>${p.builtin?'':' <button type="button" class="btn" data-pdel="'+p.id+'">Delete</button>'}</td></tr>`}).join('')}
+ <td><button type="button" class="btn" data-pview="${esc(p.id)}">${parserViewId===p.id?'Hide':'View'}</button> <button type="button" class="btn" data-pload="${esc(p.id)}">Load as new version</button> <button type="button" class="btn" data-pcopy="${esc(p.id)}">Copy name</button>${p.builtin?'':' <button type="button" class="btn" data-pdel="'+esc(p.id)+'">Delete</button>'}</td></tr>`}).join('')}
  </table></div>`;
  renderBulkControls();
  const vp=collector.parsers.find(p=>p.id===parserViewId);
- $('parserDetail').innerHTML=vp?`<h3 class="mono">${esc(vp.name)}</h3><p class="muted">Vendor <b>${esc(vp.vendor)}</b> · command <code>${esc(vp.command)}</code> · version <b>v${vp.version}</b> (system) · custom tag <b>${esc(vp.custom_tag)}</b> · created by <b>${esc(vp.username)}</b> · Device Group(s): <b>${vp.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join(', ')}</b> · Command ↔ parser mapping: <b>${mappedIn(vp.id).length?mappedIn(vp.id).map(esc).join('; '):'not mapped yet — map it one-to-one in Device Groups'}</b></p>
+ $('parserDetail').innerHTML=vp?`<h3 class="mono">${esc(vp.name)}</h3><p class="muted">Vendor <b>${esc(vp.vendor)}</b> · command <code>${esc(vp.command)}</code> · version <b>v${esc(vp.version)}</b> (system) · custom tag <b>${esc(vp.custom_tag)}</b> · created by <b>${esc(vp.username)}</b> · Device Group(s): <b>${vp.group_ids.map(id=>esc(collector.groups.find(g=>g.id===id)?.name||id)).join(', ')}</b> · Command ↔ parser mapping: <b>${mappedIn(vp.id).length?mappedIn(vp.id).map(esc).join('; '):'not mapped yet — map it one-to-one in Device Groups'}</b></p>
  <div class="two"><div><h3>TextFSM template</h3><pre>${esc(vp.template)}</pre></div><div><h3>Sample raw output</h3><pre>${esc(vp.raw)}</pre></div></div>
  <div id="parserViewPreview"></div>`:'';
  if(vp){const cols=[...new Set((vp.records||[]).flatMap(r=>Object.keys(r)))];

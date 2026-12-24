@@ -5,7 +5,8 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use std::sync::Once;
+use std::collections::HashMap;
+use std::sync::{Mutex, Once};
 pub mod builtin;
 pub mod collector;
 pub mod forgereplica;
@@ -112,6 +113,71 @@ pub fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() 
 pub fn new_id(prefix: &str) -> String { format!("{prefix}-{}", hex(&rand_bytes(8))) }
 pub fn sha256_hex(s: &str) -> String { hex(&Sha256::digest(s.as_bytes())) }
 
+/// SSH/SNMPv3 username allowlist: ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$
+/// A username is an ssh argv element (`-l <user> -- <host>`), never a
+/// `user@host` string: a leading `-` would be parsed as an ssh option
+/// (e.g. `-oProxyCommand=...` = local command execution), and `@`,
+/// whitespace or shell/config metacharacters have no legitimate use in
+/// a device login name. Reject empty/overlong/leading-punctuation too.
+pub fn validate_ssh_username(user: &str) -> Result<(), String> {
+    let u = user.trim();
+    if u != user || u.is_empty() || u.len() > 64
+        || !u.as_bytes()[0].is_ascii_alphanumeric()
+        || !u.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid username: 1-64 chars, letters/digits/._- only, \
+                    must start with a letter or digit".into());
+    }
+    Ok(())
+}
+pub fn valid_ssh_username(user: &str) -> bool { validate_ssh_username(user).is_ok() }
+
+/// In-memory token bucket rate limiter (per process; honest limit: a
+/// restart resets it and replicas do not share it — it blunts online
+/// guessing, it is not a distributed quota). `allow_at` takes `now`
+/// so tests are deterministic.
+#[derive(Default)]
+pub struct RateLimiter {
+    buckets: Mutex<HashMap<String, (f64, u64)>>, // key -> (tokens, last refill unix)
+}
+impl RateLimiter {
+    pub fn new() -> Self { Self::default() }
+    pub fn allow(&self, key: &str, capacity: f64, refill_per_sec: f64) -> bool {
+        self.allow_at(key, capacity, refill_per_sec, now_secs())
+    }
+    pub fn allow_at(&self, key: &str, capacity: f64, refill_per_sec: f64, now: u64) -> bool {
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound memory under key-spraying: drop full/idle buckets.
+        if map.len() > 10_000 {
+            map.retain(|_, (tokens, last)| *tokens < capacity && now.saturating_sub(*last) < 3600);
+        }
+        let entry = map.entry(key.to_string()).or_insert((capacity, now));
+        let elapsed = now.saturating_sub(entry.1) as f64;
+        entry.0 = (entry.0 + elapsed * refill_per_sec).min(capacity);
+        entry.1 = now;
+        if entry.0 >= 1.0 { entry.0 -= 1.0; true } else { false }
+    }
+}
+
+/// MFA pending-session attempt cap (login + enroll share it).
+pub const MFA_MAX_ATTEMPTS: i32 = 5;
+pub fn mfa_attempts_exhausted(attempts: i32) -> bool { attempts >= MFA_MAX_ATTEMPTS }
+
+/// Absolute refresh-token family lifetime: rotation may extend a
+/// token up to, never beyond, family_created + 30 days. Legacy rows
+/// (family_created_at = 0, pre-migration) are capped at their stored
+/// expiry so migration cannot extend them. None = family is over.
+pub const REFRESH_FAMILY_SECS: i64 = 30 * 86400;
+pub fn refresh_family_cap(family_created_at: i64, stored_expires_at: i64) -> i64 {
+    if family_created_at > 0 { family_created_at + REFRESH_FAMILY_SECS }
+    else { stored_expires_at }
+}
+pub fn refresh_next_expiry(now: i64, family_created_at: i64, stored_expires_at: i64)
+    -> Option<i64> {
+    let cap = refresh_family_cap(family_created_at, stored_expires_at);
+    if now >= cap { None } else { Some((now + REFRESH_FAMILY_SECS).min(cap)) }
+}
+
 // ---- passwords (Argon2id PHC) ------------------------------------------
 pub fn hash_password(pw: &str) -> Result<String, String> {
     use argon2::password_hash::{PasswordHasher, SaltString};
@@ -154,10 +220,22 @@ pub fn totp_at(secret_b32: &str, unix: u64) -> Option<String> {
         | ((h[o + 2] as u32) << 8) | h[o + 3] as u32;
     Some(format!("{:06}", code % 1_000_000))
 }
-pub fn totp_verify(secret_b32: &str, code: &str, unix: u64) -> bool {
+/// The TOTP timestep a code belongs to (counter = unix/30, ±1 window),
+/// so callers can record it and reject replay of the same code/step.
+pub fn totp_verify_step(secret_b32: &str, code: &str, unix: u64) -> Option<i64> {
     let code = code.trim();
-    code.len() == 6 && [-30i64, 0, 30].iter().any(|d|
-        totp_at(secret_b32, (unix as i64 + d).max(0) as u64).as_deref() == Some(code))
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    [-30i64, 0, 30].iter().find_map(|d| {
+        let t = (unix as i64 + d).max(0) as u64;
+        (totp_at(secret_b32, t).as_deref() == Some(code)).then_some((t / 30) as i64)
+    })
+}
+pub fn totp_verify(secret_b32: &str, code: &str, unix: u64) -> bool {
+    totp_verify_step(secret_b32, code, unix).is_some()
+}
+/// Replay rule: a step may be claimed once, strictly increasing.
+pub fn totp_step_claimable(step: i64, last_used_step: i64) -> bool {
+    step > last_used_step
 }
 pub fn new_totp_secret() -> String { base32_encode(&rand_bytes(20)) }
 fn pct(s: &str) -> String {
@@ -247,6 +325,15 @@ CREATE INDEX IF NOT EXISTS oidc_refresh_family_idx ON oidc_refresh(family);
 CREATE TABLE IF NOT EXISTS pending_mfa (
   token_hash TEXT PRIMARY KEY, username TEXT NOT NULL,
   expires_at BIGINT NOT NULL, enroll_secret TEXT NOT NULL DEFAULT '');
+-- ECC P1 migrations (idempotent; existing rows keep working):
+-- mfa_last_step = last TOTP timestep claimed (replay rejection),
+-- sessions.amr = how THIS session authenticated (pwd|mfa, for OIDC),
+-- pending_mfa.attempts = wrong-code count (cap enforced atomically),
+-- oidc_refresh.family_created_at = absolute family lifetime anchor.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_last_step BIGINT NOT NULL DEFAULT -1;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS amr TEXT NOT NULL DEFAULT 'pwd';
+ALTER TABLE pending_mfa ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0;
+ALTER TABLE oidc_refresh ADD COLUMN IF NOT EXISTS family_created_at BIGINT NOT NULL DEFAULT 0;
 ").map_err(|e| e.to_string())
 }
 pub fn iso_utc(secs: u64) -> String {
@@ -331,5 +418,54 @@ mod tests {
         let h = hash_password("CorrectHorse1").unwrap();
         assert!(verify_password("CorrectHorse1", &h));
         assert!(!verify_password("wrong", &h));
+    }
+
+    #[test]
+    fn ssh_username_injection_rejected() {
+        for ok in ["admin", "net.ops-1_2", "a", "A9._-x"] {
+            assert!(validate_ssh_username(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", " ", "-oProxyCommand=id", "--", "-admin", ".admin", "_admin",
+                    "admin@host", "admin host", "admin;id", "admin$(id)", "admin`id`",
+                    "admin|id", "admin\nid", "admin/id", "admin\\id", "éadmin",
+                    " admin", "admin ", &"a".repeat(65)] {
+            assert!(validate_ssh_username(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_ssh_username(&"a".repeat(64)).is_ok());
+    }
+    #[test]
+    fn totp_step_replay_rule() {
+        let secret = base32_encode(b"12345678901234567890");
+        let step = totp_verify_step(&secret, "287082", 59).unwrap();
+        assert_eq!(step, 1); // 59/30
+        assert!(totp_step_claimable(step, -1));
+        assert!(!totp_step_claimable(step, step), "same code/step replay");
+        assert!(!totp_step_claimable(step - 1, step), "older step after newer");
+        assert_eq!(totp_verify_step(&secret, "28708", 59), None);
+        assert_eq!(totp_verify_step(&secret, "28708x", 59), None);
+    }
+    #[test]
+    fn rate_limiter_token_bucket() {
+        let rl = RateLimiter::new();
+        // capacity 3, refill 1 per 10s
+        assert!(rl.allow_at("k", 3.0, 0.1, 1000));
+        assert!(rl.allow_at("k", 3.0, 0.1, 1000));
+        assert!(rl.allow_at("k", 3.0, 0.1, 1000));
+        assert!(!rl.allow_at("k", 3.0, 0.1, 1000), "bucket empty -> 429");
+        assert!(rl.allow_at("other", 3.0, 0.1, 1000), "keys independent");
+        assert!(!rl.allow_at("k", 3.0, 0.1, 1005), "half a token is not a token");
+        assert!(rl.allow_at("k", 3.0, 0.1, 1010), "refilled after 10s");
+    }
+    #[test]
+    fn mfa_attempt_cap_and_refresh_absolute_cap() {
+        assert!(!mfa_attempts_exhausted(4) && mfa_attempts_exhausted(5));
+        let day = 86400i64;
+        // New family: full 30d. Rotation at day 29: only 1d left, not 30d.
+        assert_eq!(refresh_next_expiry(0, 0, 30 * day), Some(30 * day));
+        assert_eq!(refresh_next_expiry(29 * day, 0 + 1, 30 * day), Some(30 * day + 1));
+        assert_eq!(refresh_next_expiry(30 * day + 1, 1, 30 * day), None);
+        // Legacy row (family_created_at=0): capped at stored expiry.
+        assert_eq!(refresh_next_expiry(10 * day, 0, 30 * day), Some(30 * day));
+        assert_eq!(refresh_next_expiry(30 * day, 0, 30 * day), None);
     }
 }

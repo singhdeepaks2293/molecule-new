@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const VERIFIER: &[u8] = b"molecule-vault-v1";
 const LEASE_TTL_SECS: u64 = 60;
@@ -138,9 +138,19 @@ fn validate_profile(body: &Value) -> Result<(String, String, Value), String> {
         let v = f[k].as_str().unwrap_or("").trim().to_string();
         if v.is_empty() { Err(format!("{k} required for {typ} profile")) } else { Ok(v) }
     };
+    // SSH/SNMPv3 usernames become ssh argv / net-snmp config on the
+    // collector: allowlist at create time (discovery re-checks at use,
+    // so a profile stored before this rule still cannot inject).
+    let req_user = |k: &str| -> Result<String, String> {
+        let v = req(k)?;
+        molecule_new::validate_ssh_username(&v)
+            .map_err(|_| format!("{k} invalid: letters/digits/._- only, \
+                                  must start with a letter or digit"))?;
+        Ok(v)
+    };
     let fields = match typ.as_str() {
-        "ssh" => json!({"username": req("username")?, "password": req("password")?}),
-        "ssh_key" => json!({"username": req("username")?, "private_key": req("private_key")?,
+        "ssh" => json!({"username": req_user("username")?, "password": req("password")?}),
+        "ssh_key" => json!({"username": req_user("username")?, "private_key": req("private_key")?,
                             "passphrase": f["passphrase"].as_str().unwrap_or("")}),
         "snmpv2c" => json!({"community": req("community")?}),
         "enable" => json!({"password": req("password")?}),
@@ -151,7 +161,7 @@ fn validate_profile(body: &Value) -> Result<(String, String, Value), String> {
             if !["noAuthNoPriv", "authNoPriv", "authPriv"].contains(&level.as_str()) {
                 return Err("SNMPv3 level invalid".into());
             }
-            let mut v = json!({"username": req("username")?, "level": level,
+            let mut v = json!({"username": req_user("username")?, "level": level,
                 "auth_proto": f["auth_proto"].as_str().unwrap_or("SHA"),
                 "priv_proto": f["priv_proto"].as_str().unwrap_or("AES")});
             if level != "noAuthNoPriv" {
@@ -179,7 +189,8 @@ fn internal_token_ok(head: &str) -> bool {
 
 fn respond(stream: &mut TcpStream, code: u16, v: &Value) {
     let reason = match code { 200 => "OK", 400 => "Bad Request", 401 => "Unauthorized",
-        403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", _ => "Error" };
+        403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked",
+        429 => "Too Many Requests", _ => "Error" };
     let body = v.to_string();
     let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     let _ = stream.write_all(head.as_bytes());
@@ -189,7 +200,18 @@ fn err(stream: &mut TcpStream, code: u16, msg: &str) {
     respond(stream, code, &json!({"error": msg}));
 }
 
+/// Unseal/init guessing brake: token bucket per peer IP (10 burst,
+/// refill 10 per 5 min). Behind the frontend proxy the peer is the
+/// frontend, so this is effectively a global brake there — deliberate:
+/// unseal is a rare operator action, Argon2 already makes each guess
+/// expensive, and a shared bucket cannot be dodged by source rotation
+/// through the proxy. 429 is honest, never a fake "wrong passphrase".
+fn unseal_limiter() -> &'static molecule_new::RateLimiter {
+    static L: OnceLock<molecule_new::RateLimiter> = OnceLock::new();
+    L.get_or_init(molecule_new::RateLimiter::new)
+}
 fn handle(mut stream: TcpStream, shared: Shared) {
+    let peer_ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let mut buf = Vec::new(); let mut tmp = [0u8; 8192]; let mut header_end = None;
     while header_end.is_none() {
         match stream.read(&mut tmp) {
@@ -230,6 +252,9 @@ fn handle(mut stream: TcpStream, shared: Shared) {
         return respond(&mut stream, 200, &status(&state));
     }
     if method == "POST" && path == "/api/vault/unseal" {
+        if !unseal_limiter().allow(&format!("unseal:{peer_ip}"), 10.0, 10.0 / 300.0) {
+            return err(&mut stream, 429, "too many unseal attempts, wait and retry");
+        }
         let store = match load_store() { Some(s) => s,
             None => return err(&mut stream, 409, "Vault not initialized; initialize first") };
         let salt = match b64d(store["salt"].as_str().unwrap_or("")) {
@@ -297,6 +322,12 @@ fn handle(mut stream: TcpStream, shared: Shared) {
         let plain = match decrypt(&key, &aad, &profile) {
             Ok(v) => v, Err(e) => return err(&mut stream, 400, &e) };
         let fields: Value = serde_json::from_slice(&plain).unwrap_or_else(|_| json!({}));
+        if matches!(profile["type"].as_str().unwrap_or(""), "ssh" | "ssh_key" | "snmpv3")
+            && molecule_new::validate_ssh_username(
+                fields["username"].as_str().unwrap_or("").trim()).is_err() {
+            return err(&mut stream, 400,
+                "profile username invalid (stored before validation); recreate the profile");
+        }
         let lease_id = format!("lease-{}", hex(&rand_bytes(8)));
         let expires = now() + LEASE_TTL_SECS;
         state.leases.retain(|_, &mut exp| exp > now());
@@ -364,5 +395,21 @@ mod tests {
         assert!(validate_profile(&json!({"name":"x","type":"bogus","fields":{}})).is_err());
         assert!(validate_profile(&json!({"name":"x","type":"ssh",
             "fields":{"username":"admin"}})).is_err());
+        // SSH option injection via profile username is refused at create.
+        for evil in ["-oProxyCommand=id", "admin@host", "a b", "-admin"] {
+            assert!(validate_profile(&json!({"name":"x","type":"ssh",
+                "fields":{"username":evil,"password":"x"}})).is_err(), "{evil}");
+            assert!(validate_profile(&json!({"name":"x","type":"ssh_key",
+                "fields":{"username":evil,"private_key":"k"}})).is_err(), "{evil}");
+            assert!(validate_profile(&json!({"name":"x","type":"snmpv3","fields":{
+                "username":evil,"level":"noAuthNoPriv"}})).is_err(), "{evil}");
+        }
+    }
+    #[test]
+    fn unseal_rate_limit_bucket() {
+        let rl = molecule_new::RateLimiter::new();
+        for _ in 0..5 { assert!(rl.allow_at("unseal:1.2.3.4", 5.0, 5.0 / 300.0, 1000)); }
+        assert!(!rl.allow_at("unseal:1.2.3.4", 5.0, 5.0 / 300.0, 1000));
+        assert!(rl.allow_at("unseal:5.6.7.8", 5.0, 5.0 / 300.0, 1000));
     }
 }

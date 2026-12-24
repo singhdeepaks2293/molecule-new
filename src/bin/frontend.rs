@@ -306,12 +306,28 @@ fn proxy_full(url: &str, method: &str, path: &str, body: &[u8], extra: &str, cty
     let code: u16 = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(502);
     Ok((code, head, raw[split + 4..].to_vec()))
 }
+/// Security headers on every frontend response (page, API, redirect,
+/// cookie). The UI is one embedded page with inline <script>/<style>
+/// and a data: QR image, so script/style need 'unsafe-inline' — CSP
+/// here still blocks external script/style/object/base/frame sources
+/// and framing of Molecule itself, which is the XSS-blast-radius cut
+/// available without splitting the page. form-action is deliberately
+/// omitted (it does not fall back to default-src): the OIDC consent
+/// POST must be able to 302 to the allowlisted RP on another origin.
+const CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+    style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+    connect-src 'self'; font-src 'self'; object-src 'none'; \
+    base-uri 'none'; frame-ancestors 'none'";
+fn security_headers() -> String {
+    format!("Content-Security-Policy: {CSP}\r\nX-Content-Type-Options: nosniff\r\n\
+             X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n")
+}
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
-    let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", 502 => "Bad Gateway", _ => "Error" };
+    let reason = match code { 200 => "OK", 201 => "Created", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 423 => "Locked", 429 => "Too Many Requests", 502 => "Bad Gateway", _ => "Error" };
     // no-store on everything: the UI is one embedded page and the APIs are
     // live state. Without it browsers heuristically cache index.html and a
     // deploy silently does not reach already-open/cached tabs.
-    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len());
+    let head = format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n", body.len(), security_headers());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
 }
@@ -320,7 +336,7 @@ fn respond_json(stream: &mut TcpStream, code: u16, v: &Value) {
 }
 fn respond_cookie(stream: &mut TcpStream, code: u16, v: &Value, cookie: &str) {
     let body = v.to_string();
-    let head = format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nSet-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let head = format!("HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nSet-Cookie: {cookie}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n", body.len(), security_headers());
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body.as_bytes());
 }
@@ -1675,14 +1691,23 @@ fn handle(mut stream: TcpStream, store: Store) {
                     .and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
                 let cookie = if path == "/oidc/logout" {
                     "Set-Cookie: molecule_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0\r\n" } else { "" };
-                let _ = stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\n{cookie}Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n").as_bytes());
+                let _ = stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\n{cookie}Content-Length: 0\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n", security_headers()).as_bytes());
             }
             Ok((401, _, b)) if path == "/oidc/authorize" => {
                 // No Molecule session: send browser to Molecule login page.
                 let _ = b;
-                let _ = stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: /\r\nContent-Length: 0\r\nCache-Control: no-store\r\n{}Connection: close\r\n\r\n", security_headers()).as_bytes());
             }
-            Ok((code, _, b)) => {
+            Ok((code, rhead, b)) => {
+                // Authorize consent page is HTML from IAM; pass it
+                // through as HTML (respond() adds the CSP headers).
+                let iam_ctype = rhead.lines()
+                    .find(|l| l.to_lowercase().starts_with("content-type:"))
+                    .and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string())
+                    .unwrap_or_default();
+                if iam_ctype.starts_with("text/html") {
+                    return respond(&mut stream, code, "text/html; charset=utf-8", &b);
+                }
                 if path == "/oidc/logout" {
                     let v: Value = serde_json::from_slice(&b).unwrap_or_else(|_| json!({"ok": true}));
                     return respond_cookie(&mut stream, code, &v,
@@ -2293,6 +2318,40 @@ fn main() {
 mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
     use super::*;
+    #[test]
+    fn csp_and_security_headers_present() {
+        for directive in ["default-src 'self'", "script-src 'self' 'unsafe-inline'",
+                          "style-src 'self' 'unsafe-inline'", "img-src 'self' data:",
+                          "object-src 'none'", "base-uri 'none'",
+                          "frame-ancestors 'none'"] {
+            assert!(CSP.contains(directive), "CSP missing {directive}");
+        }
+        assert!(!CSP.contains("unsafe-eval") && !CSP.contains("*"));
+        let h = security_headers();
+        assert!(h.contains("Content-Security-Policy:"));
+        assert!(h.contains("X-Content-Type-Options: nosniff"));
+        assert!(h.contains("X-Frame-Options: DENY"));
+    }
+    #[test]
+    fn device_data_escaped_in_ui() {
+        // Regression: hostname/found_in/banner/sysdescr/errors were
+        // interpolated into innerHTML unescaped (stored XSS from a
+        // scanned device). Every device/user field must go via esc().
+        for needle in ["esc(d.hostname||'')", "esc(d.found_in||'')",
+                       "esc(d.ssh_banner||d.errors?.ssh||'—')",
+                       "esc(d.snmp_sysdescr||d.errors?.snmp||'—')",
+                       "(d.errors?.icmp||'no reply'))",
+                       "esc((d.found_in_sources||[]).join(', ')",
+                       "esc(d.via)", "esc(x.hostname||'')",
+                       "esc(x.id)", "esc(g.id)", "esc(p.id)"] {
+            assert!(INDEX.contains(needle), "index.html missing {needle}");
+        }
+        for raw in ["${d.hostname||''}", "${d.found_in||''}",
+                    "${d.ssh_banner||", "${d.snmp_sysdescr||",
+                    "${x.hostname||''}", r#"data-profdel="${x.id}""#] {
+            assert!(!INDEX.contains(raw), "unescaped interpolation remains: {raw}");
+        }
+    }
     #[test]
     fn import_persists_and_dedupes() {
         let dir = std::path::PathBuf::from("target").join(format!("molnew-fe-{}", std::process::id()));

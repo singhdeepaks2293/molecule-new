@@ -409,7 +409,10 @@ fn apply_classification(d: &mut Device) {
 fn validate_snmp(snmp: &Snmp) -> Result<(), String> {
     if snmp.version == "v2c" { return Ok(()); }
     if snmp.version != "v3" { return Err("SNMP version must be v2c or v3".into()); }
-    if snmp.user.trim().is_empty() { return Err("SNMPv3 username required".into()); }
+    // Username lands in net-snmp config text (defSecurityName): same
+    // allowlist as SSH, so a newline cannot inject config directives.
+    molecule_new::validate_ssh_username(snmp.user.trim())
+        .map_err(|_| "SNMPv3 username invalid: letters/digits/._- only".to_string())?;
     if !["noAuthNoPriv", "authNoPriv", "authPriv"].contains(&snmp.level.as_str()) {
         return Err("SNMPv3 security level invalid".into());
     }
@@ -656,20 +659,31 @@ fn ssh_cmd(jump: &Jump, remote: &str, timeout: Duration)
     ssh_cmd_stdin(jump, remote, None, timeout)
 }
 /// Secrets in a remote script go over SSH stdin, never local argv.
-fn ssh_cmd_stdin(jump: &Jump, remote: &str, stdin_data: Option<Vec<u8>>, timeout: Duration)
-    -> Result<(bool, Option<i32>, String, String), String> {
+/// ssh argv (no program name, no key file): `-l <user> -- <host>`.
+/// Never `user@host`: a username starting with `-` (e.g.
+/// `-oProxyCommand=...` from a scan payload or a vault profile) would
+/// be parsed by ssh as an option = local command execution. The
+/// username allowlist is the first gate; `-l` + `--` is the second,
+/// so even a future validation miss cannot become an option.
+fn ssh_args(jump: &Jump, remote: &str) -> Result<Vec<String>, String> {
     let ip = jump.ip.trim(); let user = jump.user.trim();
     if ip.is_empty() || user.is_empty() { return Err("Jump host IP and username required".into()); }
+    molecule_new::validate_ssh_username(user)
+        .map_err(|_| "invalid SSH username: letters/digits/._- only, must start with a letter or digit".to_string())?;
     ip.parse::<Ipv4Addr>().map_err(|_| "Bad jump host IP".to_string())?;
-    let mut args: Vec<String> = vec![
+    Ok(vec![
         "-p".into(), jump.port.unwrap_or(22).to_string(),
         "-o".into(), "StrictHostKeyChecking=accept-new".into(),
         "-o".into(), "ConnectTimeout=8".into(),
         "-o".into(), "BatchMode=no".into(),
         // One password/key attempt only: never multiply failed logins.
         "-o".into(), "NumberOfPasswordPrompts=1".into(),
-        format!("{user}@{ip}"), remote.into(),
-    ];
+        "-l".into(), user.into(), "--".into(), ip.into(), remote.into(),
+    ])
+}
+fn ssh_cmd_stdin(jump: &Jump, remote: &str, stdin_data: Option<Vec<u8>>, timeout: Duration)
+    -> Result<(bool, Option<i32>, String, String), String> {
+    let mut args = ssh_args(jump, remote)?;
     let mut _key: Option<TempKey> = None;
     let mut cmd;
     if jump.auth == "key" {
@@ -893,6 +907,15 @@ fn resolve_profiles(payload: &mut Payload) -> Result<(), String> {
             t => return Err(format!("profile {} is {t}, not an SSH profile",
                 payload.jump_profile_id)),
         }
+        // Vault-stored username is still untrusted input to ssh argv.
+        molecule_new::validate_ssh_username(payload.jump.user.trim())
+            .map_err(|_| "jump profile username invalid".to_string())?;
+    }
+    // Scan-payload jump user (no profile): validated here too, and
+    // again in ssh_args at exec time (defense in depth).
+    if payload.mode == "jump" && !payload.jump.user.trim().is_empty() {
+        molecule_new::validate_ssh_username(payload.jump.user.trim())
+            .map_err(|_| "jump username invalid".to_string())?;
     }
     Ok(())
 }
@@ -916,6 +939,10 @@ fn respond_json(stream: &mut TcpStream, code: u16, v: &Value) {
 fn internal_token_ok(head: &str) -> bool { molecule_new::internal_auth_ok(head) }
 fn profile_to_target(ip: &str, prof: &Value) -> Result<Jump, String> {
     let f = &prof["fields"];
+    if matches!(prof["type"].as_str().unwrap_or(""), "ssh" | "ssh_key") {
+        molecule_new::validate_ssh_username(f["username"].as_str().unwrap_or("").trim())
+            .map_err(|_| "credential profile username invalid".to_string())?;
+    }
     match prof["type"].as_str().unwrap_or("") {
         "ssh" => Ok(Jump { ip: ip.into(), port: Some(22),
             user: f["username"].as_str().unwrap_or("").into(), auth: "password".into(),
@@ -928,20 +955,29 @@ fn profile_to_target(ip: &str, prof: &Value) -> Result<Jump, String> {
 }
 /// Script run ON the jump host (sent over SSH stdin, secret never in argv
 /// on either host) that SSHes from the jump to the device.
-fn nested_collect_script(device: &Jump, cmd: &str) -> String {
-    let target = format!("{}@{}", device.user, device.ip);
+fn nested_collect_script(device: &Jump, cmd: &str) -> Result<String, String> {
+    // Same gates as local ssh: allowlisted username, `-l user -- host`,
+    // every interpolated value shell-quoted. The device username comes
+    // from a vault profile / broker and is untrusted on the jump too.
+    molecule_new::validate_ssh_username(device.user.trim())
+        .map_err(|_| "device username invalid".to_string())?;
+    device.ip.trim().parse::<Ipv4Addr>().map_err(|_| "bad device ip".to_string())?;
+    let port = device.port.unwrap_or(22).to_string();
     let common = "-o StrictHostKeyChecking=accept-new -o ConnectTimeout=8 \
                   -o NumberOfPasswordPrompts=1";
-    if device.auth == "key" {
+    let target = format!("-p {} {common} -l {} -- {} {}",
+        shell_quote(&port), shell_quote(device.user.trim()),
+        shell_quote(device.ip.trim()), shell_quote(cmd));
+    Ok(if device.auth == "key" {
         format!("KEYF=$(mktemp); chmod 600 \"$KEYF\"; trap 'rm -f \"$KEYF\"' EXIT\n\
                  printf %s {} > \"$KEYF\"\n\
-                 ssh -i \"$KEYF\" -o IdentitiesOnly=yes {common} {} {}\n",
-            shell_quote(&device.secret), shell_quote(&target), shell_quote(cmd))
+                 ssh -i \"$KEYF\" -o IdentitiesOnly=yes {target}\n",
+            shell_quote(&device.secret))
     } else {
         format!("command -v sshpass >/dev/null || {{ echo 'sshpass not installed on jump host' >&2; exit 127; }}\n\
-                 SSHPASS={} sshpass -e ssh {common} {} {}\n",
-            shell_quote(&device.secret), shell_quote(&target), shell_quote(cmd))
-    }
+                 SSHPASS={} sshpass -e ssh {target}\n",
+            shell_quote(&device.secret))
+    })
 }
 
 /// Guarantee one entry per requested command, in request order. Any
@@ -980,6 +1016,8 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
             return Err("forgereplica credential is direct-only: refusing jump host (secret must not transit a jump)".into());
         }
         let cred = molecule_new::forgereplica::ssh_credential_from_env(dev_id)?;
+        molecule_new::validate_ssh_username(cred.username.trim())
+            .map_err(|_| "forgereplica username invalid".to_string())?;
         Jump { ip: ip.clone(), port: ssh_port.or(Some(22)),
             user: cred.username.clone(), auth: "password".into(),
             secret: cred.secret.clone() }
@@ -1032,9 +1070,9 @@ fn collect_outputs(body: &Value) -> Result<Value, String> {
             continue;
         }
         let result = match &jump_host {
-            Some(j) => ssh_cmd_stdin(j, "bash -s",
-                Some(nested_collect_script(&device, &cmd).into_bytes()),
-                Duration::from_secs(40)),
+            Some(j) => nested_collect_script(&device, &cmd).and_then(|script|
+                ssh_cmd_stdin(j, "bash -s", Some(script.into_bytes()),
+                    Duration::from_secs(40))),
             None => ssh_cmd(&device, &cmd, Duration::from_secs(30)),
         };
         match result {
@@ -1156,6 +1194,10 @@ fn handle(mut stream: TcpStream, jobs: Jobs) {
                     return Err("Select at least one probe".into());
                 }
                 if payload.probes.snmp { validate_snmp(&payload.snmp)?; }
+                if payload.mode == "jump" {
+                    // Fail the request, not the job, on a bad jump user.
+                    ssh_args(&payload.jump, "true").map(|_| ())?;
+                }
                 let jid = format!("{:x}", std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
                 let job = Arc::new(Job {
@@ -1450,13 +1492,18 @@ mod tests {
     fn nested_jump_script_quotes_secret_and_command() {
         let d = Jump { ip: "10.0.0.9".into(), port: Some(22), user: "admin".into(),
             auth: "password".into(), secret: "p@ss'word".into() };
-        let script = nested_collect_script(&d, "show version");
+        let script = nested_collect_script(&d, "show version").unwrap();
         assert!(script.contains("sshpass -e ssh"));
         assert!(script.contains("'p@ss'\\''word'"));
-        assert!(script.contains("'admin@10.0.0.9' 'show version'"));
+        // -l user -- host form, never user@host.
+        assert!(script.contains("-l 'admin' -- '10.0.0.9' 'show version'"), "{script}");
+        assert!(!script.contains("admin@10.0.0.9"));
         let d = Jump { auth: "key".into(), secret: "-----BEGIN KEY-----".into(), ..d };
-        let script = nested_collect_script(&d, "show version");
+        let script = nested_collect_script(&d, "show version").unwrap();
         assert!(script.contains("mktemp") && script.contains("chmod 600"));
+        // Option-injection username is refused before any script exists.
+        let evil = Jump { user: "-oProxyCommand=id".into(), ..d };
+        assert!(nested_collect_script(&evil, "show version").is_err());
     }
 
     #[test]
@@ -1489,5 +1536,35 @@ mod tests {
         let e = collect_outputs(&json!({"ip":"127.0.0.1","profile_id":"",
             "commands":["show version"]})).unwrap_err();
         assert!(e.contains("credential profile required"), "{e}");
+    }
+
+    #[test]
+    fn ssh_args_username_option_injection_rejected() {
+        let base = Jump { ip: "10.0.0.9".into(), port: Some(22),
+            user: "admin".into(), auth: "password".into(), secret: "x".into() };
+        let args = ssh_args(&base, "show version").unwrap();
+        // -l <user> -- <host> <remote>, in that order, no user@host.
+        let pos = |v: &str| args.iter().position(|a| a == v).unwrap();
+        assert!(pos("-l") < pos("admin") && pos("admin") < pos("--")
+            && pos("--") < pos("10.0.0.9"));
+        assert!(!args.iter().any(|a| a.contains('@')), "{args:?}");
+        for evil in ["-oProxyCommand=touch /tmp/pwn", "-oProxyCommand=id",
+                     "--", "-l", "admin@evil", "a b", "", "a;id", &"a".repeat(65)] {
+            let j = Jump { user: evil.into(), ..base.clone() };
+            assert!(ssh_args(&j, "id").is_err(), "{evil:?} must be rejected");
+            assert!(ssh_cmd(&j, "id", Duration::from_millis(10)).is_err());
+        }
+        // Bad host cannot smuggle options either (IPv4 literal only).
+        let j = Jump { ip: "-oProxyCommand=id".into(), ..base };
+        assert!(ssh_args(&j, "id").is_err());
+    }
+    #[test]
+    fn profile_and_snmp_usernames_validated() {
+        let evil = json!({"type":"ssh","fields":{"username":"-oProxyCommand=id","password":"x"}});
+        assert!(profile_to_target("10.0.0.9", &evil).is_err());
+        let ok = json!({"type":"ssh","fields":{"username":"net.ops","password":"x"}});
+        assert_eq!(profile_to_target("10.0.0.9", &ok).unwrap().user, "net.ops");
+        let mut sn = v3("authPriv"); sn.user = "x\ndefAuthPassphrase pwn".into();
+        assert!(validate_snmp(&sn).is_err(), "SNMP config injection via username");
     }
 }

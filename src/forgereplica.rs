@@ -161,6 +161,9 @@ fn redeem(socket: &str, reference: &str, identity: &str, device: &str)
         Some(Value::String(s)) if !s.is_empty() => std::mem::take(s),
         _ => return Err("forgereplica redeem response missing secret (fail closed)".into()),
     };
+    // Broker-supplied username goes to ssh argv: same allowlist.
+    crate::validate_ssh_username(username.trim())
+        .map_err(|_| "forgereplica redeem username invalid".to_string())?;
     Ok(BrokerCredential { username, secret })
 }
 #[cfg(not(unix))]
